@@ -115,7 +115,7 @@ interface HubContextValue {
   activeStopsCount: number;
   refreshBadges: () => Promise<void>;
 
-  // Entity directory & owner permissions (v0.1.3 admin has no default grants)
+  // Entity directory & owner permissions (v0.1.5 admin has no default grants)
   allPrincipals: Principal[];
   ownerPrincipal: Principal | null;
   ownerGrants: Grant[];

@@ -26,7 +26,13 @@ import type {
 import { ALL_PERMISSIONS } from '../types/mcphub';
 import { HubApiError, type HubClientAdapter } from './api';
 import { bytesToBase64Url, sha256Hex } from './crypto';
-import { isScreenTarget, normalizePathPrefix } from './rules';
+import {
+  buildCreateCallPayload,
+  isScreenTarget,
+  normalizeGrantsEtag,
+  normalizePathPrefix,
+  validateWindowTextInput,
+} from './rules';
 
 function agoIso(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
@@ -220,7 +226,7 @@ export class SandboxHubClient implements HubClientAdapter {
     ],
   ]);
   private deviceFiles = new Map<string, string>([
-    ['C:/workspace/README.md', '# Local Workspace\n\nSandbox sample file for previewing DTT-JP/mcphub v0.1.3 file editing.\n'],
+    ['C:/workspace/README.md', '# Local Workspace\n\nSandbox sample file for previewing DTT-JP/mcphub v0.1.5 file editing.\n'],
     ['C:/workspace/config.toml', 'listen = "127.0.0.1:8080"\npublic_url = "https://hub.example.com"\n'],
   ]);
   private sharedFiles: SharedFileItem[] = [
@@ -229,7 +235,7 @@ export class SandboxHubClient implements HubClientAdapter {
   ];
   private calls: CallItem[] = [
     { seq: 21, id: 'call_a01', creator_id: 'ai_claude01', target_id: 'owner_01', kind: 'approval', urgency: 'high', state: 'pending', detail_ref: 'apr_9c01', expires_at: futureIso(40), updated_at: agoIso(4) },
-    { seq: 22, id: 'call_a02', creator_id: 'owner_01', target_id: 'ai_gemini01', kind: 'review', urgency: 'normal', state: 'claimed', claim_id: 'clm_88', detail_ref: 'fil_rep01', expires_at: futureIso(180), updated_at: agoIso(18) },
+    { seq: 22, id: 'call_a02', creator_id: 'owner_01', target_id: 'ai_gemini01', kind: 'task', urgency: 'normal', state: 'claimed', claim_id: 'clm_88', detail_ref: 'fil_rep01', expires_at: futureIso(180), updated_at: agoIso(18) },
   ];
   private mail: MailItem[] = [
     {
@@ -442,6 +448,17 @@ export class SandboxHubClient implements HubClientAdapter {
         message: '画面全体の撮影は入力に使えません。操作するウィンドウを選択してください。',
       });
     }
+    const action = String(body.action ?? '');
+    if (action === 'paste' || action === 'type_keys') {
+      const check = validateWindowTextInput(
+        action,
+        String(body.text ?? ''),
+        typeof body.delay_ms === 'number' ? body.delay_ms : undefined,
+      );
+      if (!check.ok) {
+        throw new HubApiError({ status: 400, code: 'bad_args', message: check.error });
+      }
+    }
     const id = randomId('job');
     const st: JobStatus = {
       job_id: id,
@@ -629,37 +646,76 @@ export class SandboxHubClient implements HubClientAdapter {
     return { items, next_after: items.reduce((m, c) => Math.max(m, c.seq), after) };
   }
 
-  async createCall(params: { target_id: string; kind?: string; urgency: string; detail_ref?: string; expires_at?: string }) {
+  async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }) {
+    const built = buildCreateCallPayload(params);
+    if (!built.ok) {
+      throw new HubApiError({ status: 400, code: 'bad_args', message: built.error });
+    }
+    const targetId = built.payload.target_id === 'owner' ? 'owner_01' : built.payload.target_id;
+    const target = this.principals.find((p) => p.id === targetId);
+    if (!target || target.kind === 'device' || target.disabled) {
+      throw new HubApiError({ status: 404, code: 'not_found', message: '指定された宛先は呼び出しを受け取れません。' });
+    }
     const item: CallItem = {
       seq: ++this.seq,
       id: randomId('call'),
       creator_id: 'owner_01',
-      target_id: params.target_id,
-      kind: params.kind || 'notice',
-      urgency: params.urgency,
+      target_id: targetId,
+      kind: built.payload.kind,
+      urgency: built.payload.urgency,
       state: 'pending',
-      detail_ref: params.detail_ref,
-      expires_at: params.expires_at || futureIso(60),
+      not_before: built.payload.not_before,
+      detail_ref: built.payload.detail_ref,
+      expires_at: built.payload.expires_at || futureIso(60),
       updated_at: new Date().toISOString(),
     };
     this.calls.unshift(item);
-    this.pushAudit('owner_01', 'call.create', item.id, true, params.target_id);
+    this.pushAudit('owner_01', 'call.create', item.id, true, targetId);
     return { id: item.id, expires_at: item.expires_at! };
   }
 
   async actCall(id: string, action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel', body: Record<string, unknown> = {}) {
+    let claimId: string | undefined;
+    let leaseUntil: string | undefined;
+    let nextState = '';
     this.calls = this.calls.map((c) => {
       if (c.id !== id) return c;
       const now = new Date().toISOString();
-      if (action === 'claim') return { ...c, state: 'claimed', claim_id: randomId('clm'), updated_at: now };
-      if (action === 'done') return { ...c, state: 'done', result_ref: String(body.result_ref ?? ''), updated_at: now };
-      if (action === 'failed') return { ...c, state: 'failed', result_ref: String(body.result_ref ?? ''), updated_at: now };
-      if (action === 'cancel') return { ...c, state: 'cancelled', updated_at: now };
-      if (action === 'snooze') return { ...c, state: 'pending', not_before: String(body.not_before ?? ''), updated_at: now };
+      if (action === 'claim') {
+        claimId = randomId('clm');
+        leaseUntil = futureIso(5);
+        nextState = 'claimed';
+        return { ...c, state: 'claimed', claim_id: claimId, updated_at: now };
+      }
+      if (action === 'renew') {
+        leaseUntil = futureIso(5);
+        nextState = 'claimed';
+        return { ...c, updated_at: now };
+      }
+      if (action === 'done') {
+        nextState = 'done';
+        return { ...c, state: 'done', result_ref: String(body.result_ref ?? ''), updated_at: now };
+      }
+      if (action === 'failed') {
+        nextState = 'failed';
+        return { ...c, state: 'failed', result_ref: String(body.result_ref ?? ''), updated_at: now };
+      }
+      if (action === 'cancel') {
+        nextState = 'cancelled';
+        return { ...c, state: 'cancelled', updated_at: now };
+      }
+      if (action === 'snooze') {
+        nextState = 'pending';
+        return { ...c, state: 'pending', not_before: String(body.not_before ?? ''), updated_at: now };
+      }
       return { ...c, updated_at: now };
     });
     this.pushAudit('owner_01', `call.${action}`, id, true, '');
-    return { id };
+    const out: Record<string, unknown> = { id };
+    if (nextState) out.state = nextState;
+    if (claimId) out.claim_id = claimId;
+    if (leaseUntil) out.lease_until = leaseUntil;
+    return out;
   }
 
   async listMail(after = 0): Promise<PaginatedResponse<MailItem>> {
@@ -720,6 +776,24 @@ export class SandboxHubClient implements HubClientAdapter {
     this.pushAudit('owner_01', 'principal.disable', id, true, String(disabled));
   }
 
+  async deletePrincipal(id: string) {
+    const target = this.principals.find((p) => p.id === id);
+    if (!target) {
+      throw new HubApiError({ status: 404, code: 'not_found', message: '見つかりません' });
+    }
+    if (target.kind === 'admin') {
+      throw new HubApiError({ status: 403, code: 'forbidden', message: '管理者は削除できません' });
+    }
+    this.principals = this.principals.filter((p) => p.id !== id);
+    this.grantsByPrincipal.delete(id);
+    this.devices = this.devices.filter((d) => d.id !== id);
+    this.stops = this.stops.filter((s) => !((s.scope === 'principal' || s.scope === 'device') && s.target === id));
+    this.approvals = this.approvals.map((a) =>
+      a.state === 'pending' && (a.requester_id === id || a.device_id === id) ? { ...a, state: 'denied' } : a,
+    );
+    this.pushAudit('owner_01', 'principal.delete', id, true, `${target.kind} ${target.name}`);
+  }
+
   async issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult> {
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
@@ -734,18 +808,22 @@ export class SandboxHubClient implements HubClientAdapter {
 
   async getGrants(principalId: string): Promise<VersionedGrants> {
     const entry = this.grantsByPrincipal.get(principalId) ?? { version: 1, grants: [] };
-    return { etag: `"${entry.version}"`, grants: [...entry.grants] };
+    return { etag: `"${entry.version}"`, etagFromHeader: true, grants: [...entry.grants] };
   }
 
   async putGrants(principalId: string, grants: Grant[], ifMatch: string): Promise<VersionedGrants> {
     const entry = this.grantsByPrincipal.get(principalId) ?? { version: 1, grants: [] };
-    if (ifMatch !== `"${entry.version}"`) {
+    const normalized = normalizeGrantsEtag(ifMatch);
+    if (!normalized) {
+      throw new HubApiError({ status: 428, code: 'precondition_required', message: 'If-Matchが必要です' });
+    }
+    if (normalized !== `"${entry.version}"`) {
       throw new HubApiError({ status: 412, code: 'precondition_failed', message: '他で更新されています' });
     }
     const nextVer = entry.version + 1;
     this.grantsByPrincipal.set(principalId, { version: nextVer, grants: [...grants] });
-    this.pushAudit('owner_01', 'grants.update', principalId, true, `count=${grants.length}`);
-    return { etag: `"${nextVer}"`, grants: [...grants] };
+    this.pushAudit('owner_01', 'grants.replace', principalId, true, `count=${grants.length}`);
+    return { etag: `"${nextVer}"`, etagFromHeader: true, grants: [...grants] };
   }
 
   async getSettings(): Promise<SettingsMap> {

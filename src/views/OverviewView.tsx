@@ -135,7 +135,7 @@ export function OverviewView() {
                 オーナー（admin）に未付与の権限があります（{missingOwnerPerms.length}件）
               </p>
               <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                mcphub v0.1.3 ではオーナーにも /api/v1/* の初期権限がありません。PC の表示や共有ファイル操作には許可の付与が必要です。
+                mcphub v0.1.5 ではオーナーにも /api/v1/* の初期権限がありません。PC の表示や共有ファイル操作には許可の付与が必要です。
                 {hiddenDeviceCount > 0 ? ` 現在 ${hiddenDeviceCount} 台の登録済み PC が権限不足で非表示になっています。` : ''}
               </p>
               <p className="mt-1 text-[11px] font-mono text-amber-700 dark:text-amber-400 break-words">

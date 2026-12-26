@@ -26,7 +26,7 @@ import type {
   WindowInfo,
 } from '../types/mcphub';
 import { base64ToText, REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
-import { joinWindowsPath, normalizeSha256IfMatch } from './rules';
+import { joinWindowsPath, nextNumericEtag, normalizeGrantsEtag, normalizeSha256IfMatch } from './rules';
 
 export class HubApiError extends Error {
   public readonly payload: ApiErrorPayload;
@@ -92,7 +92,7 @@ export interface HubClientAdapter {
 
   // Calls & mail
   listCalls(after?: number): Promise<PaginatedResponse<CallItem>>;
-  createCall(params: { target_id: string; kind?: string; urgency: string; detail_ref?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }>;
+  createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }>;
   actCall(id: string, action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel', body?: Record<string, unknown>): Promise<Record<string, unknown>>;
   listMail(after?: number): Promise<PaginatedResponse<MailItem>>;
   sendMail(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string }): Promise<{ id: string }>;
@@ -105,6 +105,7 @@ export interface HubClientAdapter {
   listPrincipals(): Promise<Principal[]>;
   addPrincipal(params: { name: string; kind: 'ai' | 'device' }): Promise<Principal>;
   setPrincipalDisabled(id: string, disabled: boolean): Promise<void>;
+  deletePrincipal(id: string): Promise<void>;
   issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult>;
   revokeToken(tokenId: string): Promise<void>;
   getGrants(principalId: string): Promise<VersionedGrants>;
@@ -270,6 +271,7 @@ export class McpHubApiClient implements HubClientAdapter {
   private readonly keys: UnlockedKeyMaterial;
   private readonly token: string;
   private readonly onReauthRequired?: () => Promise<boolean>;
+  private readonly grantsEtagCache = new Map<string, string>();
 
   constructor(opts: {
     hubUrl: string;
@@ -797,7 +799,7 @@ export class McpHubApiClient implements HubClientAdapter {
     return { items: data.items ?? [], next_after: data.next_after ?? after };
   }
 
-  async createCall(params: { target_id: string; kind?: string; urgency: string; detail_ref?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }> {
+  async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }> {
     const { data } = await this.request<{ id: string; expires_at: string }>('POST', '/api/v1/calls', { json: params });
     return data;
   }
@@ -850,6 +852,11 @@ export class McpHubApiClient implements HubClientAdapter {
     await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}`, { json: { disabled } });
   }
 
+  async deletePrincipal(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/principals/${encodeURIComponent(id)}`);
+    this.grantsEtagCache.delete(id);
+  }
+
   async issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult> {
     const { data } = await this.request<IssuedTokenResult>(
       'POST',
@@ -868,20 +875,31 @@ export class McpHubApiClient implements HubClientAdapter {
       'GET',
       `/api/admin/principals/${encodeURIComponent(principalId)}/grants`,
     );
+    const headerEtag = normalizeGrantsEtag(headers.get('ETag') ?? headers.get('etag'));
+    if (headerEtag) {
+      this.grantsEtagCache.set(principalId, headerEtag);
+    }
+    const resolvedEtag = headerEtag ?? this.grantsEtagCache.get(principalId) ?? '"1"';
     return {
-      etag: headers.get('ETag') ?? '"1"',
+      etag: resolvedEtag,
+      etagFromHeader: Boolean(headerEtag),
       grants: Array.isArray(data) ? data : [],
     };
   }
 
   async putGrants(principalId: string, grants: Grant[], ifMatch: string): Promise<VersionedGrants> {
+    const sendIfMatch = normalizeGrantsEtag(ifMatch) ?? this.grantsEtagCache.get(principalId) ?? '"1"';
     const { data, headers } = await this.request<Grant[]>(
       'PUT',
       `/api/admin/principals/${encodeURIComponent(principalId)}/grants`,
-      { json: grants, headers: { 'If-Match': ifMatch } },
+      { json: grants, headers: { 'If-Match': sendIfMatch } },
     );
+    const headerEtag = normalizeGrantsEtag(headers.get('ETag') ?? headers.get('etag'));
+    const nextEtag = headerEtag ?? nextNumericEtag(sendIfMatch) ?? sendIfMatch;
+    this.grantsEtagCache.set(principalId, nextEtag);
     return {
-      etag: headers.get('ETag') ?? ifMatch,
+      etag: nextEtag,
+      etagFromHeader: Boolean(headerEtag),
       grants: Array.isArray(data) ? data : grants,
     };
   }

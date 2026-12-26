@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildCreateCallPayload,
+  buildWindowTextInputPayload,
   clientPixelToWindowPixel,
   getMissingGlobalPermissions,
   isCimdClientId,
@@ -9,11 +11,14 @@ import {
   isValidWindowsPath,
   joinWindowsPath,
   mergeGlobalAllowGrants,
+  nextNumericEtag,
+  normalizeGrantsEtag,
   normalizeHubUrl,
   normalizeSha256IfMatch,
   parentWindowsPath,
   simulatePermission,
   validateSettingPatch,
+  validateWindowTextInput,
 } from './rules';
 
 test('normalizeHubUrl enforces https except loopback', () => {
@@ -183,6 +188,22 @@ test('v0.1.3 screen targets, Windows paths, and grant helpers', () => {
   assert.deepEqual(getMissingGlobalPermissions(merged, ['file.read', 'device.view']), []);
 });
 
+test('normalizeGrantsEtag and nextNumericEtag handle weak and unquoted ETags', () => {
+  assert.equal(normalizeGrantsEtag('"1"'), '"1"');
+  assert.equal(normalizeGrantsEtag('W/"2"'), '"2"');
+  assert.equal(normalizeGrantsEtag('w/ "12" '), '"12"');
+  assert.equal(normalizeGrantsEtag('3'), '"3"');
+  assert.equal(normalizeGrantsEtag(''), undefined);
+  assert.equal(normalizeGrantsEtag(null), undefined);
+  assert.equal(normalizeGrantsEtag('W/""'), undefined);
+
+  assert.equal(nextNumericEtag('"1"'), '"2"');
+  assert.equal(nextNumericEtag('W/"5"'), '"6"');
+  assert.equal(nextNumericEtag('9'), '"10"');
+  assert.equal(nextNumericEtag('"abc"'), undefined);
+  assert.equal(nextNumericEtag(undefined), undefined);
+});
+
 test('validateSettingPatch emits only modified in-range integer keys', () => {
   const current = {
     challenge_sec: { value: 60, default: 60, min: 10, max: 300 },
@@ -199,4 +220,46 @@ test('validateSettingPatch emits only modified in-range integer keys', () => {
 
 test('clientPixelToWindowPixel scales accurately to physical pixels', () => {
   assert.deepEqual(clientPixelToWindowPixel(250, 100, 500, 400, 1920, 1080), { x: 960, y: 270 });
+});
+
+test('buildCreateCallPayload enforces mcphub v0.1.5 call enums and bounds', () => {
+  const ok = buildCreateCallPayload({
+    target_id: ' owner ',
+    kind: 'task',
+    urgency: 'urgent',
+    detail_ref: ' apr_123 ',
+  });
+  assert.deepEqual(ok, {
+    ok: true,
+    payload: { target_id: 'owner', kind: 'task', urgency: 'urgent', detail_ref: 'apr_123' },
+  });
+
+  // Invalid legacy 'notice' kind must be rejected before hitting the Hub
+  assert.equal(buildCreateCallPayload({ target_id: 'ai_1', kind: 'notice', urgency: 'normal' }).ok, false);
+  assert.equal(buildCreateCallPayload({ target_id: 'ai_1', kind: 'task', urgency: 'critical' }).ok, false);
+  assert.equal(buildCreateCallPayload({ target_id: '', kind: 'task' }).ok, false);
+  assert.equal(buildCreateCallPayload({ target_id: 'ai_1', kind: 'task', detail_ref: 'x'.repeat(1025) }).ok, false);
+});
+
+test('v0.1.5 window text input validation and payloads match mcphub-agent', () => {
+  assert.deepEqual(validateWindowTextInput('paste', '日本語テスト\n改行'), { ok: true, delayMs: 15 });
+  assert.equal(validateWindowTextInput('paste', 'abc\0def').ok, false);
+  assert.equal(validateWindowTextInput('paste', '').ok, false);
+
+  assert.deepEqual(validateWindowTextInput('type_keys', 'Hello 123!\t\n', 999), { ok: true, delayMs: 200 });
+  assert.deepEqual(validateWindowTextInput('type_keys', 'abc', -10), { ok: true, delayMs: 0 });
+  assert.equal(validateWindowTextInput('type_keys', 'あいう').ok, false);
+
+  assert.deepEqual(
+    buildWindowTextInputPayload({ captureId: 'cap_1', mode: 'paste', text: 'テスト', restoreClipboard: false }),
+    { capture_id: 'cap_1', action: 'paste', text: 'テスト', restore_clipboard: false },
+  );
+  assert.deepEqual(
+    buildWindowTextInputPayload({ captureId: 'cap_1', mode: 'type_keys', text: 'hi', delayMs: 25 }),
+    { capture_id: 'cap_1', action: 'type_keys', text: 'hi', delay_ms: 25 },
+  );
+  assert.deepEqual(
+    buildWindowTextInputPayload({ captureId: 'cap_1', mode: 'text', text: 'hi' }),
+    { capture_id: 'cap_1', action: 'text', text: 'hi' },
+  );
 });

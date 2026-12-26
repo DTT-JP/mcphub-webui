@@ -3,12 +3,14 @@ import { ArrowUp, Camera, FolderOpen, Monitor, Play, RefreshCw, ShieldAlert, Squ
 import { useHub } from '../context/HubContext';
 import { base64ToText } from '../lib/crypto';
 import {
+  buildWindowTextInputPayload,
   clientPixelToWindowPixel,
   formatBytes,
   isScreenTarget,
   isValidWindowsPath,
   normalizeSha256IfMatch,
   parentWindowsPath,
+  validateWindowTextInput,
 } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
@@ -20,6 +22,7 @@ import {
   type SharedFileItem,
   type SignState,
   type WindowInfo,
+  type WindowInputMode,
 } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
 import {
@@ -67,11 +70,14 @@ export function DevicesView() {
   const [signTtl, setSignTtl] = useState('');
   const [savingSign, setSavingSign] = useState(false);
 
-  // Windows & screen capture (v0.1.3 supports screen, screen:all, monitor:N)
+  // Windows & screen capture (v0.1.5 supports screen, screen:all, monitor:N and paste/type_keys input)
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [selectedWindowId, setSelectedWindowId] = useState('screen');
   const [capture, setCapture] = useState<ScreenshotResult | null>(null);
   const [inputText, setInputText] = useState('');
+  const [inputMode, setInputMode] = useState<WindowInputMode>('text');
+  const [restoreClipboard, setRestoreClipboard] = useState(true);
+  const [typeDelayMs, setTypeDelayMs] = useState('15');
   const [inputKey, setInputKey] = useState('Return');
   const [clickButton, setClickButton] = useState<'left' | 'double' | 'right' | 'middle'>('left');
   const [lastClickCoord, setLastClickCoord] = useState<{ x: number; y: number } | null>(null);
@@ -85,7 +91,7 @@ export function DevicesView() {
   const [jobOutputText, setJobOutputText] = useState('');
   const [runningJob, setRunningJob] = useState(false);
 
-  // Device files & direct transfers (Windows paths required by v0.1.3 devicePath)
+  // Device files & direct transfers (Windows paths required by v0.1.5 devicePath)
   const [dirPath, setDirPath] = useState('C:/');
   const [deviceFiles, setDeviceFiles] = useState<DeviceFileEntry[]>([]);
   const [editingPath, setEditingPath] = useState('');
@@ -296,18 +302,35 @@ export function DevicesView() {
       pushToast({
         tone: 'warning',
         title: '先に対象ウィンドウを撮影してください',
-        detail: 'mcphub v0.1.3 の入力操作には有効な capture_id が必要です。',
+        detail: 'mcphub v0.1.5 の入力操作には有効な capture_id が必要です。',
       });
       return;
     }
+    const parsedDelay = typeDelayMs.trim() ? Number(typeDelayMs.trim()) : 15;
+    const check = validateWindowTextInput(inputMode, inputText, parsedDelay);
+    if (!check.ok) {
+      pushToast({ tone: 'warning', title: '入力内容を確認してください', detail: check.error });
+      return;
+    }
     try {
-      await client.sendWindowInput(selectedId, selectedWindowId, {
-        capture_id: capture.capture_id,
-        action: 'text',
+      const payload = buildWindowTextInputPayload({
+        captureId: capture.capture_id,
+        mode: inputMode,
         text: inputText,
+        delayMs: check.delayMs,
+        restoreClipboard,
       });
+      await client.sendWindowInput(selectedId, selectedWindowId, payload);
       setInputText('');
-      pushToast({ tone: 'success', title: '文字入力を送信しました' });
+      pushToast({
+        tone: 'success',
+        title:
+          inputMode === 'paste'
+            ? '貼り付け入力 (paste) を送信しました'
+            : inputMode === 'type_keys'
+              ? `1文字ずつ入力 (type_keys, ${check.delayMs}ms) を送信しました`
+              : '文字入力を送信しました',
+      });
     } catch (err) {
       handleError(err);
     }
@@ -319,7 +342,7 @@ export function DevicesView() {
       pushToast({
         tone: 'warning',
         title: '先に対象ウィンドウを撮影してください',
-        detail: 'mcphub v0.1.3 のキー送信には有効な capture_id が必要です。',
+        detail: 'mcphub v0.1.5 のキー送信には有効な capture_id が必要です。',
       });
       return;
     }
@@ -406,7 +429,7 @@ export function DevicesView() {
       pushToast({
         tone: 'warning',
         title: 'Windows 形式でパスを指定してください',
-        detail: 'mcphub v0.1.3 では C:/ のようなドライブ文字付き絶対パスが必要です。',
+        detail: 'mcphub v0.1.5 では C:/ のようなドライブ文字付き絶対パスが必要です。',
       });
       return;
     }
@@ -487,7 +510,7 @@ export function DevicesView() {
     <div>
       <PageHeader
         title="PC・画面操作"
-        description="v0.1.3 準拠の表札管理、画面全体・ウィンドウ撮影、入力、コマンド実行、直接ファイル転送。"
+        description="v0.1.5 準拠の表札管理、画面全体・ウィンドウ撮影、入力（text / paste / type_keys）、コマンド実行、直接ファイル転送。"
         actions={
           <Button variant="secondary" onClick={() => void loadDevices()} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -505,7 +528,7 @@ export function DevicesView() {
                 登録済みの PC が {hiddenDevices.length} 台ありますが、権限不足で非表示になっています
               </p>
               <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                mcphub v0.1.3 ではオーナー（admin）にも device.view の初期権限がありません。対象:{' '}
+                mcphub v0.1.5 ではオーナー（admin）にも device.view の初期権限がありません。対象:{' '}
                 {hiddenDevices.map((d, idx) => (
                   <span key={d.id}>
                     {idx > 0 ? '、' : ''}
@@ -701,7 +724,7 @@ export function DevicesView() {
               <section className="lg:col-span-4 space-y-4">
                 <div className="panel rounded-xl overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-                    <h2 className="text-sm font-semibold">画面全体（v0.1.3）</h2>
+                    <h2 className="text-sm font-semibold">画面全体（v0.1.5）</h2>
                   </div>
                   <ul className="divide-y divide-slate-200 dark:divide-slate-800">
                     {screenTargets.map((target) => {
@@ -857,42 +880,91 @@ export function DevicesView() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                  <div className="sm:col-span-6 flex gap-2">
-                    <input
-                      type="text"
-                      aria-label="入力テキスト"
-                      value={inputText}
+                <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <select
+                      aria-label="文字入力方式"
+                      value={inputMode}
                       disabled={isScreenCaptureTarget}
-                      onChange={(e) => setInputText(e.target.value)}
-                      placeholder="ウィンドウへ送信する文字列"
-                      className={inputClass}
-                    />
-                    <Button
-                      variant="secondary"
-                      disabled={!selectedWindowId || !inputText || isScreenCaptureTarget}
-                      onClick={() => void handleSendText()}
+                      onChange={(e) => setInputMode(e.target.value as WindowInputMode)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] shrink-0 disabled:opacity-50"
                     >
-                      文字送信
-                    </Button>
+                      <option value="text">通常文字 (text)</option>
+                      <option value="paste">貼付 Ctrl+V (paste)</option>
+                      <option value="type_keys">1文字ずつ (type_keys)</option>
+                    </select>
+                    {inputMode === 'paste' && (
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                        <input
+                          type="checkbox"
+                          checked={restoreClipboard}
+                          disabled={isScreenCaptureTarget}
+                          onChange={(e) => setRestoreClipboard(e.target.checked)}
+                          className="rounded border-slate-300 dark:border-slate-600"
+                        />
+                        <span>貼付後にクリップボードを復元</span>
+                      </label>
+                    )}
+                    {inputMode === 'type_keys' && (
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                        <span>文字間隔</span>
+                        <input
+                          type="number"
+                          aria-label="文字間隔(ms)"
+                          min={0}
+                          max={200}
+                          value={typeDelayMs}
+                          disabled={isScreenCaptureTarget}
+                          onChange={(e) => setTypeDelayMs(e.target.value)}
+                          className="w-16 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
+                        />
+                        <span>ms（ASCII のみ）</span>
+                      </label>
+                    )}
                   </div>
-                  <div className="sm:col-span-6 flex gap-2">
-                    <input
-                      type="text"
-                      aria-label="送信キー"
-                      value={inputKey}
-                      disabled={isScreenCaptureTarget}
-                      onChange={(e) => setInputKey(e.target.value)}
-                      placeholder="例: Ctrl+C, Return"
-                      className={`${inputClass} font-mono`}
-                    />
-                    <Button
-                      variant="secondary"
-                      disabled={!selectedWindowId || !inputKey || isScreenCaptureTarget}
-                      onClick={() => void handleSendKey()}
-                    >
-                      キー送信
-                    </Button>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                    <div className="sm:col-span-6 flex gap-2">
+                      <input
+                        type="text"
+                        aria-label="入力テキスト"
+                        value={inputText}
+                        disabled={isScreenCaptureTarget}
+                        onChange={(e) => setInputText(e.target.value)}
+                        placeholder={
+                          inputMode === 'paste'
+                            ? '貼り付ける文字列（IME/Electron向け）'
+                            : inputMode === 'type_keys'
+                              ? 'ASCII 文字列（例: hello world）'
+                              : 'ウィンドウへ送信する文字列'
+                        }
+                        className={inputClass}
+                      />
+                      <Button
+                        variant="secondary"
+                        disabled={!selectedWindowId || !inputText || isScreenCaptureTarget}
+                        onClick={() => void handleSendText()}
+                      >
+                        {inputMode === 'paste' ? '貼付送信' : inputMode === 'type_keys' ? '打鍵送信' : '文字送信'}
+                      </Button>
+                    </div>
+                    <div className="sm:col-span-6 flex gap-2">
+                      <input
+                        type="text"
+                        aria-label="送信キー"
+                        value={inputKey}
+                        disabled={isScreenCaptureTarget}
+                        onChange={(e) => setInputKey(e.target.value)}
+                        placeholder="例: Ctrl+C, Return"
+                        className={`${inputClass} font-mono`}
+                      />
+                      <Button
+                        variant="secondary"
+                        disabled={!selectedWindowId || !inputKey || isScreenCaptureTarget}
+                        onClick={() => void handleSendKey()}
+                      >
+                        キー送信
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </section>

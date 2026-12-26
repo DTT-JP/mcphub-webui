@@ -206,7 +206,7 @@ export function FilesView() {
                   : `オーナーに未付与の共有ファイル権限があります（${missingFilePerms.join(', ')}）`}
               </p>
               <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                mcphub v0.1.3 ではオーナー（admin）にも file.read / file.write / file.delete の初期権限がありません。共有ファイルには PC やフォルダを指定しない全体権限が必要です。
+                mcphub v0.1.5 ではオーナー（admin）にも file.read / file.write / file.delete の初期権限がありません。共有ファイルには PC やフォルダを指定しない全体権限が必要です。
               </p>
             </div>
           </div>

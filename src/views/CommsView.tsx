@@ -1,9 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw, Send, ShieldAlert } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
-import { formatDateTime } from '../lib/rules';
-import type { CallItem, MailItem, Principal, SharedFileItem } from '../types/mcphub';
+import { buildCreateCallPayload, formatDateTime } from '../lib/rules';
+import {
+  CALL_KIND_LABELS,
+  CALL_KINDS,
+  URGENCY_OPTIONS,
+  type CallItem,
+  type CallKind,
+  type MailItem,
+  type Principal,
+  type SharedFileItem,
+  type Urgency,
+} from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
 import {
   Button,
@@ -28,12 +38,16 @@ export function CommsView() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mailForbidden, setMailForbidden] = useState(false);
+  const [callForbidden, setCallForbidden] = useState(false);
   const [granting, setGranting] = useState(false);
 
-  // Create call form
+  // Hub's GET /api/v1/calls omits claim_id; cache it in memory after claim succeeds
+  const [claimIds, setClaimIds] = useState<Record<string, string>>({});
+
+  // Create call form (v0.1.5 requires kind in CALL_KINDS; 'notice' causes 400 bad_args)
   const [callTarget, setCallTarget] = useState('');
-  const [callUrgency, setCallUrgency] = useState('normal');
-  const [callKind, setCallKind] = useState('notice');
+  const [callUrgency, setCallUrgency] = useState<Urgency>('normal');
+  const [callKind, setCallKind] = useState<CallKind>('task');
   const [callDetailRef, setCallDetailRef] = useState('');
 
   // Send mail form
@@ -41,8 +55,14 @@ export function CommsView() {
   const [mailTo, setMailTo] = useState('');
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
-  const [mailUrgency, setMailUrgency] = useState('normal');
+  const [mailUrgency, setMailUrgency] = useState<Urgency>('normal');
   const [mailAttachments, setMailAttachments] = useState<string[]>([]);
+
+  // Hub internal/hub/calls.go canReceive() rejects device and disabled principals with 404
+  const receivablePrincipals = useMemo(
+    () => principals.filter((p) => p.kind !== 'device' && !p.disabled),
+    [principals],
+  );
 
   const load = async () => {
     if (!client) return;
@@ -68,7 +88,16 @@ export function CommsView() {
       setSharedFiles(sf.items);
       void refreshDirectory();
       if (ml.items.length > 0 && !selectedMailId) setSelectedMailId(ml.items[0].id);
-      if (pr.length > 0 && !callTarget) setCallTarget(pr.find((p) => p.kind === 'ai')?.id ?? pr[0].id);
+      const validTargets = pr.filter((p) => p.kind !== 'device' && !p.disabled);
+      if (validTargets.length > 0) {
+        setCallTarget((prev) =>
+          validTargets.some((p) => p.id === prev)
+            ? prev
+            : (validTargets.find((p) => p.kind === 'ai')?.id ?? validTargets[0].id),
+        );
+      } else {
+        setCallTarget((prev) => prev || 'owner');
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : '呼び出し・メールの取得に失敗しました。');
     } finally {
@@ -80,7 +109,10 @@ export function CommsView() {
     setGranting(true);
     try {
       const ok = await grantOwnerPermissions(['call.create', 'mail.use']);
-      if (ok) await load();
+      if (ok) {
+        setCallForbidden(false);
+        await load();
+      }
     } finally {
       setGranting(false);
     }
@@ -102,18 +134,27 @@ export function CommsView() {
 
   const handleCreateCall = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!client || !callTarget) return;
+    if (!client) return;
+    const built = buildCreateCallPayload({
+      target_id: callTarget,
+      kind: callKind,
+      urgency: callUrgency,
+      detail_ref: callDetailRef,
+    });
+    if (!built.ok) {
+      pushToast({ tone: 'warning', title: '入力内容を確認してください', detail: built.error });
+      return;
+    }
     try {
-      await client.createCall({
-        target_id: callTarget,
-        kind: callKind.trim() || 'notice',
-        urgency: callUrgency,
-        detail_ref: callDetailRef.trim() || undefined,
-      });
+      await client.createCall(built.payload);
       setCallDetailRef('');
+      setCallForbidden(false);
       pushToast({ tone: 'success', title: '呼び出しを作成しました' });
       await load();
     } catch (err) {
+      if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
+        setCallForbidden(true);
+      }
       handleError(err);
     }
   };
@@ -124,11 +165,21 @@ export function CommsView() {
   ) => {
     if (!client) return;
     try {
+      const knownClaimId = claimIds[item.id] || item.claim_id || '';
       const body =
         action === 'renew' || action === 'done' || action === 'failed'
-          ? { claim_id: item.claim_id || '' }
+          ? { claim_id: knownClaimId }
           : {};
-      await client.actCall(item.id, action, body);
+      const res = await client.actCall(item.id, action, body);
+      if (action === 'claim' && typeof res.claim_id === 'string' && res.claim_id) {
+        setClaimIds((prev) => ({ ...prev, [item.id]: String(res.claim_id) }));
+      } else if (action === 'done' || action === 'failed' || action === 'cancel') {
+        setClaimIds((prev) => {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+      }
       pushToast({ tone: 'info', title: `呼び出しを更新しました (${action})` });
       await load();
     } catch (err) {
@@ -196,33 +247,64 @@ export function CommsView() {
 
       {tab === 'calls' && (
         <div className="space-y-6">
+          {callForbidden && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                    呼び出し作成の権限（call.create）が付与されていません
+                  </p>
+                  <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
+                    mcphub v0.1.5 ではオーナー（admin）にも call.create / mail.use の初期権限がありません。
+                  </p>
+                </div>
+              </div>
+              <Button size="sm" variant="primary" disabled={granting} onClick={() => void handleGrantComms()}>
+                {granting ? '付与中...' : '権限を付与'}
+              </Button>
+            </div>
+          )}
+
           <form onSubmit={(e) => void handleCreateCall(e)} className="panel rounded-xl p-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end">
             <div className="md:col-span-3">
-              <Field label="宛先主体" htmlFor="call-target">
+              <Field label="宛先主体（PC除外）" htmlFor="call-target">
                 <select id="call-target" value={callTarget} onChange={(e) => setCallTarget(e.target.value)} className={inputClass}>
-                  {principals.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
+                  {receivablePrincipals.length > 0 ? (
+                    receivablePrincipals.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.kind})
+                      </option>
+                    ))
+                  ) : (
+                    <option value="owner">オーナー (owner)</option>
+                  )}
+                </select>
+              </Field>
+            </div>
+            <div className="md:col-span-2">
+              <Field label="緊急度" htmlFor="call-urgency">
+                <select id="call-urgency" value={callUrgency} onChange={(e) => setCallUrgency(e.target.value as Urgency)} className={inputClass}>
+                  {URGENCY_OPTIONS.map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <div className="md:col-span-3">
+              <Field label="種別" htmlFor="call-kind">
+                <select id="call-kind" value={callKind} onChange={(e) => setCallKind(e.target.value as CallKind)} className={inputClass}>
+                  {CALL_KINDS.map((k) => (
+                    <option key={k} value={k}>
+                      {CALL_KIND_LABELS[k]}
                     </option>
                   ))}
                 </select>
               </Field>
             </div>
             <div className="md:col-span-2">
-              <Field label="緊急度" htmlFor="call-urgency">
-                <select id="call-urgency" value={callUrgency} onChange={(e) => setCallUrgency(e.target.value)} className={inputClass}>
-                  <option value="low">low</option>
-                  <option value="normal">normal</option>
-                  <option value="high">high</option>
-                </select>
-              </Field>
-            </div>
-            <div className="md:col-span-2">
-              <Field label="種別" htmlFor="call-kind">
-                <input id="call-kind" type="text" value={callKind} onChange={(e) => setCallKind(e.target.value)} className={inputClass} />
-              </Field>
-            </div>
-            <div className="md:col-span-3">
               <Field label="参照ID（任意）" htmlFor="call-ref">
                 <input id="call-ref" type="text" value={callDetailRef} onChange={(e) => setCallDetailRef(e.target.value)} placeholder="apr_... / fil_..." className={`${inputClass} font-mono`} />
               </Field>
@@ -238,7 +320,7 @@ export function CommsView() {
             {loading ? (
               <SkeletonRows rows={4} />
             ) : calls.length === 0 ? (
-              <EmptyState title="呼び出しはありません" description="AI や持ち主宛の呼び出しを作成できます。" />
+              <EmptyState title="呼び出しはありません" description="自分宛の呼び出しがここに表示されます。AI や持ち主宛の呼び出しを上から作成できます。" />
             ) : (
               <ul className="divide-y divide-slate-200 dark:divide-slate-800">
                 {calls.map((c) => {
@@ -323,7 +405,7 @@ export function CommsView() {
                     メールの送受信権限（mail.use）が付与されていません
                   </p>
                   <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                    mcphub v0.1.3 ではオーナー（admin）にも mail.use / call.create の初期権限がありません。
+                    mcphub v0.1.5 ではオーナー（admin）にも mail.use / call.create の初期権限がありません。
                   </p>
                 </div>
               </div>
@@ -437,10 +519,12 @@ export function CommsView() {
                   </Field>
                 </div>
                 <Field label="緊急度" htmlFor="mail-urgency">
-                  <select id="mail-urgency" value={mailUrgency} onChange={(e) => setMailUrgency(e.target.value)} className={inputClass}>
-                    <option value="low">low</option>
-                    <option value="normal">normal</option>
-                    <option value="high">high</option>
+                  <select id="mail-urgency" value={mailUrgency} onChange={(e) => setMailUrgency(e.target.value as Urgency)} className={inputClass}>
+                    {URGENCY_OPTIONS.map((u) => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
                   </select>
                 </Field>
               </div>

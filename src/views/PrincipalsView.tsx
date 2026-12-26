@@ -1,14 +1,17 @@
-import { useEffect, useState } from 'react';
-import { Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { mergeGlobalAllowGrants, simulatePermission } from '../lib/rules';
+import { HubApiError } from '../lib/api';
+import { mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
+  GRANT_PRESETS,
   type Grant,
   type GrantEffect,
   type PermissionName,
   type Principal,
 } from '../types/mcphub';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
 import {
   Button,
@@ -33,15 +36,27 @@ export function PrincipalsView() {
   const [newName, setNewName] = useState('');
   const [newKind, setNewKind] = useState<'ai' | 'device'>('ai');
 
+  // Delete principal (v0.1.4+ 端末の抹消)
+  const [deleteTarget, setDeleteTarget] = useState<Principal | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
   // Token issuance
   const [tokenLabel, setTokenLabel] = useState('');
   const [tokenTtl, setTokenTtl] = useState('');
   const [issuedSecret, setIssuedSecret] = useState<{ id: string; token: string } | null>(null);
 
-  // Grants matrix
+  // Grants matrix & ETag state
   const [grants, setGrants] = useState<Grant[]>([]);
   const [grantsEtag, setGrantsEtag] = useState('"1"');
+  const [etagFromHeader, setEtagFromHeader] = useState<boolean>(true);
   const [savingGrants, setSavingGrants] = useState(false);
+  const [grantsConflict, setGrantsConflict] = useState<{
+    message: string;
+    latestGrants?: Grant[];
+    latestEtag?: string;
+    headerMissing?: boolean;
+  } | null>(null);
+  const grantsReqRef = useRef(0);
 
   // Spec §3 simulator
   const [simPerm, setSimPerm] = useState<PermissionName>('file.read');
@@ -60,6 +75,8 @@ export function PrincipalsView() {
         setSelectedId((prev) =>
           list.some((p) => p.id === prev) ? prev : (list.find((p) => p.kind === 'ai')?.id ?? list[0].id),
         );
+      } else {
+        setSelectedId('');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '主体一覧の取得に失敗しました。');
@@ -70,11 +87,16 @@ export function PrincipalsView() {
 
   const loadGrants = async (principalId: string) => {
     if (!client || !principalId) return;
+    const reqId = ++grantsReqRef.current;
     try {
       const res = await client.getGrants(principalId);
+      if (reqId !== grantsReqRef.current) return;
       setGrants(res.grants);
-      setGrantsEtag(res.etag);
+      setGrantsEtag(normalizeGrantsEtag(res.etag) ?? '"1"');
+      setEtagFromHeader(res.etagFromHeader !== false);
+      setGrantsConflict(null);
     } catch (err) {
+      if (reqId !== grantsReqRef.current) return;
       handleError(err);
     }
   };
@@ -85,6 +107,7 @@ export function PrincipalsView() {
 
   useEffect(() => {
     setIssuedSecret(null);
+    setGrantsConflict(null);
     if (selectedId) void loadGrants(selectedId);
   }, [selectedId]);
 
@@ -116,6 +139,27 @@ export function PrincipalsView() {
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!client || !deleteTarget) return;
+    setDeleting(true);
+    try {
+      await client.deletePrincipal(deleteTarget.id);
+      pushToast({
+        tone: 'success',
+        title: '主体を完全に削除しました',
+        detail: `${deleteTarget.name}（トークン・権限・表札を抹消）`,
+      });
+      const removedId = deleteTarget.id;
+      setDeleteTarget(null);
+      if (selectedId === removedId) setSelectedId('');
+      await loadPrincipals();
+    } catch (err) {
+      handleError(err, '主体の削除に失敗しました');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const handleIssueToken = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!client || !selected || (selected.kind !== 'ai' && selected.kind !== 'device')) return;
@@ -133,8 +177,10 @@ export function PrincipalsView() {
     }
   };
 
-  const handleSaveGrants = async () => {
+  const saveGrantsWithEtag = async (ifMatchValue: string) => {
     if (!client || !selectedId) return;
+    const reqId = ++grantsReqRef.current;
+    const normalizedIfMatch = normalizeGrantsEtag(ifMatchValue) ?? '"1"';
     setSavingGrants(true);
     try {
       const cleaned = grants.map((g) => {
@@ -144,23 +190,72 @@ export function PrincipalsView() {
         if (g.expires_at) row.expires_at = g.expires_at;
         return row;
       });
-      const res = await client.putGrants(selectedId, cleaned, grantsEtag);
+      const res = await client.putGrants(selectedId, cleaned, normalizedIfMatch);
+      if (reqId !== grantsReqRef.current) return;
       setGrants(res.grants);
-      setGrantsEtag(res.etag);
+      const nextEtag = normalizeGrantsEtag(res.etag) ?? nextNumericEtag(normalizedIfMatch) ?? normalizedIfMatch;
+      setGrantsEtag(nextEtag);
+      setEtagFromHeader(res.etagFromHeader !== false);
+      setGrantsConflict(null);
       await refreshDirectory();
-      pushToast({ tone: 'success', title: '権限ルールを保存しました', detail: `ETag ${res.etag}` });
+      pushToast({
+        tone: 'success',
+        title: '権限ルールを保存しました',
+        detail: `ETag ${nextEtag}${res.etagFromHeader === false ? '（推定）' : ''}`,
+      });
     } catch (err) {
-      handleError(err);
+      if (reqId !== grantsReqRef.current) return;
+      if (
+        err instanceof HubApiError &&
+        (err.payload.status === 412 || err.payload.code === 'precondition_failed' || err.payload.status === 428)
+      ) {
+        // Re-fetch latest server ETag without wiping the user's draft edits.
+        try {
+          const latest = await client.getGrants(selectedId);
+          if (reqId !== grantsReqRef.current) return;
+          const headerOk = latest.etagFromHeader !== false;
+          const latestTag = normalizeGrantsEtag(latest.etag) ?? normalizedIfMatch;
+          setEtagFromHeader(headerOk);
+          if (headerOk) {
+            setGrantsEtag(latestTag);
+            setGrantsConflict({
+              message: `サーバー側の権限バージョンは ${latestTag} に更新されています。`,
+              latestGrants: latest.grants,
+              latestEtag: latestTag,
+              headerMissing: false,
+            });
+          } else {
+            const bumped = nextNumericEtag(normalizedIfMatch) ?? normalizedIfMatch;
+            setGrantsEtag(bumped);
+            setGrantsConflict({
+              message:
+                'プロキシまたは CORS の影響で応答ヘッダーの ETag を読み取れませんでした。バージョンを +1 進めました（ページ再読込直後などは下の If-Match 欄で数値を合わせられます）。',
+              latestGrants: latest.grants,
+              latestEtag: bumped,
+              headerMissing: true,
+            });
+          }
+        } catch {
+          setGrantsConflict({
+            message: '競合が発生し、最新 ETag の再取得にも失敗しました。「更新」を押してください。',
+          });
+        }
+        handleError(err);
+      } else {
+        handleError(err);
+      }
     } finally {
-      setSavingGrants(false);
+      if (reqId === grantsReqRef.current) setSavingGrants(false);
     }
   };
 
-  const handleGrantAllToSelected = () => {
-    setGrants((prev) => mergeGlobalAllowGrants(prev, ALL_PERMISSIONS));
+  const handleApplyPreset = (presetId: string) => {
+    const preset = GRANT_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setGrants((prev) => mergeGlobalAllowGrants(prev, preset.permissions));
     pushToast({
       tone: 'info',
-      title: '不足している全権限を編集リストに追加しました',
+      title: `「${preset.label}」の権限を編集リストに追加しました`,
       detail: '「権限を保存」を押して反映してください。',
     });
   };
@@ -182,7 +277,7 @@ export function PrincipalsView() {
     <div>
       <PageHeader
         title="主体・トークン・権限"
-        description="AI・PC 主体の管理、一回限り表示のトークン発行、If-Match 排他制御付きの権限エディタと判定シミュレーターです。"
+        description="AI・PC 主体の管理・抹消、トークン発行、If-Match 排他制御付きの権限エディタと判定シミュレーター。"
         actions={
           <Button variant="secondary" onClick={() => void loadPrincipals()} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -277,13 +372,19 @@ export function PrincipalsView() {
                   </p>
                 </div>
                 {selected.kind !== 'admin' && (
-                  <Button
-                    size="sm"
-                    variant={selected.disabled ? 'primary' : 'secondary'}
-                    onClick={() => void handleToggleDisabled(selected)}
-                  >
-                    {selected.disabled ? '有効化する' : '無効化する'}
-                  </Button>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant={selected.disabled ? 'primary' : 'secondary'}
+                      onClick={() => void handleToggleDisabled(selected)}
+                    >
+                      {selected.disabled ? '有効化する' : '無効化する'}
+                    </Button>
+                    <Button size="sm" variant="danger" onClick={() => setDeleteTarget(selected)}>
+                      <Trash2 className="w-3.5 h-3.5" />
+                      完全削除
+                    </Button>
+                  </div>
                 )}
               </div>
 
@@ -326,19 +427,23 @@ export function PrincipalsView() {
               )}
 
               <div className="panel rounded-xl p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold">権限ルール（If-Match: {grantsEtag}）</h3>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold">権限ルール（If-Match: {grantsEtag}）</h3>
+                      <button
+                        type="button"
+                        onClick={() => void loadGrants(selected.id)}
+                        className="text-xs text-blue-600 dark:text-blue-400 hover:underline"
+                      >
+                        権限を再読込
+                      </button>
+                    </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      パスが深い指定が優先され、同じ深さでは「拒否 &gt; 承認必須 &gt; 許可」。mcphub v0.1.3 ではオーナー（admin）にも /api/v1/* の初期権限がないため、明示的な許可付与が必要です。
+                      パスが深い指定が優先され、同じ深さでは「拒否 &gt; 承認必須 &gt; 許可」。mcphub v0.1.5 ではオーナー（admin）にも /api/v1/* の初期権限がないため、明示的な許可付与が必要です。
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {selected.kind === 'admin' && (
-                      <Button size="sm" variant="secondary" onClick={handleGrantAllToSelected}>
-                        全権限を追加（オーナー向け）
-                      </Button>
-                    )}
                     <Button
                       size="sm"
                       variant="secondary"
@@ -347,17 +452,103 @@ export function PrincipalsView() {
                       <Plus className="w-3.5 h-3.5" />
                       ルール追加
                     </Button>
-                    <Button size="sm" variant="primary" disabled={savingGrants} onClick={() => void handleSaveGrants()}>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={savingGrants}
+                      onClick={() => void saveGrantsWithEtag(grantsEtag)}
+                    >
                       <Save className="w-3.5 h-3.5" />
                       {savingGrants ? '保存中...' : '権限を保存'}
                     </Button>
                   </div>
                 </div>
 
+                {/* v0.1.5 quick presets */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs text-slate-500 dark:text-slate-400 mr-1">プリセット追加:</span>
+                  {GRANT_PRESETS.filter((p) => (selected.kind === 'admin' ? true : p.id !== 'all')).map((preset) => (
+                    <Button
+                      key={preset.id}
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => handleApplyPreset(preset.id)}
+                      title={preset.description}
+                    >
+                      {preset.id === 'all' ? '全権限を追加（オーナー向け）' : preset.label}
+                    </Button>
+                  ))}
+                  {selected.kind !== 'admin' && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => handleApplyPreset('all')}
+                      title="すべての権限（11種）"
+                    >
+                      全権限（11種）
+                    </Button>
+                  )}
+                </div>
+
+                {/* ETag missing or 412 conflict recovery banner */}
+                {(!etagFromHeader || grantsConflict) && (
+                  <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-3.5 space-y-2.5">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                          {grantsConflict ? '権限の保存で競合（412）を検出しました' : 'ETag 応答ヘッダーを読み取れませんでした'}
+                        </p>
+                        <p className="text-xs text-amber-800 dark:text-amber-300">
+                          {grantsConflict?.message ??
+                            'プロキシや CORS 設定により ETag がブラウザに公開されていません。初回保存後は推定値で +1 ずつ追跡しますが、競合時は下の欄で If-Match を調整できます。'}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pl-6">
+                      {(!etagFromHeader || grantsConflict?.headerMissing) && (
+                        <label className="inline-flex items-center gap-1.5 text-xs text-amber-900 dark:text-amber-200">
+                          <span>If-Match:</span>
+                          <input
+                            type="text"
+                            aria-label="If-Match バージョン手動指定"
+                            value={grantsEtag}
+                            onChange={(e) => setGrantsEtag(e.target.value)}
+                            className="w-20 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 px-2 py-1 font-mono text-xs text-slate-900 dark:text-slate-100"
+                          />
+                        </label>
+                      )}
+                      {grantsConflict?.latestGrants && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setGrants(grantsConflict.latestGrants ?? []);
+                            if (grantsConflict.latestEtag) setGrantsEtag(grantsConflict.latestEtag);
+                            setGrantsConflict(null);
+                          }}
+                        >
+                          サーバー内容で読み直す
+                        </Button>
+                      )}
+                      {grantsConflict && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={savingGrants}
+                          onClick={() => void saveGrantsWithEtag(grantsConflict.latestEtag ?? grantsEtag)}
+                        >
+                          編集内容で再保存
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {grants.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400 py-4">
                     {selected.kind === 'admin'
-                      ? '個別の権限ルールがありません。mcphub v0.1.3 では /api/v1/*（PC一覧・共有ファイル等）がすべて拒否されます。「全権限を追加（オーナー向け）」から保存してください。'
+                      ? '個別の権限ルールがありません。mcphub v0.1.5 では /api/v1/*（PC一覧・共有ファイル等）がすべて拒否されます。「全権限を追加（オーナー向け）」から保存してください。'
                       : '個別の権限ルールはありません（既定値ルールが適用されます）。'}
                   </p>
                 ) : (
@@ -465,6 +656,21 @@ export function PrincipalsView() {
           )}
         </section>
       </div>
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title="主体を完全に削除（抹消）しますか？"
+        description={
+          deleteTarget
+            ? `「${deleteTarget.name}」(${deleteTarget.id}) をデータベースから完全に削除します。紐づくトークン・権限・表札・緊急停止・承認待ちも同時に抹消されます。監査ログなどの履歴は残ります。この操作は取り消せません。`
+            : ''
+        }
+        confirmLabel="完全に削除する"
+        danger
+        busy={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 }

@@ -67,7 +67,29 @@ export interface Grant {
 export interface VersionedGrants {
   etag: string;
   grants: Grant[];
+  /** True when ETag came directly from the HTTP response header. */
+  etagFromHeader?: boolean;
 }
+
+export interface GrantPreset {
+  id: string;
+  label: string;
+  description: string;
+  permissions: readonly PermissionName[];
+}
+
+export const GRANT_PRESETS: readonly GrantPreset[] = [
+  { id: 'pc-view', label: 'PC閲覧', description: 'PCの一覧と画面撮影', permissions: ['device.view', 'screen.view'] },
+  {
+    id: 'pc-full',
+    label: 'PC操作一式',
+    description: 'PC閲覧・画面・入力・通常コマンド・ファイル操作',
+    permissions: ['device.view', 'screen.view', 'input.control', 'cmd.run', 'file.read', 'file.write', 'file.delete'],
+  },
+  { id: 'files', label: 'ファイル一式', description: '読取・書込・削除', permissions: ['file.read', 'file.write', 'file.delete'] },
+  { id: 'mail', label: 'メール', description: 'Hubメール送受信', permissions: ['mail.use'] },
+  { id: 'all', label: '全権限（11種）', description: 'オーナー向け全権限', permissions: ALL_PERMISSIONS },
+] as const;
 
 export type StopScope = 'all' | 'principal' | 'device' | 'permission';
 
@@ -220,13 +242,39 @@ export interface SharedFileItem {
 
 export type CallState = 'pending' | 'claimed' | 'done' | 'failed' | 'cancelled' | 'expired';
 
+export type CallKind = 'mail' | 'task' | 'board' | 'approval' | 'human_call' | 'job_done';
+
+export const CALL_KINDS: readonly CallKind[] = [
+  'task',
+  'human_call',
+  'mail',
+  'approval',
+  'board',
+  'job_done',
+] as const;
+
+export const CALL_KIND_LABELS: Record<CallKind, string> = {
+  task: 'タスク (task)',
+  human_call: '人間呼び出し (human_call)',
+  mail: 'メール (mail)',
+  approval: '承認 (approval)',
+  board: 'ボード (board)',
+  job_done: 'ジョブ完了 (job_done)',
+};
+
+export type Urgency = 'low' | 'normal' | 'high' | 'urgent';
+
+export const URGENCY_OPTIONS: readonly Urgency[] = ['low', 'normal', 'high', 'urgent'] as const;
+
+export type WindowInputMode = 'text' | 'paste' | 'type_keys';
+
 export interface CallItem {
   seq: number;
   id: string;
   creator_id?: string;
   target_id: string;
-  kind?: string;
-  urgency: string;
+  kind?: CallKind | string;
+  urgency: Urgency | string;
   state: CallState;
   claim_id?: string;
   not_before?: string;

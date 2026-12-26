@@ -1,11 +1,16 @@
-import type {
-  ApiErrorPayload,
-  Grant,
-  GrantEffect,
-  PermissionName,
-  PrincipalKind,
-  SettingBound,
-  SettingsMap,
+import {
+  CALL_KINDS,
+  URGENCY_OPTIONS,
+  type ApiErrorPayload,
+  type CallKind,
+  type Grant,
+  type GrantEffect,
+  type PermissionName,
+  type PrincipalKind,
+  type SettingBound,
+  type SettingsMap,
+  type Urgency,
+  type WindowInputMode,
 } from '../types/mcphub';
 
 export function normalizeHubUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
@@ -278,7 +283,7 @@ export function mergeGlobalAllowGrants(existing: Grant[], toAdd: readonly Permis
 }
 
 /**
- * Mirrors DTT-JP/mcphub v0.1.3 internal/hub/authz.go exactly:
+ * Mirrors DTT-JP/mcphub v0.1.5 internal/hub/authz.go exactly:
  * 1) Disabled / emergency stop / forbidden sign (AI only, non device.view) -> deny
  * 2) Matching grants (device, case-insensitive path prefix, expiry): deepest wins; ties: deny > approve > allow
  *    file.delete falls back to file.write when unmatched (AI becomes approve), and denies if child write is denied
@@ -342,10 +347,36 @@ export function simulatePermission(input: {
   if (input.principalKind === 'admin') {
     return {
       decision: 'deny',
-      reason: 'mcphub v0.1.3 では持ち主（admin）にも /api/v1/* の初期権限がありません。明示的な許可付与が必要です。',
+      reason: 'mcphub v0.1.5 では持ち主（admin）にも /api/v1/* の初期権限がありません。明示的な許可付与が必要です。',
     };
   }
   return { decision: 'deny', reason: '一致する付与がなく、初期値で拒否されます。' };
+}
+
+/**
+ * Normalizes a grants ETag for DTT-JP/mcphub's exact `If-Match` string check (`"N"`).
+ * Proxies/CDNs (e.g. Cloudflare gzip/brotli) may weaken strong ETags (`"2"` -> `W/"2"`),
+ * which Go's strict `r.Header.Get("If-Match") == etag(v)` rejects with 412.
+ */
+export function normalizeGrantsEtag(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  let s = raw.trim();
+  if (!s) return undefined;
+  s = s.replace(/^[wW]\/\s*/, '').trim();
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return undefined;
+  return `"${s.replace(/"/g, '')}"`;
+}
+
+/** Computes the next numeric quoted ETag (`"1"` -> `"2"`) when a proxy strips ETag on PUT. */
+export function nextNumericEtag(current?: string | null): string | undefined {
+  const norm = normalizeGrantsEtag(current);
+  if (!norm) return undefined;
+  const inner = norm.slice(1, -1);
+  if (!/^\d+$/.test(inner)) return undefined;
+  return `"${BigInt(inner) + 1n}"`;
 }
 
 export function classifyApiError(err: ApiErrorPayload): {
@@ -393,7 +424,7 @@ export function classifyApiError(err: ApiErrorPayload): {
     case 'precondition_failed':
       return {
         title: '他の操作で更新されています（競合）',
-        guidance: '最新データを再読み込みしてから変更をやり直してください。',
+        guidance: '最新の ETag / データを再取得してから再保存してください。',
         tone: 'warning',
       };
     case 'rate_limited':
@@ -405,7 +436,7 @@ export function classifyApiError(err: ApiErrorPayload): {
     case 'forbidden':
       return {
         title: '権限が不足しています',
-        guidance: 'mcphub v0.1.3 ではオーナー（admin）にも明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
+        guidance: 'mcphub v0.1.5 ではオーナー（admin）にも明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
         tone: 'error',
       };
     case 'device_offline':
@@ -453,4 +484,125 @@ export function clientPixelToWindowPixel(
   const x = Math.max(0, Math.min(naturalWidth, Math.round((clickX / renderedWidth) * naturalWidth)));
   const y = Math.max(0, Math.min(naturalHeight, Math.round((clickY / renderedHeight) * naturalHeight)));
   return { x, y };
+}
+
+/**
+ * Validates and builds a POST /api/v1/calls request body matching DTT-JP/mcphub v0.1.5 internal/hub/calls.go.
+ * Avoids 400 bad_args caused by unsupported kind/urgency values or oversized detail_ref.
+ */
+export function buildCreateCallPayload(input: {
+  target_id: string;
+  kind: string;
+  urgency?: string;
+  detail_ref?: string;
+  not_before?: string;
+  expires_at?: string;
+}):
+  | {
+      ok: true;
+      payload: {
+        target_id: string;
+        kind: CallKind;
+        urgency: Urgency;
+        detail_ref?: string;
+        not_before?: string;
+        expires_at?: string;
+      };
+    }
+  | { ok: false; error: string } {
+  const targetId = input.target_id.trim();
+  if (!targetId) {
+    return { ok: false, error: '宛先主体を選択してください。' };
+  }
+  const kind = input.kind.trim() as CallKind;
+  if (!(CALL_KINDS as readonly string[]).includes(kind)) {
+    return {
+      ok: false,
+      error: `種別は ${CALL_KINDS.join(' / ')} のいずれかを指定してください。`,
+    };
+  }
+  const urgency = (input.urgency?.trim() || 'normal') as Urgency;
+  if (!(URGENCY_OPTIONS as readonly string[]).includes(urgency)) {
+    return {
+      ok: false,
+      error: `緊急度は ${URGENCY_OPTIONS.join(' / ')} のいずれかを指定してください。`,
+    };
+  }
+  const detailRef = input.detail_ref?.trim() ?? '';
+  if (detailRef.length > 1024) {
+    return { ok: false, error: '参照IDは 1024 文字以内で入力してください。' };
+  }
+  const payload: {
+    target_id: string;
+    kind: CallKind;
+    urgency: Urgency;
+    detail_ref?: string;
+    not_before?: string;
+    expires_at?: string;
+  } = { target_id: targetId, kind, urgency };
+  if (detailRef) payload.detail_ref = detailRef;
+  if (input.not_before?.trim()) payload.not_before = input.not_before.trim();
+  if (input.expires_at?.trim()) payload.expires_at = input.expires_at.trim();
+  return { ok: true, payload };
+}
+
+/**
+ * Validates text input for mcphub-agent v0.1.5 window_input modes (`text`, `paste`, `type_keys`).
+ * Mirrors cmd/mcphub-agent/input_types.go.
+ */
+export function validateWindowTextInput(
+  mode: WindowInputMode,
+  text: string,
+  delayMs?: number,
+): { ok: true; delayMs: number } | { ok: false; error: string } {
+  if (!text) {
+    return { ok: false, error: '送信する文字列を入力してください。' };
+  }
+  if (mode === 'paste') {
+    if (text.includes('\0')) {
+      return { ok: false, error: 'paste では NUL 文字を含められません。' };
+    }
+    const byteLen = new TextEncoder().encode(text).length;
+    if (byteLen > 1 << 20) {
+      return { ok: false, error: 'paste の文字列が長すぎます（最大 1 MiB）。' };
+    }
+  } else if (mode === 'type_keys') {
+    if (text.length > 4096) {
+      return { ok: false, error: 'type_keys の文字列が長すぎます（最大 4096 文字）。' };
+    }
+    for (const ch of text) {
+      const code = ch.codePointAt(0) ?? 0;
+      const isAsciiPrintable = code >= 0x20 && code <= 0x7e;
+      if (!isAsciiPrintable && ch !== '\n' && ch !== '\t') {
+        return {
+          ok: false,
+          error: `type_keys で送信できない文字が含まれています: "${ch}"（ASCII 印字可能文字・改行・タブのみ）`,
+        };
+      }
+    }
+  }
+  const rawDelay = typeof delayMs === 'number' && Number.isFinite(delayMs) ? Math.round(delayMs) : 15;
+  const clampedDelay = Math.max(0, Math.min(200, rawDelay));
+  return { ok: true, delayMs: clampedDelay };
+}
+
+export function buildWindowTextInputPayload(input: {
+  captureId: string;
+  mode: WindowInputMode;
+  text: string;
+  delayMs?: number;
+  restoreClipboard?: boolean;
+}): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    capture_id: input.captureId,
+    action: input.mode,
+    text: input.text,
+  };
+  if (input.mode === 'paste') {
+    base.restore_clipboard = input.restoreClipboard ?? true;
+  } else if (input.mode === 'type_keys') {
+    const raw = typeof input.delayMs === 'number' && Number.isFinite(input.delayMs) ? Math.round(input.delayMs) : 15;
+    base.delay_ms = Math.max(0, Math.min(200, raw));
+  }
+  return base;
 }
