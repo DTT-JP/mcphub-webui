@@ -1,0 +1,6 @@
+{
+  "name": "MCP Hub Web Console",
+  "description": "DTT-JP/mcphub 向けのモダンな Web クライアント。ECDSA P-256 二重署名・PBKDF2/AES-GCM 暗号化鍵保管・Cloudflare Pages ルート配信対応。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

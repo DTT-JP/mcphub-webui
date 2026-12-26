@@ -1,0 +1,628 @@
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  HubRouteState,
+  KeyProfile,
+  ThemePreference,
+  UnlockedKeyMaterial,
+} from '../types/mcphub';
+import {
+  bootstrapClient,
+  HubApiError,
+  loginWithKeys,
+  McpHubApiClient,
+  pollClientPairing,
+  startClientPairing,
+  type HubClientAdapter,
+} from '../lib/api';
+import {
+  decryptKeyProfile,
+  encryptKeyProfile,
+  generateKeyPairMaterial,
+  parseBackupBundle,
+} from '../lib/crypto';
+import {
+  deleteKeyProfile,
+  getAutoLockSec,
+  getLastProfileId,
+  getThemePreference,
+  listKeyProfiles,
+  saveKeyProfile,
+  setAutoLockSec as persistAutoLockSec,
+  setLastProfileId,
+  setThemePreference as persistThemePreference,
+} from '../lib/keystore';
+import { classifyApiError, normalizeHubUrl } from '../lib/rules';
+import { SandboxHubClient } from '../lib/sandbox';
+
+export interface ToastMessage {
+  id: string;
+  tone: 'info' | 'success' | 'warning' | 'error';
+  title: string;
+  detail?: string;
+}
+
+interface PendingReauthState {
+  open: boolean;
+  reason?: string;
+}
+
+interface HubContextValue {
+  // Routing
+  route: HubRouteState;
+  navigate: (to: string, opts?: { replace?: boolean }) => void;
+
+  // Theme
+  theme: ThemePreference;
+  resolvedDark: boolean;
+  setTheme: (pref: ThemePreference) => void;
+
+  // Keystore & Session
+  profiles: KeyProfile[];
+  profilesLoaded: boolean;
+  activeProfile: KeyProfile | null;
+  client: HubClientAdapter | null;
+  isAuthenticated: boolean;
+  isSandbox: boolean;
+  sessionExpiresAt: string | null;
+  reauthValidUntil: string | null;
+  autoLockSec: number;
+  setAutoLockSec: (sec: number) => void;
+
+  // Auth operations
+  unlockAndLogin: (profileId: string, passphrase: string) => Promise<void>;
+  registerBootstrap: (params: {
+    hubUrl: string;
+    name: string;
+    code: string;
+    passphrase: string;
+  }) => Promise<KeyProfile>;
+  beginPairing: (params: {
+    hubUrl: string;
+    name: string;
+    passphrase: string;
+  }) => Promise<{ pairingId: string; code: string; pollSecret: string; draft: KeyProfile }>;
+  checkPairing: (params: {
+    hubUrl: string;
+    pairingId: string;
+    pollSecret: string;
+    draft: KeyProfile;
+  }) => Promise<{ completed: boolean; profile?: KeyProfile }>;
+  enterSandbox: () => void;
+  lockSession: (opts?: { callLogout?: boolean; silent?: boolean }) => Promise<void>;
+  triggerReauthModal: (reason?: string) => Promise<boolean>;
+  confirmReauth: (passphrase?: string) => Promise<void>;
+  cancelReauth: () => void;
+  pendingReauth: PendingReauthState;
+
+  // Keystore management
+  refreshProfiles: () => Promise<void>;
+  removeProfile: (id: string) => Promise<void>;
+  importBackupJson: (jsonText: string) => Promise<KeyProfile>;
+  changePassphrase: (profileId: string, currentPassphrase: string, newPassphrase: string) => Promise<void>;
+
+  // Live overview counters
+  pendingApprovalsCount: number;
+  activeStopsCount: number;
+  refreshBadges: () => Promise<void>;
+
+  // Toasts & error helper
+  toasts: ToastMessage[];
+  pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
+  dismissToast: (id: string) => void;
+  handleError: (err: unknown, fallbackTitle?: string) => void;
+}
+
+const HubContext = createContext<HubContextValue | null>(null);
+
+function readRoute(): HubRouteState {
+  return {
+    path: window.location.pathname || '/',
+    search: window.location.search || '',
+  };
+}
+
+function resolveDarkMode(pref: ThemePreference): boolean {
+  if (pref === 'dark') return true;
+  if (pref === 'light') return false;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+export function HubProvider({ children }: { children: React.ReactNode }) {
+  const [route, setRoute] = useState<HubRouteState>(readRoute);
+  const [theme, setThemeState] = useState<ThemePreference>(getThemePreference);
+  const [resolvedDark, setResolvedDark] = useState<boolean>(() => resolveDarkMode(getThemePreference()));
+  const [autoLockSec, setAutoLockSecState] = useState<number>(getAutoLockSec);
+
+  const [profiles, setProfiles] = useState<KeyProfile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
+  const [activeProfile, setActiveProfile] = useState<KeyProfile | null>(null);
+  const [client, setClient] = useState<HubClientAdapter | null>(null);
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
+  const [reauthValidUntil, setReauthValidUntil] = useState<string | null>(null);
+
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
+  const [activeStopsCount, setActiveStopsCount] = useState(0);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [pendingReauth, setPendingReauth] = useState<PendingReauthState>({ open: false });
+
+  const unlockedKeysRef = useRef<UnlockedKeyMaterial | null>(null);
+  const clientRef = useRef<HubClientAdapter | null>(null);
+  const activeProfileRef = useRef<KeyProfile | null>(null);
+  const reauthResolverRef = useRef<((ok: boolean) => void) | null>(null);
+  const returnAfterAuthRef = useRef<string | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+
+  clientRef.current = client;
+  activeProfileRef.current = activeProfile;
+
+  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-1), { ...toast, id }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, toast.tone === 'error' ? 6000 : 3000);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const handleError = useCallback(
+    (err: unknown, fallbackTitle?: string) => {
+      if (err instanceof HubApiError) {
+        const info = classifyApiError(err.payload);
+        pushToast({
+          tone: info.tone,
+          title: info.title,
+          detail: info.guidance,
+        });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      pushToast({
+        tone: 'error',
+        title: fallbackTitle || '操作に失敗しました',
+        detail: message,
+      });
+    },
+    [pushToast],
+  );
+
+  // Sync theme to <html>
+  useEffect(() => {
+    const apply = () => {
+      const dark = resolveDarkMode(theme);
+      setResolvedDark(dark);
+      document.documentElement.classList.toggle('dark', dark);
+    };
+    apply();
+    if (theme === 'system') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      mq.addEventListener('change', apply);
+      return () => mq.removeEventListener('change', apply);
+    }
+    return undefined;
+  }, [theme]);
+
+  const setTheme = useCallback((pref: ThemePreference) => {
+    setThemeState(pref);
+    persistThemePreference(pref);
+  }, []);
+
+  const setAutoLockSec = useCallback((sec: number) => {
+    const clamped = Math.max(60, Math.min(3600, Math.floor(sec)));
+    setAutoLockSecState(clamped);
+    persistAutoLockSec(clamped);
+  }, []);
+
+  // History API routing
+  const navigate = useCallback((to: string, opts?: { replace?: boolean }) => {
+    const targetUrl = new URL(to, window.location.origin);
+    const nextPath = targetUrl.pathname || '/';
+    const nextSearch = targetUrl.search || '';
+    const combined = `${nextPath}${nextSearch}`;
+    if (opts?.replace) {
+      window.history.replaceState({}, '', combined);
+    } else if (`${window.location.pathname}${window.location.search}` !== combined) {
+      window.history.pushState({}, '', combined);
+    }
+    setRoute({ path: nextPath, search: nextSearch });
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => setRoute(readRoute());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  // Capture /oauth?request_id=... when unauthenticated so user returns right after login
+  useEffect(() => {
+    if (!client && route.path === '/oauth' && route.search.includes('request_id=')) {
+      returnAfterAuthRef.current = `${route.path}${route.search}`;
+    }
+  }, [client, route.path, route.search]);
+
+  // Load IndexedDB profiles
+  const refreshProfiles = useCallback(async () => {
+    const list = await listKeyProfiles();
+    setProfiles(list);
+    setProfilesLoaded(true);
+  }, []);
+
+  useEffect(() => {
+    void refreshProfiles();
+  }, [refreshProfiles]);
+
+  const refreshBadges = useCallback(async () => {
+    const c = clientRef.current;
+    if (!c) return;
+    try {
+      const [approvals, stops] = await Promise.all([c.listApprovals(), c.listStops()]);
+      setPendingApprovalsCount(approvals.filter((a) => a.state === 'pending').length);
+      setActiveStopsCount(stops.length);
+    } catch {
+      // silent background badge refresh
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!client) {
+      setPendingApprovalsCount(0);
+      setActiveStopsCount(0);
+      return;
+    }
+    void refreshBadges();
+    const timer = window.setInterval(() => void refreshBadges(), 30_000);
+    return () => window.clearInterval(timer);
+  }, [client, refreshBadges]);
+
+  // Reauth promise modal flow
+  const triggerReauthModal = useCallback((reason?: string) => {
+    if (reauthResolverRef.current) {
+      return Promise.resolve(false);
+    }
+    setPendingReauth({ open: true, reason });
+    return new Promise<boolean>((resolve) => {
+      reauthResolverRef.current = resolve;
+    });
+  }, []);
+
+  const confirmReauth = useCallback(
+    async (passphrase?: string) => {
+      const c = clientRef.current;
+      const prof = activeProfileRef.current;
+      if (!c) return;
+      if (!c.isSandbox && prof) {
+        if (!passphrase) {
+          throw new Error('本人確認のためパスフレーズを入力してください。');
+        }
+        await decryptKeyProfile(prof, passphrase);
+      }
+      const res = await c.reauth();
+      setReauthValidUntil(res.valid_until);
+      setPendingReauth({ open: false });
+      const resolve = reauthResolverRef.current;
+      reauthResolverRef.current = null;
+      resolve?.(true);
+      pushToast({ tone: 'success', title: '本人確認を更新しました' });
+    },
+    [pushToast],
+  );
+
+  const cancelReauth = useCallback(() => {
+    setPendingReauth({ open: false });
+    const resolve = reauthResolverRef.current;
+    reauthResolverRef.current = null;
+    resolve?.(false);
+  }, []);
+
+  const lockSession = useCallback(
+    async (opts?: { callLogout?: boolean; silent?: boolean }) => {
+      const c = clientRef.current;
+      if (opts?.callLogout && c && !c.isSandbox) {
+        try {
+          await c.logout();
+        } catch {
+          // ignore network errors on logout
+        }
+      }
+      unlockedKeysRef.current = null;
+      setClient(null);
+      setActiveProfile(null);
+      setSessionExpiresAt(null);
+      setReauthValidUntil(null);
+      setPendingReauth({ open: false });
+      reauthResolverRef.current?.(false);
+      reauthResolverRef.current = null;
+      if (!opts?.silent) {
+        pushToast({ tone: 'info', title: 'セッションをロックしました', detail: 'メモリ上の鍵とトークンを消去しました。' });
+      }
+    },
+    [pushToast],
+  );
+
+  // Idle auto-lock timer
+  useEffect(() => {
+    if (!client) return;
+    lastActivityRef.current = Date.now();
+    const bump = () => {
+      lastActivityRef.current = Date.now();
+    };
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+    const interval = window.setInterval(() => {
+      if (Date.now() - lastActivityRef.current > autoLockSec * 1000) {
+        void lockSession({ callLogout: false, silent: false });
+      }
+    }, 15_000);
+    return () => {
+      window.removeEventListener('pointerdown', bump);
+      window.removeEventListener('keydown', bump);
+      window.clearInterval(interval);
+    };
+  }, [client, autoLockSec, lockSession]);
+
+  const finishAuthRedirect = useCallback(() => {
+    const ret = returnAfterAuthRef.current;
+    returnAfterAuthRef.current = null;
+    if (ret) {
+      navigate(ret, { replace: true });
+    } else if (route.path === '/login') {
+      navigate('/', { replace: true });
+    }
+  }, [navigate, route.path]);
+
+  const attachLiveClient = useCallback(
+    (profile: KeyProfile, keys: UnlockedKeyMaterial, token: string, expiresAt: string) => {
+      unlockedKeysRef.current = keys;
+      const api = new McpHubApiClient({
+        hubUrl: profile.hubUrl,
+        clientId: profile.clientId,
+        keys,
+        token,
+        onReauthRequired: () => triggerReauthModal('本人確認の有効期限が切れました。パスフレーズで再認証してください。'),
+      });
+      setActiveProfile(profile);
+      setClient(api);
+      setSessionExpiresAt(expiresAt);
+      setReauthValidUntil(new Date(Date.now() + 5 * 60_000).toISOString());
+      setLastProfileId(profile.id);
+      finishAuthRedirect();
+    },
+    [finishAuthRedirect, triggerReauthModal],
+  );
+
+  const unlockAndLogin = useCallback(
+    async (profileId: string, passphrase: string) => {
+      const target = profiles.find((p) => p.id === profileId);
+      if (!target) throw new Error('指定された鍵プロファイルが見つかりません。');
+      const keys = await decryptKeyProfile(target, passphrase);
+      const login = await loginWithKeys({
+        hubUrl: target.hubUrl,
+        clientId: target.clientId,
+        keys,
+      });
+      attachLiveClient(target, keys, login.token, login.expires_at);
+      pushToast({ tone: 'success', title: 'ログインしました', detail: `${target.name} · ${target.hubUrl}` });
+    },
+    [attachLiveClient, profiles, pushToast],
+  );
+
+  const registerBootstrap = useCallback(
+    async (params: { hubUrl: string; name: string; code: string; passphrase: string }) => {
+      const normalized = normalizeHubUrl(params.hubUrl);
+      if (!normalized.ok) throw new Error(normalized.error);
+      if (!params.name.trim()) throw new Error('クライアント名を入力してください。');
+      if (!params.code.trim()) throw new Error('ブートストラップコードを入力してください。');
+      if (params.passphrase.length < 8) throw new Error('パスフレーズは8文字以上で設定してください。');
+
+      const keys = await generateKeyPairMaterial();
+      const { client_id } = await bootstrapClient({
+        hubUrl: normalized.url,
+        code: params.code,
+        name: params.name,
+        keys,
+      });
+      const profile = await encryptKeyProfile({
+        hubUrl: normalized.url,
+        clientId: client_id,
+        name: params.name.trim(),
+        passphrase: params.passphrase,
+        keys,
+      });
+      await saveKeyProfile(profile);
+      await refreshProfiles();
+      const login = await loginWithKeys({ hubUrl: profile.hubUrl, clientId: profile.clientId, keys });
+      attachLiveClient(profile, keys, login.token, login.expires_at);
+      pushToast({ tone: 'success', title: '初回クライアントを登録しました', detail: profile.clientId });
+      return profile;
+    },
+    [attachLiveClient, pushToast, refreshProfiles],
+  );
+
+  const beginPairing = useCallback(async (params: { hubUrl: string; name: string; passphrase: string }) => {
+    const normalized = normalizeHubUrl(params.hubUrl);
+    if (!normalized.ok) throw new Error(normalized.error);
+    if (!params.name.trim()) throw new Error('クライアント名を入力してください。');
+    if (params.passphrase.length < 8) throw new Error('パスフレーズは8文字以上で設定してください。');
+
+    const keys = await generateKeyPairMaterial();
+    const res = await startClientPairing({ hubUrl: normalized.url, name: params.name, keys });
+    const draft = await encryptKeyProfile({
+      hubUrl: normalized.url,
+      clientId: 'pending',
+      name: params.name.trim(),
+      passphrase: params.passphrase,
+      keys,
+    });
+    return { pairingId: res.id, code: res.code, pollSecret: res.poll_secret, draft };
+  }, []);
+
+  const checkPairing = useCallback(
+    async (params: { hubUrl: string; pairingId: string; pollSecret: string; draft: KeyProfile }) => {
+      const res = await pollClientPairing({
+        hubUrl: params.hubUrl,
+        pairingId: params.pairingId,
+        pollSecret: params.pollSecret,
+      });
+      if (res.client_id) {
+        const saved: KeyProfile = { ...params.draft, clientId: res.client_id };
+        await saveKeyProfile(saved);
+        await refreshProfiles();
+        pushToast({ tone: 'success', title: 'ペアリングが承認されました', detail: `パスフレーズでロック解除してください。` });
+        return { completed: true, profile: saved };
+      }
+      return { completed: false };
+    },
+    [pushToast, refreshProfiles],
+  );
+
+  const enterSandbox = useCallback(() => {
+    const sandbox = new SandboxHubClient();
+    setActiveProfile(null);
+    setClient(sandbox);
+    setSessionExpiresAt(new Date(Date.now() + 12 * 3600_000).toISOString());
+    setReauthValidUntil(new Date(Date.now() + 5 * 60_000).toISOString());
+    finishAuthRedirect();
+    pushToast({
+      tone: 'info',
+      title: 'ローカル体験モードで開きました',
+      detail: '実 Hub には接続していないプレビュー状態（サンプルデータ）です。',
+    });
+  }, [finishAuthRedirect, pushToast]);
+
+  const removeProfile = useCallback(
+    async (id: string) => {
+      await deleteKeyProfile(id);
+      if (getLastProfileId() === id) setLastProfileId(null);
+      if (activeProfileRef.current?.id === id) {
+        await lockSession({ callLogout: false, silent: true });
+      }
+      await refreshProfiles();
+      pushToast({ tone: 'info', title: '鍵プロファイルを削除しました' });
+    },
+    [lockSession, pushToast, refreshProfiles],
+  );
+
+  const importBackupJson = useCallback(
+    async (jsonText: string) => {
+      const parsed = parseBackupBundle(jsonText);
+      const norm = normalizeHubUrl(parsed.hubUrl);
+      if (!norm.ok) throw new Error(norm.error);
+      const cleanProfile = { ...parsed, hubUrl: norm.url };
+      await saveKeyProfile(cleanProfile);
+      await refreshProfiles();
+      pushToast({ tone: 'success', title: 'バックアップを読み込みました', detail: cleanProfile.name });
+      return cleanProfile;
+    },
+    [pushToast, refreshProfiles],
+  );
+
+  const changePassphrase = useCallback(
+    async (profileId: string, currentPassphrase: string, newPassphrase: string) => {
+      if (newPassphrase.length < 8) throw new Error('新しいパスフレーズは8文字以上で設定してください。');
+      const target = profiles.find((p) => p.id === profileId);
+      if (!target) throw new Error('プロファイルが見つかりません。');
+      const keys = await decryptKeyProfile(target, currentPassphrase);
+      const updated = await encryptKeyProfile({
+        id: target.id,
+        hubUrl: target.hubUrl,
+        clientId: target.clientId,
+        name: target.name,
+        passphrase: newPassphrase,
+        keys,
+        createdAt: target.createdAt,
+      });
+      await saveKeyProfile(updated);
+      await refreshProfiles();
+      if (activeProfileRef.current?.id === target.id) setActiveProfile(updated);
+      pushToast({ tone: 'success', title: 'パスフレーズを変更し、鍵を再暗号化しました' });
+    },
+    [profiles, pushToast, refreshProfiles],
+  );
+
+  const value = useMemo<HubContextValue>(
+    () => ({
+      route,
+      navigate,
+      theme,
+      resolvedDark,
+      setTheme,
+      profiles,
+      profilesLoaded,
+      activeProfile,
+      client,
+      isAuthenticated: Boolean(client),
+      isSandbox: Boolean(client?.isSandbox),
+      sessionExpiresAt,
+      reauthValidUntil,
+      autoLockSec,
+      setAutoLockSec,
+      unlockAndLogin,
+      registerBootstrap,
+      beginPairing,
+      checkPairing,
+      enterSandbox,
+      lockSession,
+      triggerReauthModal,
+      confirmReauth,
+      cancelReauth,
+      pendingReauth,
+      refreshProfiles,
+      removeProfile,
+      importBackupJson,
+      changePassphrase,
+      pendingApprovalsCount,
+      activeStopsCount,
+      refreshBadges,
+      toasts,
+      pushToast,
+      dismissToast,
+      handleError,
+    }),
+    [
+      route,
+      navigate,
+      theme,
+      resolvedDark,
+      setTheme,
+      profiles,
+      profilesLoaded,
+      activeProfile,
+      client,
+      sessionExpiresAt,
+      reauthValidUntil,
+      autoLockSec,
+      setAutoLockSec,
+      unlockAndLogin,
+      registerBootstrap,
+      beginPairing,
+      checkPairing,
+      enterSandbox,
+      lockSession,
+      triggerReauthModal,
+      confirmReauth,
+      cancelReauth,
+      pendingReauth,
+      refreshProfiles,
+      removeProfile,
+      importBackupJson,
+      changePassphrase,
+      pendingApprovalsCount,
+      activeStopsCount,
+      refreshBadges,
+      toasts,
+      pushToast,
+      dismissToast,
+      handleError,
+    ],
+  );
+
+  return <HubContext.Provider value={value}>{children}</HubContext.Provider>;
+}
+
+export function useHub(): HubContextValue {
+  const ctx = useContext(HubContext);
+  if (!ctx) throw new Error('useHub must be used within HubProvider');
+  return ctx;
+}

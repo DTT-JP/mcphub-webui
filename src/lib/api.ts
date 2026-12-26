@@ -1,0 +1,760 @@
+import type {
+  AiTaskItem,
+  ApiErrorPayload,
+  ApprovalItem,
+  AuditEntry,
+  CallItem,
+  ClientInfo,
+  DeviceFileEntry,
+  DeviceInfo,
+  DeviceSign,
+  Grant,
+  IssuedTokenResult,
+  JobStatus,
+  MailItem,
+  OAuthRequestDetail,
+  PaginatedResponse,
+  Principal,
+  ScreenshotResult,
+  SettingsMap,
+  SharedFileItem,
+  SignState,
+  StopEntry,
+  StopScope,
+  UnlockedKeyMaterial,
+  VersionedGrants,
+  WindowInfo,
+} from '../types/mcphub';
+import { REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
+
+export class HubApiError extends Error {
+  public readonly payload: ApiErrorPayload;
+  constructor(payload: ApiErrorPayload) {
+    super(payload.message || payload.code);
+    this.name = 'HubApiError';
+    this.payload = payload;
+  }
+}
+
+export interface HubClientAdapter {
+  readonly isSandbox: boolean;
+  readonly hubUrl: string;
+
+  // Session & auth
+  reauth(): Promise<{ valid_until: string }>;
+  logout(): Promise<void>;
+
+  // Clients & pairing
+  listClients(): Promise<ClientInfo[]>;
+  revokeClient(id: string): Promise<void>;
+  approvePairing(code: string): Promise<void>;
+
+  // Approvals
+  listApprovals(): Promise<ApprovalItem[]>;
+  decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number): Promise<void>;
+
+  // OAuth consent
+  getOAuthRequest(id: string): Promise<OAuthRequestDetail>;
+  decideOAuth(id: string, decision: 'allow' | 'deny'): Promise<{ redirect_url: string }>;
+
+  // Emergency stops
+  listStops(): Promise<StopEntry[]>;
+  addStop(params: { scope: StopScope; target?: string; reason?: string }): Promise<StopEntry>;
+  deleteStop(id: string): Promise<void>;
+
+  // Devices & remote ops
+  listDevices(): Promise<DeviceInfo[]>;
+  getSign(deviceId: string): Promise<DeviceSign>;
+  putSign(deviceId: string, params: { state: SignState; reason?: string; ttl_sec?: number }): Promise<DeviceSign>;
+  listWindows(deviceId: string): Promise<{ job_id?: string; windows: WindowInfo[]; state?: string }>;
+  takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult>;
+  sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
+  setWindowState(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
+  createCommandJob(deviceId: string, params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number }): Promise<JobStatus>;
+  getJob(jobId: string, after?: number): Promise<JobStatus>;
+  cancelJob(jobId: string): Promise<void>;
+  listDeviceFiles(deviceId: string, path: string): Promise<DeviceFileEntry[]>;
+  readDeviceFile(deviceId: string, path: string): Promise<{ content: string; etag?: string }>;
+  writeDeviceFile(deviceId: string, path: string, content: string, ifMatch?: string): Promise<void>;
+  deleteDeviceFile(deviceId: string, path: string): Promise<{ approval_id?: string }>;
+  filePush(deviceId: string, path: string, name?: string): Promise<JobStatus>;
+  filePull(deviceId: string, fileId: string, path: string, ifMatch?: string): Promise<JobStatus>;
+
+  // Shared files & chunked upload
+  listSharedFiles(after?: number): Promise<PaginatedResponse<SharedFileItem>>;
+  downloadSharedFile(fileId: string, name: string): Promise<void>;
+  deleteSharedFile(fileId: string): Promise<{ approval_id?: string }>;
+  startUpload(params: { name: string; size: number; sha256: string }): Promise<{ upload_id: string; part_size: number }>;
+  getUploadStatus(uploadId: string): Promise<{ part_size: number; parts: number[] }>;
+  uploadPart(uploadId: string, partNum: number, chunk: Uint8Array): Promise<void>;
+  completeUpload(uploadId: string, sha256: string): Promise<SharedFileItem>;
+
+  // Calls & mail
+  listCalls(after?: number): Promise<PaginatedResponse<CallItem>>;
+  createCall(params: { target_id: string; kind?: string; urgency: string; detail_ref?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }>;
+  actCall(id: string, action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel', body?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  listMail(after?: number): Promise<PaginatedResponse<MailItem>>;
+  sendMail(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string }): Promise<{ id: string }>;
+
+  // AI tasks
+  createAiTask(params: { prompt: string; file_ids?: string[]; model?: string }): Promise<{ task_id: string }>;
+  getAiTask(taskId: string): Promise<AiTaskItem>;
+
+  // Principals, tokens, grants
+  listPrincipals(): Promise<Principal[]>;
+  addPrincipal(params: { name: string; kind: 'ai' | 'device' }): Promise<Principal>;
+  setPrincipalDisabled(id: string, disabled: boolean): Promise<void>;
+  issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult>;
+  revokeToken(tokenId: string): Promise<void>;
+  getGrants(principalId: string): Promise<VersionedGrants>;
+  putGrants(principalId: string, grants: Grant[], ifMatch: string): Promise<VersionedGrants>;
+
+  // Settings & audit
+  getSettings(): Promise<SettingsMap>;
+  putSettings(patch: Record<string, number>): Promise<SettingsMap>;
+  listAudit(after?: number): Promise<PaginatedResponse<AuditEntry>>;
+}
+
+async function parseError(res: Response): Promise<HubApiError> {
+  let body: Partial<ApiErrorPayload> = {};
+  try {
+    body = (await res.json()) as Partial<ApiErrorPayload>;
+  } catch {
+    // non-json error
+  }
+  return new HubApiError({
+    status: res.status,
+    code: body.code || `http_${res.status}`,
+    message: body.message || res.statusText || '通信エラーが発生しました',
+    retryable: body.retryable ?? (res.status === 429 || res.status >= 500),
+    required_permission: body.required_permission,
+  });
+}
+
+async function fetchJson<T>(url: string, init: RequestInit): Promise<{ data: T; headers: Headers }> {
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch {
+    throw new HubApiError({
+      status: 0,
+      code: 'network_error',
+      message: 'Hub へ接続できませんでした',
+      retryable: true,
+    });
+  }
+  if (!res.ok) {
+    throw await parseError(res);
+  }
+  if (res.status === 204) {
+    return { data: undefined as T, headers: res.headers };
+  }
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) {
+    return { data: (await res.json()) as T, headers: res.headers };
+  }
+  return { data: (await res.text()) as T, headers: res.headers };
+}
+
+export async function bootstrapClient(params: {
+  hubUrl: string;
+  code: string;
+  name: string;
+  keys: UnlockedKeyMaterial;
+}): Promise<{ client_id: string }> {
+  const uri = '/api/v1/auth/bootstrap';
+  const body = JSON.stringify({
+    code: params.code.trim(),
+    name: params.name.trim(),
+    client_key: params.keys.clientPublicKey,
+    user_key: params.keys.userPublicKey,
+  });
+  const [clientSig, userSig] = await Promise.all([
+    signMcphubRequest(params.keys.clientPrivateKey, 'client', REGISTER_CHALLENGE, 'POST', uri, body),
+    signMcphubRequest(params.keys.userPrivateKey, 'user', REGISTER_CHALLENGE, 'POST', uri, body),
+  ]);
+  const { data } = await fetchJson<{ client_id: string }>(`${params.hubUrl}${uri}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Challenge': REGISTER_CHALLENGE,
+      'X-Client-Signature': clientSig,
+      'X-User-Signature': userSig,
+    },
+    body,
+  });
+  return data;
+}
+
+export async function startClientPairing(params: {
+  hubUrl: string;
+  name: string;
+  keys: UnlockedKeyMaterial;
+}): Promise<{ id: string; code: string; poll_secret: string }> {
+  const uri = '/api/v1/pairing';
+  const body = JSON.stringify({
+    name: params.name.trim(),
+    kind: 'client',
+    client_key: params.keys.clientPublicKey,
+    user_key: params.keys.userPublicKey,
+  });
+  const [clientSig, userSig] = await Promise.all([
+    signMcphubRequest(params.keys.clientPrivateKey, 'client', REGISTER_CHALLENGE, 'POST', uri, body),
+    signMcphubRequest(params.keys.userPrivateKey, 'user', REGISTER_CHALLENGE, 'POST', uri, body),
+  ]);
+  const { data } = await fetchJson<{ id: string; code: string; poll_secret: string }>(`${params.hubUrl}${uri}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Challenge': REGISTER_CHALLENGE,
+      'X-Client-Signature': clientSig,
+      'X-User-Signature': userSig,
+    },
+    body,
+  });
+  return data;
+}
+
+export async function pollClientPairing(params: {
+  hubUrl: string;
+  pairingId: string;
+  pollSecret: string;
+}): Promise<{ state?: string; client_id?: string }> {
+  const uri = `/api/v1/pairing/${encodeURIComponent(params.pairingId)}`;
+  const { data } = await fetchJson<{ state?: string; client_id?: string }>(`${params.hubUrl}${uri}`, {
+    method: 'GET',
+    headers: { 'X-Poll-Secret': params.pollSecret },
+  });
+  return data;
+}
+
+export async function fetchChallenge(hubUrl: string, clientId: string): Promise<string> {
+  const { data } = await fetchJson<{ challenge: string }>(`${hubUrl}/api/v1/auth/challenge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_id: clientId }),
+  });
+  return data.challenge;
+}
+
+export async function loginWithKeys(params: {
+  hubUrl: string;
+  clientId: string;
+  keys: UnlockedKeyMaterial;
+}): Promise<{ token: string; expires_at: string }> {
+  const challenge = await fetchChallenge(params.hubUrl, params.clientId);
+  const uri = '/api/v1/auth/login';
+  const body = JSON.stringify({ client_id: params.clientId });
+  const [clientSig, userSig] = await Promise.all([
+    signMcphubRequest(params.keys.clientPrivateKey, 'client', challenge, 'POST', uri, body),
+    signMcphubRequest(params.keys.userPrivateKey, 'user', challenge, 'POST', uri, body),
+  ]);
+  const { data } = await fetchJson<{ token: string; expires_at: string }>(`${params.hubUrl}${uri}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Challenge': challenge,
+      'X-Client-Signature': clientSig,
+      'X-User-Signature': userSig,
+    },
+    body,
+  });
+  return data;
+}
+
+export class McpHubApiClient implements HubClientAdapter {
+  public readonly isSandbox = false;
+  public readonly hubUrl: string;
+  private readonly clientId: string;
+  private readonly keys: UnlockedKeyMaterial;
+  private readonly token: string;
+  private readonly onReauthRequired?: () => Promise<boolean>;
+
+  constructor(opts: {
+    hubUrl: string;
+    clientId: string;
+    keys: UnlockedKeyMaterial;
+    token: string;
+    onReauthRequired?: () => Promise<boolean>;
+  }) {
+    this.hubUrl = opts.hubUrl;
+    this.clientId = opts.clientId;
+    this.keys = opts.keys;
+    this.token = opts.token;
+    this.onReauthRequired = opts.onReauthRequired;
+  }
+
+  private async request<T>(
+    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    uriWithQuery: string,
+    opts?: {
+      json?: unknown;
+      binary?: Uint8Array | ArrayBuffer;
+      headers?: Record<string, string>;
+      needUserSig?: boolean;
+      skipAutoReauth?: boolean;
+    },
+  ): Promise<{ data: T; headers: Headers }> {
+    const rawBody: string | Uint8Array | ArrayBuffer =
+      opts?.binary !== undefined
+        ? opts.binary
+        : opts?.json !== undefined
+          ? JSON.stringify(opts.json)
+          : '';
+
+    const upperMethod = method.toUpperCase();
+    const isLogout = uriWithQuery === '/api/v1/auth/logout';
+    const needUser = opts?.needUserSig ?? (upperMethod !== 'GET' && !isLogout);
+
+    const execOnce = async () => {
+      const challenge = await fetchChallenge(this.hubUrl, this.clientId);
+      const clientSig = await signMcphubRequest(
+        this.keys.clientPrivateKey,
+        'client',
+        challenge,
+        upperMethod,
+        uriWithQuery,
+        rawBody,
+      );
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${this.token}`,
+        'X-Challenge': challenge,
+        'X-Client-Signature': clientSig,
+        ...(opts?.headers ?? {}),
+      };
+      if (needUser) {
+        headers['X-User-Signature'] = await signMcphubRequest(
+          this.keys.userPrivateKey,
+          'user',
+          challenge,
+          upperMethod,
+          uriWithQuery,
+          rawBody,
+        );
+      }
+      if (opts?.json !== undefined && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/json';
+      } else if (opts?.binary !== undefined && !headers['Content-Type']) {
+        headers['Content-Type'] = 'application/octet-stream';
+      }
+
+      const fetchBody: BodyInit | undefined =
+        rawBody === ''
+          ? undefined
+          : typeof rawBody === 'string'
+            ? rawBody
+            : rawBody instanceof Uint8Array
+              ? new Uint8Array(rawBody)
+              : rawBody;
+
+      return fetchJson<T>(`${this.hubUrl}${uriWithQuery}`, {
+        method: upperMethod,
+        headers,
+        body: fetchBody,
+      });
+    };
+
+    try {
+      return await execOnce();
+    } catch (err) {
+      if (
+        err instanceof HubApiError &&
+        err.payload.code === 'reauth_required' &&
+        !opts?.skipAutoReauth &&
+        this.onReauthRequired
+      ) {
+        const ok = await this.onReauthRequired();
+        if (ok) {
+          return execOnce();
+        }
+      }
+      throw err;
+    }
+  }
+
+  async reauth(): Promise<{ valid_until: string }> {
+    const { data } = await this.request<{ valid_until: string }>('POST', '/api/v1/auth/reauth', {
+      needUserSig: true,
+      skipAutoReauth: true,
+    });
+    return data;
+  }
+
+  async logout(): Promise<void> {
+    await this.request<void>('POST', '/api/v1/auth/logout', { needUserSig: false, skipAutoReauth: true });
+  }
+
+  async listClients(): Promise<ClientInfo[]> {
+    const { data } = await this.request<{ items: ClientInfo[] }>('GET', '/api/admin/clients');
+    return data.items ?? [];
+  }
+
+  async revokeClient(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/clients/${encodeURIComponent(id)}`);
+  }
+
+  async approvePairing(code: string): Promise<void> {
+    await this.request<void>('POST', '/api/admin/pairing/approve', { json: { code: code.trim() } });
+  }
+
+  async listApprovals(): Promise<ApprovalItem[]> {
+    const { data } = await this.request<{ items: ApprovalItem[] }>('GET', '/api/admin/approvals');
+    return data.items ?? [];
+  }
+
+  async decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number): Promise<void> {
+    const body: Record<string, unknown> = { decision };
+    if (decision === 'allow' && validForSec && validForSec > 0) body.valid_for_sec = validForSec;
+    await this.request<void>('POST', `/api/admin/approvals/${encodeURIComponent(id)}`, { json: body });
+  }
+
+  async getOAuthRequest(id: string): Promise<OAuthRequestDetail> {
+    const { data } = await this.request<OAuthRequestDetail>('GET', `/api/admin/oauth/requests/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async decideOAuth(id: string, decision: 'allow' | 'deny'): Promise<{ redirect_url: string }> {
+    const { data } = await this.request<{ redirect_url: string }>('POST', `/api/admin/oauth/requests/${encodeURIComponent(id)}`, {
+      json: { decision },
+    });
+    return data;
+  }
+
+  async listStops(): Promise<StopEntry[]> {
+    const { data } = await this.request<{ items: StopEntry[] }>('GET', '/api/admin/stops');
+    return data.items ?? [];
+  }
+
+  async addStop(params: { scope: StopScope; target?: string; reason?: string }): Promise<StopEntry> {
+    const { data } = await this.request<StopEntry>('POST', '/api/admin/stops', { json: params });
+    return data;
+  }
+
+  async deleteStop(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/stops/${encodeURIComponent(id)}`);
+  }
+
+  async listDevices(): Promise<DeviceInfo[]> {
+    const { data } = await this.request<{ items: DeviceInfo[] }>('GET', '/api/v1/devices');
+    return data.items ?? [];
+  }
+
+  async getSign(deviceId: string): Promise<DeviceSign> {
+    const { data } = await this.request<DeviceSign>('GET', `/api/v1/devices/${encodeURIComponent(deviceId)}/sign`);
+    return data;
+  }
+
+  async putSign(deviceId: string, params: { state: SignState; reason?: string; ttl_sec?: number }): Promise<DeviceSign> {
+    const { data } = await this.request<DeviceSign>('PUT', `/api/v1/devices/${encodeURIComponent(deviceId)}/sign`, {
+      json: params,
+    });
+    return data;
+  }
+
+  async listWindows(deviceId: string): Promise<{ job_id?: string; windows: WindowInfo[]; state?: string }> {
+    const { data } = await this.request<Record<string, unknown>>(
+      'GET',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/windows`,
+    );
+    return {
+      job_id: typeof data.job_id === 'string' ? data.job_id : undefined,
+      state: typeof data.state === 'string' ? data.state : undefined,
+      windows: Array.isArray(data.windows) ? (data.windows as WindowInfo[]) : Array.isArray(data.items) ? (data.items as WindowInfo[]) : [],
+    };
+  }
+
+  async takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult> {
+    const { data } = await this.request<Record<string, unknown>>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot`,
+      { json: {} },
+    );
+    return {
+      capture_id: String(data.capture_id ?? ''),
+      window_id: windowId,
+      width: Number(data.width ?? 1280),
+      height: Number(data.height ?? 720),
+      dpi: typeof data.dpi === 'number' ? data.dpi : undefined,
+      image_url: typeof data.image_url === 'string' ? data.image_url : typeof data.data === 'string' ? `data:image/png;base64,${data.data}` : '',
+      captured_at: String(data.captured_at ?? new Date().toISOString()),
+    };
+  }
+
+  async sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus> {
+    const { data } = await this.request<JobStatus>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/input`,
+      { json: body },
+    );
+    return data;
+  }
+
+  async setWindowState(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus> {
+    const { data } = await this.request<JobStatus>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/state`,
+      { json: body },
+    );
+    return data;
+  }
+
+  async createCommandJob(
+    deviceId: string,
+    params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number },
+  ): Promise<JobStatus> {
+    const { data } = await this.request<JobStatus>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/jobs`,
+      { json: params },
+    );
+    return data;
+  }
+
+  async getJob(jobId: string, after = 0): Promise<JobStatus> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<JobStatus>('GET', `/api/v1/jobs/${encodeURIComponent(jobId)}${q}`);
+    return data;
+  }
+
+  async cancelJob(jobId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/v1/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  async listDeviceFiles(deviceId: string, path: string): Promise<DeviceFileEntry[]> {
+    const q = `?path=${encodeURIComponent(path)}`;
+    const { data } = await this.request<{ items?: DeviceFileEntry[] }>(
+      'GET',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`,
+    );
+    return data.items ?? [];
+  }
+
+  async readDeviceFile(deviceId: string, path: string): Promise<{ content: string; etag?: string }> {
+    const q = `?path=${encodeURIComponent(path)}`;
+    const { data, headers } = await this.request<string>(
+      'GET',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`,
+    );
+    return { content: typeof data === 'string' ? data : JSON.stringify(data, null, 2), etag: headers.get('ETag') ?? undefined };
+  }
+
+  async writeDeviceFile(deviceId: string, path: string, content: string, ifMatch?: string): Promise<void> {
+    const q = `?path=${encodeURIComponent(path)}`;
+    const headers: Record<string, string> = {};
+    if (ifMatch) headers['If-Match'] = ifMatch;
+    await this.request<void>('PUT', `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`, {
+      binary: new TextEncoder().encode(content),
+      headers,
+    });
+  }
+
+  async deleteDeviceFile(deviceId: string, path: string): Promise<{ approval_id?: string }> {
+    const q = `?path=${encodeURIComponent(path)}`;
+    const { data } = await this.request<{ approval_id?: string }>(
+      'DELETE',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`,
+    );
+    return data ?? {};
+  }
+
+  async filePush(deviceId: string, path: string, name?: string): Promise<JobStatus> {
+    const { data } = await this.request<JobStatus>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/file-push`,
+      { json: name ? { path, name } : { path } },
+    );
+    return data;
+  }
+
+  async filePull(deviceId: string, fileId: string, path: string, ifMatch?: string): Promise<JobStatus> {
+    const body: Record<string, string> = { file_id: fileId, path };
+    if (ifMatch) body.if_match = ifMatch;
+    const { data } = await this.request<JobStatus>(
+      'POST',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/file-pull`,
+      { json: body },
+    );
+    return data;
+  }
+
+  async listSharedFiles(after = 0): Promise<PaginatedResponse<SharedFileItem>> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<PaginatedResponse<SharedFileItem>>('GET', `/api/v1/files${q}`);
+    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+
+  async downloadSharedFile(fileId: string, name: string): Promise<void> {
+    const uri = `/api/v1/files/${encodeURIComponent(fileId)}`;
+    const challenge = await fetchChallenge(this.hubUrl, this.clientId);
+    const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
+    const res = await fetch(`${this.hubUrl}${uri}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        'X-Challenge': challenge,
+        'X-Client-Signature': clientSig,
+      },
+    });
+    if (!res.ok) throw await parseError(res);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async deleteSharedFile(fileId: string): Promise<{ approval_id?: string }> {
+    const { data } = await this.request<{ approval_id?: string }>(
+      'DELETE',
+      `/api/v1/files/${encodeURIComponent(fileId)}`,
+    );
+    return data ?? {};
+  }
+
+  async startUpload(params: { name: string; size: number; sha256: string }): Promise<{ upload_id: string; part_size: number }> {
+    const { data } = await this.request<{ upload_id: string; part_size: number }>('POST', '/api/v1/uploads', {
+      json: params,
+    });
+    return data;
+  }
+
+  async getUploadStatus(uploadId: string): Promise<{ part_size: number; parts: number[] }> {
+    const { data } = await this.request<{ part_size: number; parts: number[] }>(
+      'GET',
+      `/api/v1/uploads/${encodeURIComponent(uploadId)}`,
+    );
+    return data;
+  }
+
+  async uploadPart(uploadId: string, partNum: number, chunk: Uint8Array): Promise<void> {
+    await this.request<void>(
+      'PUT',
+      `/api/v1/uploads/${encodeURIComponent(uploadId)}/parts/${partNum}`,
+      { binary: chunk },
+    );
+  }
+
+  async completeUpload(uploadId: string, sha256: string): Promise<SharedFileItem> {
+    const { data } = await this.request<SharedFileItem>(
+      'POST',
+      `/api/v1/uploads/${encodeURIComponent(uploadId)}/complete`,
+      { json: { sha256 } },
+    );
+    return data;
+  }
+
+  async listCalls(after = 0): Promise<PaginatedResponse<CallItem>> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/v1/calls${q}`);
+    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+
+  async createCall(params: { target_id: string; kind?: string; urgency: string; detail_ref?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }> {
+    const { data } = await this.request<{ id: string; expires_at: string }>('POST', '/api/v1/calls', { json: params });
+    return data;
+  }
+
+  async actCall(
+    id: string,
+    action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel',
+    body: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    const { data } = await this.request<Record<string, unknown>>(
+      'POST',
+      `/api/v1/calls/${encodeURIComponent(id)}/${action}`,
+      { json: body },
+    );
+    return data;
+  }
+
+  async listMail(after = 0): Promise<PaginatedResponse<MailItem>> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<PaginatedResponse<MailItem>>('GET', `/api/v1/mail${q}`);
+    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+
+  async sendMail(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string }): Promise<{ id: string }> {
+    const { data } = await this.request<{ id: string }>('POST', '/api/v1/mail', { json: params });
+    return data;
+  }
+
+  async createAiTask(params: { prompt: string; file_ids?: string[]; model?: string }): Promise<{ task_id: string }> {
+    const { data } = await this.request<{ task_id: string }>('POST', '/api/v1/ai/tasks', { json: params });
+    return data;
+  }
+
+  async getAiTask(taskId: string): Promise<AiTaskItem> {
+    const { data } = await this.request<AiTaskItem>('GET', `/api/v1/ai/tasks/${encodeURIComponent(taskId)}`);
+    return data;
+  }
+
+  async listPrincipals(): Promise<Principal[]> {
+    const { data } = await this.request<{ items: Principal[] }>('GET', '/api/admin/principals');
+    return data.items ?? [];
+  }
+
+  async addPrincipal(params: { name: string; kind: 'ai' | 'device' }): Promise<Principal> {
+    const { data } = await this.request<Principal>('POST', '/api/admin/principals', { json: params });
+    return data;
+  }
+
+  async setPrincipalDisabled(id: string, disabled: boolean): Promise<void> {
+    await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}`, { json: { disabled } });
+  }
+
+  async issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult> {
+    const { data } = await this.request<IssuedTokenResult>(
+      'POST',
+      `/api/admin/principals/${encodeURIComponent(principalId)}/tokens`,
+      { json: params },
+    );
+    return data;
+  }
+
+  async revokeToken(tokenId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/tokens/${encodeURIComponent(tokenId)}`);
+  }
+
+  async getGrants(principalId: string): Promise<VersionedGrants> {
+    const { data, headers } = await this.request<Grant[]>(
+      'GET',
+      `/api/admin/principals/${encodeURIComponent(principalId)}/grants`,
+    );
+    return {
+      etag: headers.get('ETag') ?? '"1"',
+      grants: Array.isArray(data) ? data : [],
+    };
+  }
+
+  async putGrants(principalId: string, grants: Grant[], ifMatch: string): Promise<VersionedGrants> {
+    const { data, headers } = await this.request<Grant[]>(
+      'PUT',
+      `/api/admin/principals/${encodeURIComponent(principalId)}/grants`,
+      { json: grants, headers: { 'If-Match': ifMatch } },
+    );
+    return {
+      etag: headers.get('ETag') ?? ifMatch,
+      grants: Array.isArray(data) ? data : grants,
+    };
+  }
+
+  async getSettings(): Promise<SettingsMap> {
+    const { data } = await this.request<SettingsMap>('GET', '/api/admin/settings');
+    return data;
+  }
+
+  async putSettings(patch: Record<string, number>): Promise<SettingsMap> {
+    const { data } = await this.request<SettingsMap>('PUT', '/api/admin/settings', { json: patch });
+    return data;
+  }
+
+  async listAudit(after = 0): Promise<PaginatedResponse<AuditEntry>> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<PaginatedResponse<AuditEntry>>('GET', `/api/admin/audit${q}`);
+    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+}

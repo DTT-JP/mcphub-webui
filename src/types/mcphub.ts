@@ -1,0 +1,307 @@
+export type PrincipalKind = 'admin' | 'human' | 'ai' | 'device';
+
+export type PermissionName =
+  | 'device.view'
+  | 'screen.view'
+  | 'input.control'
+  | 'file.read'
+  | 'file.write'
+  | 'file.delete'
+  | 'cmd.run'
+  | 'cmd.admin'
+  | 'call.create'
+  | 'mail.use'
+  | 'ai.invoke';
+
+export const ALL_PERMISSIONS: readonly PermissionName[] = [
+  'device.view',
+  'screen.view',
+  'input.control',
+  'file.read',
+  'file.write',
+  'file.delete',
+  'cmd.run',
+  'cmd.admin',
+  'call.create',
+  'mail.use',
+  'ai.invoke',
+] as const;
+
+export const PERMISSION_LABELS: Record<PermissionName, { label: string; description: string }> = {
+  'device.view': { label: 'PC一覧・表札', description: 'PCの一覧と表札（空き/使用中/禁止）の参照・更新' },
+  'screen.view': { label: '画面・ウィンドウ閲覧', description: 'ウィンドウ一覧の取得および原寸スクリーンショット撮影' },
+  'input.control': { label: 'マウス・キー・窓操作', description: 'クリック・文字入力・ウィンドウ移動/最小化/閉じる' },
+  'file.read': { label: 'ファイル読取', description: 'PC内および共有ファイルの一覧・閲覧・ダウンロード' },
+  'file.write': { label: 'ファイル作成・編集', description: 'PC内および共有ファイルの作成・上書き・アップロード' },
+  'file.delete': { label: 'ファイル削除', description: 'PC内および共有ファイルの削除（AIは承認必須）' },
+  'cmd.run': { label: 'コマンド実行（通常）', description: 'サインイン中ユーザーの通常権限でコマンドを実行' },
+  'cmd.admin': { label: 'コマンド実行（管理者）', description: '管理者権限（elevated）でコマンドを実行（常に承認必須）' },
+  'call.create': { label: '呼び出し作成', description: '人間・AIへの呼び出しを作成' },
+  'mail.use': { label: 'メール送受信', description: '自分宛のメール閲覧および送信' },
+  'ai.invoke': { label: '外部AI呼び出し', description: 'Hub経由のGemini APIタスク実行' },
+};
+
+export interface Principal {
+  id: string;
+  name: string;
+  kind: PrincipalKind;
+  disabled: boolean;
+}
+
+export interface ClientInfo {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+export type GrantEffect = 'allow' | 'deny' | 'approve';
+
+export interface Grant {
+  permission: PermissionName;
+  effect: GrantEffect;
+  device_id?: string;
+  path_prefix?: string;
+  expires_at?: string;
+}
+
+export interface VersionedGrants {
+  etag: string;
+  grants: Grant[];
+}
+
+export type StopScope = 'all' | 'principal' | 'device' | 'permission';
+
+export interface StopEntry {
+  id: string;
+  scope: StopScope;
+  target?: string;
+  reason?: string;
+  created_at?: string;
+}
+
+export interface ApprovalItem {
+  id: string;
+  requester_id: string;
+  job_id?: string;
+  permissions: string[];
+  summary: string;
+  state: string;
+  device_id?: string;
+  path?: string;
+  file_id?: string;
+  expires_at?: string;
+  valid_until?: string;
+}
+
+export interface OAuthRequestDetail {
+  client_name: string;
+  client_id: string;
+  redirect_uri: string;
+  expires_at: string;
+}
+
+export interface SettingBound {
+  value: number;
+  default: number;
+  min: number;
+  max: number;
+}
+
+export type SettingsMap = Record<string, SettingBound>;
+
+export interface AuditEntry {
+  seq: number;
+  at: string;
+  actor_id: string;
+  action: string;
+  target: string;
+  allowed: boolean;
+  detail: string;
+}
+
+export type SignState = 'free' | 'in_use' | 'forbidden';
+
+export interface DeviceSign {
+  state: SignState;
+  reason?: string;
+  set_by?: string;
+  expires_at?: string;
+}
+
+export interface DeviceInfo {
+  id: string;
+  name: string;
+  online?: boolean;
+  stopped?: boolean;
+  version?: string;
+  cpu?: number;
+  mem_used?: number;
+  mem_total?: number;
+  sign?: DeviceSign;
+}
+
+export interface WindowInfo {
+  window_id: string;
+  title: string;
+  process?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  foreground?: boolean;
+  minimized?: boolean;
+  elevated?: boolean;
+  monitor?: string;
+  dpi?: number;
+}
+
+export interface ScreenshotResult {
+  capture_id: string;
+  window_id: string;
+  width: number;
+  height: number;
+  dpi?: number;
+  image_url: string;
+  captured_at: string;
+}
+
+export interface JobOutputChunk {
+  seq: number;
+  stream: 'stdout' | 'stderr' | string;
+  data: string; // base64
+}
+
+export interface JobStatus {
+  job_id: string;
+  state: 'awaiting_approval' | 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown' | string;
+  truncated?: boolean;
+  exit_code?: number;
+  approval_id?: string;
+  output: JobOutputChunk[];
+  next_after: number;
+  result?: Record<string, unknown>;
+}
+
+export interface DeviceFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  sha256?: string;
+  modified_at?: string;
+}
+
+export interface SharedFileItem {
+  seq: number;
+  id: string;
+  owner_id: string;
+  name: string;
+  size: number;
+  sha256: string;
+  created_at?: string;
+}
+
+export type CallState = 'pending' | 'claimed' | 'done' | 'failed' | 'cancelled' | 'expired';
+
+export interface CallItem {
+  seq: number;
+  id: string;
+  creator_id?: string;
+  target_id: string;
+  kind?: string;
+  urgency: string;
+  state: CallState;
+  claim_id?: string;
+  not_before?: string;
+  expires_at?: string;
+  detail_ref?: string;
+  result_ref?: string;
+  updated_at: string;
+}
+
+export interface MailItem {
+  seq: number;
+  id: string;
+  sender_id: string;
+  subject: string;
+  body: string;
+  reply_to?: string;
+  urgency?: string;
+  attachment_ids?: string[];
+  created_at: string;
+  read_at?: string;
+}
+
+export interface AiTaskItem {
+  task_id: string;
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | string;
+  prompt?: string;
+  model?: string;
+  result?: string;
+  error?: string;
+  created_at?: string;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  next_after: number;
+}
+
+export interface ApiErrorPayload {
+  status: number;
+  code: string;
+  message: string;
+  retryable?: boolean;
+  required_permission?: string;
+}
+
+export type ThemePreference = 'light' | 'dark' | 'system';
+
+export interface KeyProfile {
+  id: string;
+  hubUrl: string;
+  clientId: string;
+  name: string;
+  clientPublicKey: string; // SPKI DER base64url
+  userPublicKey: string; // SPKI DER base64url
+  encryptedClientKey: string; // base64url
+  encryptedUserKey: string; // base64url
+  salt: string; // base64url
+  ivClient: string; // base64url
+  ivUser: string; // base64url
+  iterations: number;
+  createdAt: string;
+}
+
+export interface KeyBackupBundle {
+  format: 'mcphub-web-key-backup-v1';
+  exportedAt: string;
+  profile: KeyProfile;
+}
+
+export interface UnlockedKeyMaterial {
+  clientPrivateKey: CryptoKey;
+  userPrivateKey: CryptoKey;
+  clientPublicKey: string;
+  userPublicKey: string;
+}
+
+export interface PairingSession {
+  id: string;
+  code: string;
+  poll_secret: string;
+  hubUrl: string;
+  name: string;
+  passphraseTemp?: never;
+  profileDraft: KeyProfile;
+}
+
+export interface IssuedTokenResult {
+  id: string;
+  token: string;
+}
+
+export interface HubRouteState {
+  path: string;
+  search: string;
+}

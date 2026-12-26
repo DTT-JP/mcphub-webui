@@ -1,0 +1,449 @@
+import { useEffect, useState } from 'react';
+import { Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { useHub } from '../context/HubContext';
+import { simulatePermission } from '../lib/rules';
+import {
+  ALL_PERMISSIONS,
+  type Grant,
+  type GrantEffect,
+  type PermissionName,
+  type Principal,
+} from '../types/mcphub';
+import {
+  Button,
+  CopyButton,
+  EmptyState,
+  ErrorNotice,
+  Field,
+  inputClass,
+  PageHeader,
+  SkeletonRows,
+  StatusText,
+} from '../components/ui';
+
+export function PrincipalsView() {
+  const { client, pushToast, handleError } = useHub();
+  const [principals, setPrincipals] = useState<Principal[]>([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Add principal
+  const [newName, setNewName] = useState('');
+  const [newKind, setNewKind] = useState<'ai' | 'device'>('ai');
+
+  // Token issuance
+  const [tokenLabel, setTokenLabel] = useState('');
+  const [tokenTtl, setTokenTtl] = useState('');
+  const [issuedSecret, setIssuedSecret] = useState<{ id: string; token: string } | null>(null);
+
+  // Grants matrix
+  const [grants, setGrants] = useState<Grant[]>([]);
+  const [grantsEtag, setGrantsEtag] = useState('"1"');
+  const [savingGrants, setSavingGrants] = useState(false);
+
+  // Spec §3 simulator
+  const [simPerm, setSimPerm] = useState<PermissionName>('file.read');
+  const [simDevice, setSimDevice] = useState('');
+  const [simPath, setSimPath] = useState('/workspace/report.txt');
+
+  const loadPrincipals = async () => {
+    if (!client) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await client.listPrincipals();
+      setPrincipals(list);
+      if (list.length > 0) {
+        setSelectedId((prev) =>
+          list.some((p) => p.id === prev) ? prev : (list.find((p) => p.kind === 'ai')?.id ?? list[0].id),
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '主体一覧の取得に失敗しました。');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadGrants = async (principalId: string) => {
+    if (!client || !principalId) return;
+    try {
+      const res = await client.getGrants(principalId);
+      setGrants(res.grants);
+      setGrantsEtag(res.etag);
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  useEffect(() => {
+    void loadPrincipals();
+  }, [client]);
+
+  useEffect(() => {
+    setIssuedSecret(null);
+    if (selectedId) void loadGrants(selectedId);
+  }, [selectedId]);
+
+  const selected = principals.find((p) => p.id === selectedId);
+  const devices = principals.filter((p) => p.kind === 'device');
+
+  const handleAddPrincipal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !newName.trim()) return;
+    try {
+      const created = await client.addPrincipal({ name: newName.trim(), kind: newKind });
+      setNewName('');
+      pushToast({ tone: 'success', title: '主体を作成しました', detail: created.id });
+      await loadPrincipals();
+      setSelectedId(created.id);
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleToggleDisabled = async (p: Principal) => {
+    if (!client) return;
+    try {
+      await client.setPrincipalDisabled(p.id, !p.disabled);
+      pushToast({ tone: 'info', title: !p.disabled ? '主体を無効化しました' : '主体を有効化しました' });
+      await loadPrincipals();
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleIssueToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !selected || (selected.kind !== 'ai' && selected.kind !== 'device')) return;
+    try {
+      const ttl = tokenTtl.trim() ? Number(tokenTtl.trim()) : undefined;
+      const res = await client.issueToken(selected.id, {
+        label: tokenLabel.trim() || 'console-token',
+        expires_in_sec: ttl && ttl > 0 ? ttl : undefined,
+      });
+      setIssuedSecret(res);
+      setTokenLabel('');
+      pushToast({ tone: 'warning', title: 'トークンを発行しました（一度だけ表示されます）' });
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleSaveGrants = async () => {
+    if (!client || !selectedId) return;
+    setSavingGrants(true);
+    try {
+      const cleaned = grants.map((g) => {
+        const row: Grant = { permission: g.permission, effect: g.effect };
+        if (g.device_id) row.device_id = g.device_id;
+        if (g.path_prefix) row.path_prefix = g.path_prefix;
+        if (g.expires_at) row.expires_at = g.expires_at;
+        return row;
+      });
+      const res = await client.putGrants(selectedId, cleaned, grantsEtag);
+      setGrants(res.grants);
+      setGrantsEtag(res.etag);
+      pushToast({ tone: 'success', title: '権限ルールを保存しました', detail: `ETag ${res.etag}` });
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setSavingGrants(false);
+    }
+  };
+
+  const simResult = selected
+    ? simulatePermission({
+        principalKind: selected.kind,
+        disabled: selected.disabled,
+        stopped: false,
+        signForbidden: false,
+        permission: simPerm,
+        deviceId: simDevice || undefined,
+        path: simPath,
+        grants,
+      })
+    : null;
+
+  return (
+    <div>
+      <PageHeader
+        title="主体・トークン・権限"
+        description="AI・PC 主体の管理、一回限り表示のトークン発行、If-Match 排他制御付きの権限エディタと判定シミュレーターです。"
+        actions={
+          <Button variant="secondary" onClick={() => void loadPrincipals()} disabled={loading}>
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            更新
+          </Button>
+        }
+      />
+
+      {error && (
+        <div className="mb-6">
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void loadPrincipals()} />
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Principal list & creation */}
+        <section className="lg:col-span-4 space-y-4">
+          <form onSubmit={(e) => void handleAddPrincipal(e)} className="panel rounded-xl p-4 space-y-3">
+            <h2 className="text-sm font-semibold">主体を追加</h2>
+            <input
+              type="text"
+              aria-label="主体名"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="名前（例: assistant-1）"
+              className={inputClass}
+              required
+            />
+            <div className="flex gap-2">
+              <select aria-label="主体種別" value={newKind} onChange={(e) => setNewKind(e.target.value as 'ai' | 'device')} className={inputClass}>
+                <option value="ai">AI</option>
+                <option value="device">PC (device)</option>
+              </select>
+              <Button type="submit" variant="primary">
+                <Plus className="w-4 h-4" />
+                作成
+              </Button>
+            </div>
+          </form>
+
+          <div className="panel rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+              <h2 className="text-sm font-semibold">主体一覧 ({principals.length})</h2>
+            </div>
+            {loading ? (
+              <SkeletonRows rows={4} />
+            ) : (
+              <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                {principals.map((p) => (
+                  <li key={p.id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(p.id)}
+                      className={`w-full text-left px-4 py-3 transition-colors ${
+                        p.id === selectedId
+                          ? 'bg-slate-100 dark:bg-slate-800'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-medium truncate text-slate-900 dark:text-slate-100">
+                          {p.name}
+                        </span>
+                        <StatusText tone={p.disabled ? 'error' : 'ok'}>
+                          {p.disabled ? '無効' : p.kind}
+                        </StatusText>
+                      </div>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">{p.id}</p>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        {/* Right: Detail, tokens, grants & simulator */}
+        <section className="lg:col-span-8 space-y-6">
+          {!selected ? (
+            <div className="panel rounded-xl">
+              <EmptyState title="主体を選択してください" description="左の一覧から主体を選ぶと、トークン発行と権限設定が行えます。" />
+            </div>
+          ) : (
+            <>
+              <div className="panel rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">{selected.name}</h2>
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {selected.id} · {selected.kind} · {selected.disabled ? '無効化中' : '有効'}
+                  </p>
+                </div>
+                {selected.kind !== 'admin' && (
+                  <Button
+                    size="sm"
+                    variant={selected.disabled ? 'primary' : 'secondary'}
+                    onClick={() => void handleToggleDisabled(selected)}
+                  >
+                    {selected.disabled ? '有効化する' : '無効化する'}
+                  </Button>
+                )}
+              </div>
+
+              {(selected.kind === 'ai' || selected.kind === 'device') && (
+                <div className="panel rounded-xl p-5 space-y-4">
+                  <h3 className="text-sm font-semibold">トークン発行</h3>
+                  <form onSubmit={(e) => void handleIssueToken(e)} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-5">
+                      <Field label="ラベル" htmlFor="tok-label">
+                        <input id="tok-label" type="text" value={tokenLabel} onChange={(e) => setTokenLabel(e.target.value)} placeholder="例: desktop-agent" className={inputClass} />
+                      </Field>
+                    </div>
+                    <div className="sm:col-span-4">
+                      <Field label="有効秒数（任意）" htmlFor="tok-ttl">
+                        <input id="tok-ttl" type="text" inputMode="numeric" value={tokenTtl} onChange={(e) => setTokenTtl(e.target.value)} placeholder="例: 86400" className={`${inputClass} font-mono`} />
+                      </Field>
+                    </div>
+                    <div className="sm:col-span-3">
+                      <Button type="submit" variant="secondary" className="w-full">
+                        発行
+                      </Button>
+                    </div>
+                  </form>
+
+                  {issuedSecret && (
+                    <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                          平文トークン（この画面を離れると再表示できません）
+                        </p>
+                        <CopyButton value={issuedSecret.token} label="トークンをコピー" />
+                      </div>
+                      <p className="font-mono text-xs break-all text-slate-900 dark:text-slate-100 select-all">
+                        {issuedSecret.token}
+                      </p>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400">token_id: {issuedSecret.id}</p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="panel rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold">権限ルール（If-Match: {grantsEtag}）</h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      パスが深い指定が優先され、同じ深さでは「拒否 &gt; 承認必須 &gt; 許可」で判定されます。
+                    </p>
+                  </div>
+                  <div className="flex gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setGrants((prev) => [...prev, { permission: 'file.read', effect: 'allow', path_prefix: '/' }])}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      ルール追加
+                    </Button>
+                    <Button size="sm" variant="primary" disabled={savingGrants} onClick={() => void handleSaveGrants()}>
+                      <Save className="w-3.5 h-3.5" />
+                      {savingGrants ? '保存中...' : '権限を保存'}
+                    </Button>
+                  </div>
+                </div>
+
+                {grants.length === 0 ? (
+                  <p className="text-sm text-slate-500 dark:text-slate-400 py-4">
+                    個別の権限ルールはありません（既定値ルールが適用されます）。
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {grants.map((g, idx) => (
+                      <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                        <select
+                          aria-label={`ルール${idx + 1}の権限`}
+                          value={g.permission}
+                          onChange={(e) =>
+                            setGrants((prev) => prev.map((x, i) => (i === idx ? { ...x, permission: e.target.value as PermissionName } : x)))
+                          }
+                          className={`${inputClass} sm:col-span-3 font-mono text-xs`}
+                        >
+                          {ALL_PERMISSIONS.map((perm) => (
+                            <option key={perm} value={perm}>
+                              {perm}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label={`ルール${idx + 1}の効果`}
+                          value={g.effect}
+                          onChange={(e) =>
+                            setGrants((prev) => prev.map((x, i) => (i === idx ? { ...x, effect: e.target.value as GrantEffect } : x)))
+                          }
+                          className={`${inputClass} sm:col-span-2 text-xs`}
+                        >
+                          <option value="allow">許可</option>
+                          <option value="approve">承認必須</option>
+                          <option value="deny">拒否</option>
+                        </select>
+                        <select
+                          aria-label={`ルール${idx + 1}の対象PC`}
+                          value={g.device_id ?? ''}
+                          onChange={(e) =>
+                            setGrants((prev) => prev.map((x, i) => (i === idx ? { ...x, device_id: e.target.value || undefined } : x)))
+                          }
+                          className={`${inputClass} sm:col-span-3 text-xs`}
+                        >
+                          <option value="">全 PC</option>
+                          {devices.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.name}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          aria-label={`ルール${idx + 1}のパス接頭辞`}
+                          value={g.path_prefix ?? ''}
+                          onChange={(e) =>
+                            setGrants((prev) => prev.map((x, i) => (i === idx ? { ...x, path_prefix: e.target.value || undefined } : x)))
+                          }
+                          placeholder="/workspace"
+                          className={`${inputClass} sm:col-span-3 font-mono text-xs`}
+                        />
+                        <button
+                          type="button"
+                          aria-label={`ルール${idx + 1}を削除`}
+                          onClick={() => setGrants((prev) => prev.filter((_, i) => i !== idx))}
+                          className="sm:col-span-1 flex items-center justify-center p-2 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Live permission simulator */}
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                  <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">判定シミュレーター（仕様 §3）</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select aria-label="検証する権限" value={simPerm} onChange={(e) => setSimPerm(e.target.value as PermissionName)} className={`${inputClass} font-mono text-xs`}>
+                      {ALL_PERMISSIONS.map((perm) => (
+                        <option key={perm} value={perm}>
+                          {perm}
+                        </option>
+                      ))}
+                    </select>
+                    <select aria-label="検証するPC" value={simDevice} onChange={(e) => setSimDevice(e.target.value)} className={`${inputClass} text-xs`}>
+                      <option value="">PC 指定なし</option>
+                      {devices.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                        </option>
+                      ))}
+                    </select>
+                    <input type="text" aria-label="検証するパス" value={simPath} onChange={(e) => setSimPath(e.target.value)} className={`${inputClass} font-mono text-xs`} />
+                  </div>
+                  {simResult && (
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      結果:{' '}
+                      <StatusText tone={simResult.decision === 'allow' ? 'ok' : simResult.decision === 'approve' ? 'warn' : 'error'}>
+                        {simResult.decision === 'allow' ? '許可' : simResult.decision === 'approve' ? '承認必須' : '拒否'}
+                      </StatusText>
+                      <span className="mx-1.5" aria-hidden="true">·</span>
+                      {simResult.reason}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

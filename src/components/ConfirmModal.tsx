@@ -1,0 +1,63 @@
+import { useEffect } from 'react';
+import { Button } from './ui';
+
+export function ConfirmModal({
+  open,
+  title,
+  description,
+  confirmLabel = '実行する',
+  cancelLabel = 'キャンセル',
+  danger = false,
+  busy = false,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  description: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  busy?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onCancel();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, busy, onCancel]);
+
+  if (!open) return null;
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[1px]"
+    >
+      <div className="panel rounded-xl w-full max-w-md p-6 shadow-xl">
+        <h2
+          id="confirm-modal-title"
+          className="text-base font-semibold text-slate-900 dark:text-slate-100"
+        >
+          {title}
+        </h2>
+        <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+          {description}
+        </p>
+        <div className="mt-6 flex items-center justify-end gap-2">
+          <Button variant="secondary" onClick={onCancel} disabled={busy}>
+            {cancelLabel}
+          </Button>
+          <Button variant={danger ? 'danger' : 'primary'} onClick={onConfirm} disabled={busy}>
+            {busy ? '処理中...' : confirmLabel}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
