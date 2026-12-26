@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { simulatePermission } from '../lib/rules';
+import { mergeGlobalAllowGrants, simulatePermission } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
   type Grant,
@@ -9,6 +9,7 @@ import {
   type PermissionName,
   type Principal,
 } from '../types/mcphub';
+import { EntityName } from '../components/EntityName';
 import {
   Button,
   CopyButton,
@@ -22,7 +23,7 @@ import {
 } from '../components/ui';
 
 export function PrincipalsView() {
-  const { client, pushToast, handleError } = useHub();
+  const { client, refreshDirectory, pushToast, handleError } = useHub();
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [loading, setLoading] = useState(true);
@@ -45,7 +46,7 @@ export function PrincipalsView() {
   // Spec §3 simulator
   const [simPerm, setSimPerm] = useState<PermissionName>('file.read');
   const [simDevice, setSimDevice] = useState('');
-  const [simPath, setSimPath] = useState('/workspace/report.txt');
+  const [simPath, setSimPath] = useState('C:/workspace/report.txt');
 
   const loadPrincipals = async () => {
     if (!client) return;
@@ -54,6 +55,7 @@ export function PrincipalsView() {
     try {
       const list = await client.listPrincipals();
       setPrincipals(list);
+      void refreshDirectory();
       if (list.length > 0) {
         setSelectedId((prev) =>
           list.some((p) => p.id === prev) ? prev : (list.find((p) => p.kind === 'ai')?.id ?? list[0].id),
@@ -145,12 +147,22 @@ export function PrincipalsView() {
       const res = await client.putGrants(selectedId, cleaned, grantsEtag);
       setGrants(res.grants);
       setGrantsEtag(res.etag);
+      await refreshDirectory();
       pushToast({ tone: 'success', title: '権限ルールを保存しました', detail: `ETag ${res.etag}` });
     } catch (err) {
       handleError(err);
     } finally {
       setSavingGrants(false);
     }
+  };
+
+  const handleGrantAllToSelected = () => {
+    setGrants((prev) => mergeGlobalAllowGrants(prev, ALL_PERMISSIONS));
+    pushToast({
+      tone: 'info',
+      title: '不足している全権限を編集リストに追加しました',
+      detail: '「権限を保存」を押して反映してください。',
+    });
   };
 
   const simResult = selected
@@ -257,9 +269,11 @@ export function PrincipalsView() {
             <>
               <div className="panel rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">{selected.name}</h2>
+                  <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                    <EntityName id={selected.id} fallback={selected.name} />
+                  </h2>
                   <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                    {selected.id} · {selected.kind} · {selected.disabled ? '無効化中' : '有効'}
+                    {selected.kind} · {selected.disabled ? '無効化中' : '有効'} · IDは表示名をクリックで確認
                   </p>
                 </div>
                 {selected.kind !== 'admin' && (
@@ -316,14 +330,19 @@ export function PrincipalsView() {
                   <div>
                     <h3 className="text-sm font-semibold">権限ルール（If-Match: {grantsEtag}）</h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      パスが深い指定が優先され、同じ深さでは「拒否 &gt; 承認必須 &gt; 許可」で判定されます。
+                      パスが深い指定が優先され、同じ深さでは「拒否 &gt; 承認必須 &gt; 許可」。mcphub v0.1.3 ではオーナー（admin）にも /api/v1/* の初期権限がないため、明示的な許可付与が必要です。
                     </p>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    {selected.kind === 'admin' && (
+                      <Button size="sm" variant="secondary" onClick={handleGrantAllToSelected}>
+                        全権限を追加（オーナー向け）
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="secondary"
-                      onClick={() => setGrants((prev) => [...prev, { permission: 'file.read', effect: 'allow', path_prefix: '/' }])}
+                      onClick={() => setGrants((prev) => [...prev, { permission: 'file.read', effect: 'allow' }])}
                     >
                       <Plus className="w-3.5 h-3.5" />
                       ルール追加
@@ -337,7 +356,9 @@ export function PrincipalsView() {
 
                 {grants.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400 py-4">
-                    個別の権限ルールはありません（既定値ルールが適用されます）。
+                    {selected.kind === 'admin'
+                      ? '個別の権限ルールがありません。mcphub v0.1.3 では /api/v1/*（PC一覧・共有ファイル等）がすべて拒否されます。「全権限を追加（オーナー向け）」から保存してください。'
+                      : '個別の権限ルールはありません（既定値ルールが適用されます）。'}
                   </p>
                 ) : (
                   <div className="space-y-2.5">
@@ -391,7 +412,7 @@ export function PrincipalsView() {
                           onChange={(e) =>
                             setGrants((prev) => prev.map((x, i) => (i === idx ? { ...x, path_prefix: e.target.value || undefined } : x)))
                           }
-                          placeholder="/workspace"
+                          placeholder="C:/workspace（全体は空）"
                           className={`${inputClass} sm:col-span-3 font-mono text-xs`}
                         />
                         <button

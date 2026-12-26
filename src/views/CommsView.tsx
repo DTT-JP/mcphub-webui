@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, Send } from 'lucide-react';
+import { RefreshCw, Send, ShieldAlert } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { HubApiError } from '../lib/api';
 import { formatDateTime } from '../lib/rules';
 import type { CallItem, MailItem, Principal, SharedFileItem } from '../types/mcphub';
+import { EntityName } from '../components/EntityName';
 import {
   Button,
   EmptyState,
@@ -17,7 +19,7 @@ import {
 } from '../components/ui';
 
 export function CommsView() {
-  const { client, pushToast, handleError } = useHub();
+  const { client, grantOwnerPermissions, refreshDirectory, pushToast, handleError } = useHub();
   const [tab, setTab] = useState<'calls' | 'mail'>('calls');
   const [calls, setCalls] = useState<CallItem[]>([]);
   const [mail, setMail] = useState<MailItem[]>([]);
@@ -25,6 +27,8 @@ export function CommsView() {
   const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [mailForbidden, setMailForbidden] = useState(false);
+  const [granting, setGranting] = useState(false);
 
   // Create call form
   const [callTarget, setCallTarget] = useState('');
@@ -44,10 +48,17 @@ export function CommsView() {
     if (!client) return;
     setLoading(true);
     setError(null);
+    setMailForbidden(false);
     try {
       const [cl, ml, pr, sf] = await Promise.all([
         client.listCalls(0),
-        client.listMail(0),
+        client.listMail(0).catch((err) => {
+          if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
+            setMailForbidden(true);
+            return { items: [] as MailItem[], next_after: 0 };
+          }
+          throw err;
+        }),
         client.listPrincipals().catch(() => [] as Principal[]),
         client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 })),
       ]);
@@ -55,6 +66,7 @@ export function CommsView() {
       setMail(ml.items);
       setPrincipals(pr);
       setSharedFiles(sf.items);
+      void refreshDirectory();
       if (ml.items.length > 0 && !selectedMailId) setSelectedMailId(ml.items[0].id);
       if (pr.length > 0 && !callTarget) setCallTarget(pr.find((p) => p.kind === 'ai')?.id ?? pr[0].id);
     } catch (err) {
@@ -62,6 +74,26 @@ export function CommsView() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleGrantComms = async () => {
+    setGranting(true);
+    try {
+      const ok = await grantOwnerPermissions(['call.create', 'mail.use']);
+      if (ok) await load();
+    } finally {
+      setGranting(false);
+    }
+  };
+
+  const toggleRecipient = (id: string) => {
+    const current = mailTo
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const exists = current.includes(id);
+    const next = exists ? current.filter((x) => x !== id) : [...current, id];
+    setMailTo(next.join(', '));
   };
 
   useEffect(() => {
@@ -170,7 +202,7 @@ export function CommsView() {
                 <select id="call-target" value={callTarget} onChange={(e) => setCallTarget(e.target.value)} className={inputClass}>
                   {principals.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
+                      {p.name}
                     </option>
                   ))}
                 </select>
@@ -219,17 +251,31 @@ export function CommsView() {
                   return (
                     <li key={c.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                       <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                           <StatusText tone={tone}>{c.state}</StatusText>
                           <span aria-hidden="true">·</span>
-                          <span>{c.id}</span>
+                          <span className="font-mono">{c.urgency}</span>
+                          {c.creator_id && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                送り主: <EntityName id={c.creator_id} />
+                              </span>
+                            </>
+                          )}
                           <span aria-hidden="true">·</span>
-                          <span>{c.urgency}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>宛先 {c.target_id}</span>
+                          <span>
+                            相手: <EntityName id={c.target_id} />
+                          </span>
                         </div>
-                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                          種別: {c.kind || '—'} · 参照: {c.detail_ref || '—'} · 更新: {formatDateTime(c.updated_at)}
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>種別: {c.kind || '—'}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            参照: {c.detail_ref ? <EntityName id={c.detail_ref} /> : '—'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">更新: {formatDateTime(c.updated_at)}</span>
                         </p>
                       </div>
                       <div className="flex flex-wrap gap-1.5 shrink-0">
@@ -267,7 +313,27 @@ export function CommsView() {
       )}
 
       {tab === 'mail' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="space-y-6">
+          {mailForbidden && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                    メールの送受信権限（mail.use）が付与されていません
+                  </p>
+                  <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
+                    mcphub v0.1.3 ではオーナー（admin）にも mail.use / call.create の初期権限がありません。
+                  </p>
+                </div>
+              </div>
+              <Button size="sm" variant="primary" disabled={granting} onClick={() => void handleGrantComms()}>
+                {granting ? '付与中...' : '権限を付与'}
+              </Button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <section className="lg:col-span-5 panel rounded-xl overflow-hidden">
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
               <h2 className="text-sm font-semibold">受信箱</h2>
@@ -290,8 +356,9 @@ export function CommsView() {
                       }`}
                     >
                       <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{m.subject}</p>
-                      <p className="mt-0.5 text-xs font-mono text-slate-500 dark:text-slate-400">
-                        {m.sender_id} · {formatDateTime(m.created_at)}
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        <EntityName id={m.sender_id} staticOnly /> ·{' '}
+                        <span className="font-mono tabular-nums">{formatDateTime(m.created_at)}</span>
                       </p>
                     </button>
                   </li>
@@ -305,16 +372,23 @@ export function CommsView() {
               <article className="panel rounded-xl p-5 space-y-3">
                 <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
                   <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">{selectedMail.subject}</h2>
-                  <p className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400">
-                    差出人: {selectedMail.sender_id} · {formatDateTime(selectedMail.created_at)}
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    差出人: <EntityName id={selectedMail.sender_id} showKind /> ·{' '}
+                    <span className="font-mono tabular-nums">{formatDateTime(selectedMail.created_at)}</span>
                   </p>
                 </div>
                 <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
                   {selectedMail.body}
                 </p>
                 {selectedMail.attachment_ids && selectedMail.attachment_ids.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs font-mono text-slate-500 dark:text-slate-400">
-                    添付: {selectedMail.attachment_ids.join(', ')}
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span>添付:</span>
+                    {selectedMail.attachment_ids.map((aid, idx) => (
+                      <span key={aid}>
+                        {idx > 0 ? '、' : ''}
+                        <EntityName id={aid} />
+                      </span>
+                    ))}
                   </div>
                 )}
               </article>
@@ -322,6 +396,32 @@ export function CommsView() {
 
             <form onSubmit={(e) => void handleSendMail(e)} className="panel rounded-xl p-5 space-y-4">
               <h2 className="text-sm font-semibold">新規メール送信</h2>
+              {principals.length > 0 && (
+                <div>
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">宛先を名前で選択</p>
+                  <div className="flex flex-wrap gap-2">
+                    {principals.map((p) => {
+                      const selectedIds = mailTo.split(',').map((s) => s.trim()).filter(Boolean);
+                      const checked = selectedIds.includes(p.id);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          title={`ID: ${p.id}`}
+                          onClick={() => toggleRecipient(p.id)}
+                          className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                            checked
+                              ? 'border-blue-600 bg-blue-600 text-white'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {p.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
                   <Field label="宛先主体 ID（カンマ区切り）" htmlFor="mail-to">
@@ -330,7 +430,7 @@ export function CommsView() {
                       type="text"
                       value={mailTo}
                       onChange={(e) => setMailTo(e.target.value)}
-                      placeholder="ai_claude01"
+                      placeholder="上の名前ボタンから選択、またはIDを入力"
                       className={`${inputClass} font-mono`}
                       required
                     />
@@ -382,6 +482,7 @@ export function CommsView() {
               </div>
             </form>
           </section>
+          </div>
         </div>
       )}
     </div>

@@ -1,18 +1,32 @@
-import { useEffect, useRef, useState } from 'react';
-import { Download, RefreshCw, Trash2, Upload } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Download, RefreshCw, ShieldAlert, Trash2, Upload } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { HubApiError } from '../lib/api';
 import { sha256Hex } from '../lib/crypto';
-import { formatBytes, formatDateTime } from '../lib/rules';
-import type { SharedFileItem } from '../types/mcphub';
+import { formatBytes, formatDateTime, getMissingGlobalPermissions } from '../lib/rules';
+import type { PermissionName, SharedFileItem } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { EntityName } from '../components/EntityName';
 import { Button, EmptyState, ErrorNotice, PageHeader, SkeletonRows } from '../components/ui';
 
+const SHARED_FILE_PERMS: readonly PermissionName[] = ['file.read', 'file.write', 'file.delete'];
+
 export function FilesView() {
-  const { client, pushToast, handleError } = useHub();
+  const {
+    client,
+    ownerGrants,
+    ownerGrantsLoaded,
+    grantOwnerPermissions,
+    refreshDirectory,
+    pushToast,
+    handleError,
+  } = useHub();
   const [items, setItems] = useState<SharedFileItem[]>([]);
   const [nextAfter, setNextAfter] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [forbidden, setForbidden] = useState(false);
+  const [granting, setGranting] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SharedFileItem | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -25,10 +39,16 @@ export function FilesView() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const missingFilePerms = useMemo(
+    () => (ownerGrantsLoaded ? getMissingGlobalPermissions(ownerGrants, SHARED_FILE_PERMS) : []),
+    [ownerGrants, ownerGrantsLoaded],
+  );
+
   const load = async (reset = true) => {
     if (!client) return;
     if (reset) setLoading(true);
     setError(null);
+    setForbidden(false);
     try {
       const res = await client.listSharedFiles(reset ? 0 : nextAfter);
       setItems((prev) => {
@@ -37,8 +57,14 @@ export function FilesView() {
         return [...prev, ...res.items.filter((x) => !seen.has(x.id))];
       });
       setNextAfter(res.next_after);
+      void refreshDirectory();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '共有ファイル一覧の取得に失敗しました。');
+      if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
+        setForbidden(true);
+        setError(null);
+      } else {
+        setError(err instanceof Error ? err.message : '共有ファイル一覧の取得に失敗しました。');
+      }
     } finally {
       setLoading(false);
     }
@@ -47,6 +73,16 @@ export function FilesView() {
   useEffect(() => {
     void load(true);
   }, [client]);
+
+  const handleGrantFilePerms = async () => {
+    setGranting(true);
+    try {
+      const ok = await grantOwnerPermissions(SHARED_FILE_PERMS);
+      if (ok) await load(true);
+    } finally {
+      setGranting(false);
+    }
+  };
 
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -159,6 +195,33 @@ export function FilesView() {
         }
       />
 
+      {(forbidden || missingFilePerms.length > 0) && (
+        <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                {forbidden
+                  ? '共有ファイルにアクセスする権限が付与されていません'
+                  : `オーナーに未付与の共有ファイル権限があります（${missingFilePerms.join(', ')}）`}
+              </p>
+              <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
+                mcphub v0.1.3 ではオーナー（admin）にも file.read / file.write / file.delete の初期権限がありません。共有ファイルには PC やフォルダを指定しない全体権限が必要です。
+              </p>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="primary"
+            className="shrink-0"
+            disabled={granting}
+            onClick={() => void handleGrantFilePerms()}
+          >
+            {granting ? '付与中...' : 'オーナーに file.* 権限を付与'}
+          </Button>
+        </div>
+      )}
+
       {uploadState && (
         <div className="panel rounded-xl p-4 mb-6 space-y-2">
           <div className="flex items-center justify-between text-xs">
@@ -185,6 +248,16 @@ export function FilesView() {
       <div className="panel rounded-xl overflow-hidden">
         {loading ? (
           <SkeletonRows rows={4} />
+        ) : forbidden ? (
+          <EmptyState
+            title="共有ファイルの閲覧権限（file.read）がありません"
+            description="上のボタンからオーナー（admin）に全体権限（file.read / file.write / file.delete）を付与してください。"
+            action={
+              <Button size="sm" variant="primary" disabled={granting} onClick={() => void handleGrantFilePerms()}>
+                {granting ? '付与中...' : '権限を付与して再読込'}
+              </Button>
+            }
+          />
         ) : items.length === 0 ? (
           <EmptyState
             title="共有ファイルはまだありません"
@@ -196,6 +269,7 @@ export function FilesView() {
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
                   <th className="px-5 py-3 font-medium">ファイル名</th>
+                  <th className="px-4 py-3 font-medium">登録者</th>
                   <th className="px-4 py-3 font-medium text-right">サイズ</th>
                   <th className="px-4 py-3 font-medium">SHA-256</th>
                   <th className="px-4 py-3 font-medium">登録日時</th>
@@ -206,15 +280,17 @@ export function FilesView() {
                 {items.map((item) => (
                   <tr key={item.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                     <td className="px-5 py-3">
-                      <p className="font-medium text-slate-900 dark:text-slate-100">{item.name}</p>
-                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                        {item.id} · {item.owner_id}
+                      <p className="font-medium text-slate-900 dark:text-slate-100">
+                        <EntityName id={item.id} fallback={item.name} />
                       </p>
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                      <EntityName id={item.owner_id} />
                     </td>
                     <td className="px-4 py-3 font-mono text-xs tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
                       {formatBytes(item.size)}
                     </td>
-                    <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
+                    <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400" title={item.sha256}>
                       {item.sha256.slice(0, 12)}…
                     </td>
                     <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">

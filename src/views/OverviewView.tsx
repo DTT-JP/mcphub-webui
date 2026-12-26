@@ -1,12 +1,32 @@
-import { useEffect, useState } from 'react';
-import { ArrowRight, OctagonAlert, RefreshCw } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowRight, OctagonAlert, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatDateTime, formatRelativeTime } from '../lib/rules';
-import type { ApprovalItem, AuditEntry, CallItem, DeviceInfo, MailItem, StopEntry } from '../types/mcphub';
+import { formatDateTime, formatRelativeTime, getMissingGlobalPermissions } from '../lib/rules';
+import {
+  ALL_PERMISSIONS,
+  type ApprovalItem,
+  type AuditEntry,
+  type CallItem,
+  type DeviceInfo,
+  type MailItem,
+  type StopEntry,
+} from '../types/mcphub';
+import { EntityName } from '../components/EntityName';
 import { Button, EmptyState, ErrorNotice, PageHeader, SkeletonRows, StatusText } from '../components/ui';
 
 export function OverviewView() {
-  const { client, navigate, refreshBadges, pushToast, handleError } = useHub();
+  const {
+    client,
+    navigate,
+    refreshBadges,
+    refreshDirectory,
+    allPrincipals,
+    ownerGrants,
+    ownerGrantsLoaded,
+    grantOwnerPermissions,
+    pushToast,
+    handleError,
+  } = useHub();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
@@ -16,6 +36,7 @@ export function OverviewView() {
   const [mail, setMail] = useState<MailItem[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [stoppingAll, setStoppingAll] = useState(false);
+  const [grantingAll, setGrantingAll] = useState(false);
 
   const load = async () => {
     if (!client) return;
@@ -36,7 +57,7 @@ export function OverviewView() {
       setCalls(cl.items.filter((x) => x.state === 'pending' || x.state === 'claimed'));
       setMail(ml.items.slice(0, 5));
       setAudit([...au.items].reverse().slice(0, 6));
-      await refreshBadges();
+      await Promise.all([refreshBadges(), refreshDirectory()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : '概要データの読み込みに失敗しました。');
     } finally {
@@ -47,6 +68,30 @@ export function OverviewView() {
   useEffect(() => {
     void load();
   }, [client]);
+
+  const missingOwnerPerms = useMemo(
+    () => (ownerGrantsLoaded ? getMissingGlobalPermissions(ownerGrants, ALL_PERMISSIONS) : []),
+    [ownerGrants, ownerGrantsLoaded],
+  );
+
+  const registeredDevicePrincipals = useMemo(
+    () => allPrincipals.filter((p) => p.kind === 'device'),
+    [allPrincipals],
+  );
+
+  const hiddenDeviceCount = Math.max(0, registeredDevicePrincipals.length - devices.length);
+  const hasExplicitOnlineStatus = devices.some((d) => typeof d.online === 'boolean');
+  const onlineCount = devices.filter((d) => d.online === true).length;
+
+  const handleGrantAllOwner = async () => {
+    setGrantingAll(true);
+    try {
+      const ok = await grantOwnerPermissions(ALL_PERMISSIONS);
+      if (ok) await load();
+    } finally {
+      setGrantingAll(false);
+    }
+  };
 
   const emergencyStopAll = async () => {
     if (!client) return;
@@ -80,6 +125,35 @@ export function OverviewView() {
           </>
         }
       />
+
+      {missingOwnerPerms.length > 0 && (
+        <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                オーナー（admin）に未付与の権限があります（{missingOwnerPerms.length}件）
+              </p>
+              <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
+                mcphub v0.1.3 ではオーナーにも /api/v1/* の初期権限がありません。PC の表示や共有ファイル操作には許可の付与が必要です。
+                {hiddenDeviceCount > 0 ? ` 現在 ${hiddenDeviceCount} 台の登録済み PC が権限不足で非表示になっています。` : ''}
+              </p>
+              <p className="mt-1 text-[11px] font-mono text-amber-700 dark:text-amber-400 break-words">
+                不足: {missingOwnerPerms.join(', ')}
+              </p>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="primary"
+            className="shrink-0"
+            disabled={grantingAll}
+            onClick={() => void handleGrantAllOwner()}
+          >
+            {grantingAll ? '付与中...' : 'オーナーに全権限を付与'}
+          </Button>
+        </div>
+      )}
 
       {error && (
         <div className="mb-6">
@@ -125,7 +199,11 @@ export function OverviewView() {
             {loading ? '—' : devices.length}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {devices.filter((d) => d.online !== false).length} 台接続可能
+            {hiddenDeviceCount > 0
+              ? `登録 ${registeredDevicePrincipals.length} 台（${hiddenDeviceCount} 台権限不足）`
+              : hasExplicitOnlineStatus
+                ? `${onlineCount} 台オンライン`
+                : `${devices.length} 台表示可能`}
           </p>
         </button>
 
@@ -171,8 +249,10 @@ export function OverviewView() {
                     <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
                       {item.summary}
                     </p>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                      {item.requester_id} · {item.permissions.join(', ')} · 期限 {formatRelativeTime(item.expires_at)}
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      依頼元: <EntityName id={item.requester_id} /> ·{' '}
+                      <span className="font-mono">{item.permissions.join(', ')}</span> · 期限{' '}
+                      {formatRelativeTime(item.expires_at)}
                     </p>
                   </div>
                   <Button size="sm" variant="secondary" onClick={() => navigate('/approvals')}>
@@ -200,33 +280,60 @@ export function OverviewView() {
           {loading ? (
             <SkeletonRows rows={3} />
           ) : devices.length === 0 ? (
-            <EmptyState
-              title="登録された PC がありません"
-              description="主体・権限画面から device 主体を作成し、Windows エージェントを接続してください。"
-              action={
-                <Button size="sm" variant="secondary" onClick={() => navigate('/principals')}>
-                  主体を作成
-                </Button>
-              }
-            />
+            hiddenDeviceCount > 0 ? (
+              <EmptyState
+                title={`PC ${hiddenDeviceCount} 台は権限不足で非表示です`}
+                description="主体一覧には PC が登録されていますが、オーナーに device.view 権限が付与されていないため一覧に出ていません。"
+                action={
+                  <Button size="sm" variant="primary" disabled={grantingAll} onClick={() => void handleGrantAllOwner()}>
+                    {grantingAll ? '付与中...' : 'オーナーに全権限を付与'}
+                  </Button>
+                }
+              />
+            ) : (
+              <EmptyState
+                title="登録された PC がありません"
+                description="主体・権限画面から device 主体を作成し、Windows エージェントを接続してください。"
+                action={
+                  <Button size="sm" variant="secondary" onClick={() => navigate('/principals')}>
+                    主体を作成
+                  </Button>
+                }
+              />
+            )
           ) : (
             <ul className="divide-y divide-slate-200 dark:divide-slate-800">
               {devices.map((d) => {
-                const signState = d.sign?.state ?? 'free';
-                const signLabel =
-                  signState === 'forbidden' ? '禁止' : signState === 'in_use' ? '使用中' : '空き';
+                const signState = d.sign?.state;
+                const hasWarning = Boolean(d.warning);
+                const signLabel = hasWarning
+                  ? '禁止'
+                  : signState === 'forbidden'
+                    ? '禁止'
+                    : signState === 'in_use'
+                      ? '使用中'
+                      : signState === 'free'
+                        ? '空き'
+                        : d.disabled
+                          ? '無効'
+                          : '確認可';
                 const signTone =
-                  signState === 'forbidden' ? 'error' : signState === 'in_use' ? 'warn' : 'ok';
+                  hasWarning || signState === 'forbidden' || d.disabled
+                    ? 'error'
+                    : signState === 'in_use'
+                      ? 'warn'
+                      : 'ok';
                 return (
                   <li key={d.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                        {d.name}
+                        <EntityName id={d.id} fallback={d.name} />
                       </p>
-                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
-                        {d.id}
-                        {d.sign?.reason ? ` · ${d.sign.reason}` : ''}
-                      </p>
+                      {(d.warning || d.sign?.reason) && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                          {d.warning || d.sign?.reason}
+                        </p>
+                      )}
                     </div>
                     <StatusText tone={signTone}>{signLabel}</StatusText>
                   </li>
@@ -274,11 +381,11 @@ export function OverviewView() {
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         {row.action}
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                        {row.actor_id || '—'}
+                      <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        <EntityName id={row.actor_id} />
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 truncate max-w-[260px]">
-                        {row.target || '—'}
+                      <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 truncate max-w-[260px]">
+                        <EntityName id={row.target} />
                       </td>
                       <td className="px-5 py-2.5 text-right">
                         <StatusText tone={row.allowed ? 'ok' : 'error'}>

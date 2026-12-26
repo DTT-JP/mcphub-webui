@@ -3,6 +3,7 @@ import { RefreshCw } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { formatDateTime } from '../lib/rules';
 import type { AuditEntry } from '../types/mcphub';
+import { EntityName } from '../components/EntityName';
 import {
   Button,
   EmptyState,
@@ -15,7 +16,7 @@ import {
 } from '../components/ui';
 
 export function AuditView() {
-  const { client } = useHub();
+  const { client, resolveEntity } = useHub();
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [nextAfter, setNextAfter] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -70,14 +71,18 @@ export function AuditView() {
         if (resultFilter === 'allowed' && !e.allowed) return false;
         if (resultFilter === 'denied' && e.allowed) return false;
         if (!q) return true;
+        const actorName = resolveEntity(e.actor_id).name.toLowerCase();
+        const targetName = resolveEntity(e.target).name.toLowerCase();
         return (
           e.action.toLowerCase().includes(q) ||
           e.actor_id.toLowerCase().includes(q) ||
+          actorName.includes(q) ||
           e.target.toLowerCase().includes(q) ||
+          targetName.includes(q) ||
           e.detail.toLowerCase().includes(q)
         );
       });
-  }, [entries, resultFilter, query]);
+  }, [entries, resultFilter, query, resolveEntity]);
 
   return (
     <div>
@@ -155,11 +160,11 @@ export function AuditView() {
                     <td className="px-4 py-2.5 font-mono text-xs text-slate-900 dark:text-slate-100 whitespace-nowrap">
                       {row.action}
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                      {row.actor_id || '—'}
+                    <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                      <EntityName id={row.actor_id} />
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-slate-600 dark:text-slate-300 max-w-[200px] truncate">
-                      {row.target || '—'}
+                    <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 max-w-[200px]">
+                      <EntityName id={row.target} />
                     </td>
                     <td className="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400 max-w-[260px] truncate">
                       {row.detail || '—'}

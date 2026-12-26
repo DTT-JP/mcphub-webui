@@ -1,7 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  Grant,
   HubRouteState,
   KeyProfile,
+  PermissionName,
+  Principal,
   ThemePreference,
   UnlockedKeyMaterial,
 } from '../types/mcphub';
@@ -31,8 +34,15 @@ import {
   setLastProfileId,
   setThemePreference as persistThemePreference,
 } from '../lib/keystore';
-import { classifyApiError, normalizeHubUrl } from '../lib/rules';
+import { classifyApiError, mergeGlobalAllowGrants, normalizeHubUrl } from '../lib/rules';
 import { SandboxHubClient } from '../lib/sandbox';
+
+export interface EntityInfo {
+  id: string;
+  name: string;
+  kind?: string;
+  known: boolean;
+}
 
 export interface ToastMessage {
   id: string;
@@ -105,6 +115,16 @@ interface HubContextValue {
   activeStopsCount: number;
   refreshBadges: () => Promise<void>;
 
+  // Entity directory & owner permissions (v0.1.3 admin has no default grants)
+  allPrincipals: Principal[];
+  ownerPrincipal: Principal | null;
+  ownerGrants: Grant[];
+  ownerGrantsLoaded: boolean;
+  refreshDirectory: () => Promise<void>;
+  grantOwnerPermissions: (perms: readonly PermissionName[]) => Promise<boolean>;
+  resolveEntity: (id?: string | null) => EntityInfo;
+  formatEntityLabel: (id?: string | null) => string;
+
   // Toasts & error helper
   toasts: ToastMessage[];
   pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
@@ -142,6 +162,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
 
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [activeStopsCount, setActiveStopsCount] = useState(0);
+  const [allPrincipals, setAllPrincipals] = useState<Principal[]>([]);
+  const [ownerGrants, setOwnerGrants] = useState<Grant[]>([]);
+  const [ownerGrantsLoaded, setOwnerGrantsLoaded] = useState(false);
+  const [entityIndex, setEntityIndex] = useState<Map<string, EntityInfo>>(() => new Map());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingReauth, setPendingReauth] = useState<PendingReauthState>({ open: false });
 
@@ -265,16 +289,116 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const refreshDirectory = useCallback(async () => {
+    const c = clientRef.current;
+    if (!c) return;
+    const [principalsRes, clientsRes, filesRes] = await Promise.allSettled([
+      c.listPrincipals(),
+      c.listClients(),
+      c.listSharedFiles(0),
+    ]);
+    const nextMap = new Map<string, EntityInfo>();
+    let owner: Principal | undefined;
+    if (principalsRes.status === 'fulfilled') {
+      setAllPrincipals(principalsRes.value);
+      for (const p of principalsRes.value) {
+        nextMap.set(p.id, { id: p.id, name: p.name, kind: p.kind, known: true });
+        if (p.kind === 'admin' && !owner) owner = p;
+      }
+    }
+    if (clientsRes.status === 'fulfilled') {
+      for (const cli of clientsRes.value) {
+        nextMap.set(cli.id, { id: cli.id, name: cli.name, kind: 'client', known: true });
+      }
+    }
+    if (filesRes.status === 'fulfilled') {
+      for (const f of filesRes.value.items) {
+        nextMap.set(f.id, { id: f.id, name: f.name, kind: 'file', known: true });
+      }
+    }
+    setEntityIndex(nextMap);
+
+    if (owner) {
+      try {
+        const g = await c.getGrants(owner.id);
+        setOwnerGrants(g.grants);
+        setOwnerGrantsLoaded(true);
+      } catch {
+        // leave previous state if forbidden or transient error
+      }
+    }
+  }, []);
+
+  const ownerPrincipal = useMemo(
+    () => allPrincipals.find((p) => p.kind === 'admin') ?? null,
+    [allPrincipals],
+  );
+
+  const grantOwnerPermissions = useCallback(
+    async (perms: readonly PermissionName[]) => {
+      const c = clientRef.current;
+      if (!c) return false;
+      try {
+        const principals = allPrincipals.length > 0 ? allPrincipals : await c.listPrincipals();
+        const owner = principals.find((p) => p.kind === 'admin');
+        if (!owner) {
+          pushToast({ tone: 'error', title: 'オーナー主体（admin）が見つかりません' });
+          return false;
+        }
+        const current = await c.getGrants(owner.id);
+        const merged = mergeGlobalAllowGrants(current.grants, perms);
+        const updated = await c.putGrants(owner.id, merged, current.etag);
+        setOwnerGrants(updated.grants);
+        setOwnerGrantsLoaded(true);
+        pushToast({
+          tone: 'success',
+          title: 'オーナーに権限を付与しました',
+          detail: perms.join(', '),
+        });
+        await refreshDirectory();
+        return true;
+      } catch (err) {
+        handleError(err, '権限付与に失敗しました');
+        return false;
+      }
+    },
+    [allPrincipals, handleError, pushToast, refreshDirectory],
+  );
+
+  const resolveEntity = useCallback(
+    (id?: string | null): EntityInfo => {
+      if (!id) return { id: '', name: '—', known: false };
+      const hit = entityIndex.get(id);
+      if (hit) return hit;
+      return { id, name: id, known: false };
+    },
+    [entityIndex],
+  );
+
+  const formatEntityLabel = useCallback(
+    (id?: string | null): string => {
+      if (!id) return '—';
+      const hit = entityIndex.get(id);
+      return hit ? `${hit.name} (${id})` : id;
+    },
+    [entityIndex],
+  );
+
   useEffect(() => {
     if (!client) {
       setPendingApprovalsCount(0);
       setActiveStopsCount(0);
+      setAllPrincipals([]);
+      setOwnerGrants([]);
+      setOwnerGrantsLoaded(false);
+      setEntityIndex(new Map());
       return;
     }
     void refreshBadges();
+    void refreshDirectory();
     const timer = window.setInterval(() => void refreshBadges(), 30_000);
     return () => window.clearInterval(timer);
-  }, [client, refreshBadges]);
+  }, [client, refreshBadges, refreshDirectory]);
 
   // Reauth promise modal flow
   const triggerReauthModal = useCallback((reason?: string) => {
@@ -575,6 +699,14 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       pendingApprovalsCount,
       activeStopsCount,
       refreshBadges,
+      allPrincipals,
+      ownerPrincipal,
+      ownerGrants,
+      ownerGrantsLoaded,
+      refreshDirectory,
+      grantOwnerPermissions,
+      resolveEntity,
+      formatEntityLabel,
       toasts,
       pushToast,
       dismissToast,
@@ -611,6 +743,14 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       pendingApprovalsCount,
       activeStopsCount,
       refreshBadges,
+      allPrincipals,
+      ownerPrincipal,
+      ownerGrants,
+      ownerGrantsLoaded,
+      refreshDirectory,
+      grantOwnerPermissions,
+      resolveEntity,
+      formatEntityLabel,
       toasts,
       pushToast,
       dismissToast,

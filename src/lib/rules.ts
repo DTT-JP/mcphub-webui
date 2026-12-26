@@ -132,16 +132,67 @@ export function validateSettingPatch(
 export function normalizePathPrefix(raw?: string): string {
   const trimmed = (raw ?? '').trim().replace(/\\/g, '/');
   if (!trimmed || trimmed === '/') return '/';
-  const withLead = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  const cleaned = withLead.replace(/\/+/g, '/').replace(/\/+$/, '');
-  return cleaned || '/';
+  const isWindowsAbs = /^[A-Za-z]:(?:\/|$)/.test(trimmed);
+  const cleaned = trimmed.replace(/\/+/g, '/');
+  if (isWindowsAbs) {
+    const drive = cleaned.slice(0, 2);
+    const rest = cleaned.slice(2).replace(/\/+$/, '');
+    return rest ? `${drive}${rest.startsWith('/') ? rest : `/${rest}`}` : `${drive}/`;
+  }
+  const withLead = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  const normalized = withLead.replace(/\/+$/, '');
+  return normalized || '/';
+}
+
+export function isValidWindowsPath(raw: string): boolean {
+  const p = raw.trim().replace(/\\/g, '/');
+  if (!p || p.length > 4096) return false;
+  if (!/^[A-Za-z]:\//.test(p) && !/^[A-Za-z]:$/.test(p)) return false;
+  if (p.slice(2).includes(':')) return false;
+  const segs = p.split('/').filter(Boolean);
+  if (segs.some((seg) => seg === '.' || seg === '..')) return false;
+  if (segs.slice(1).some((seg) => /[*?"<>|\x00-\x1f\x7f]/.test(seg) || seg.endsWith('.') || seg.endsWith(' '))) {
+    return false;
+  }
+  return true;
+}
+
+export function joinWindowsPath(dir: string, name: string): string {
+  const cleanDir = normalizePathPrefix(dir);
+  const cleanName = name.replace(/^[/\\]+/, '').replace(/\\/g, '/');
+  if (!cleanName) return cleanDir;
+  if (cleanDir.endsWith('/')) return `${cleanDir}${cleanName}`;
+  return `${cleanDir}/${cleanName}`;
+}
+
+export function parentWindowsPath(dir: string): string {
+  const cleanDir = normalizePathPrefix(dir);
+  if (/^[A-Za-z]:\/$/.test(cleanDir) || cleanDir === '/') return cleanDir;
+  const idx = cleanDir.lastIndexOf('/');
+  if (idx <= 2 && /^[A-Za-z]:\//.test(cleanDir)) {
+    return `${cleanDir.slice(0, 2)}/`;
+  }
+  return idx > 0 ? cleanDir.slice(0, idx) : '/';
+}
+
+export function isScreenTarget(windowId: string): boolean {
+  if (windowId === 'screen' || windowId === 'screen:all') return true;
+  return /^monitor:\d{1,3}$/.test(windowId);
+}
+
+export function normalizeSha256IfMatch(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.trim().replace(/^"+|"+$/g, '').toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(cleaned)) return cleaned;
+  return undefined;
 }
 
 function pathMatches(prefix: string, target: string): boolean {
-  const p = normalizePathPrefix(prefix);
-  const t = normalizePathPrefix(target);
+  const p = normalizePathPrefix(prefix).toLowerCase();
+  const t = normalizePathPrefix(target).toLowerCase();
   if (p === '/') return true;
-  return t === p || t.startsWith(`${p}/`);
+  if (target === '' || target === '/') return false;
+  return t === p || t.startsWith(`${p.replace(/\/$/, '')}/`);
 }
 
 function pathDepth(prefix: string): number {
@@ -153,12 +204,86 @@ function pathDepth(prefix: string): number {
 const DEFAULT_HUMAN_PERMISSIONS = new Set<PermissionName>(['device.view', 'call.create', 'mail.use']);
 const DEFAULT_AI_PERMISSIONS = new Set<PermissionName>(['mail.use']);
 
+const EFFECT_STRENGTH: Record<GrantEffect, number> = {
+  allow: 1,
+  approve: 2,
+  deny: 3,
+};
+
+function isGrantActive(g: Grant, nowMs: number): boolean {
+  if (!g.expires_at) return true;
+  const exp = Date.parse(g.expires_at);
+  return !Number.isNaN(exp) && exp > nowMs;
+}
+
+function matchGrants(
+  grants: Grant[],
+  permission: PermissionName,
+  deviceId: string | undefined,
+  targetPath: string,
+  nowMs: number,
+): { effect: GrantEffect | ''; depth: number; count: number } {
+  let bestEffect: GrantEffect | '' = '';
+  let bestDepth = 0;
+  let count = 0;
+  for (const g of grants) {
+    if (g.permission !== permission || !isGrantActive(g, nowMs)) continue;
+    if (g.device_id && g.device_id !== deviceId) continue;
+    const prefix = g.path_prefix ? normalizePathPrefix(g.path_prefix) : '/';
+    let depth = 0;
+    if (prefix !== '/') {
+      if (!pathMatches(prefix, targetPath)) continue;
+      depth = pathDepth(prefix);
+    }
+    if (bestEffect === '' || depth > bestDepth) {
+      bestEffect = g.effect;
+      bestDepth = depth;
+      count = 1;
+    } else if (depth === bestDepth) {
+      if (EFFECT_STRENGTH[g.effect] > EFFECT_STRENGTH[bestEffect]) {
+        bestEffect = g.effect;
+      }
+      count++;
+    }
+  }
+  return { effect: bestEffect, depth: bestDepth, count };
+}
+
+export function getMissingGlobalPermissions(
+  grants: Grant[],
+  required: readonly PermissionName[],
+  nowMs = Date.now(),
+): PermissionName[] {
+  const missing: PermissionName[] = [];
+  for (const perm of required) {
+    const hasGlobalAllow = grants.some((g) => {
+      if (g.permission !== perm || g.effect !== 'allow' || !isGrantActive(g, nowMs)) return false;
+      if (g.device_id) return false;
+      const prefix = (g.path_prefix ?? '').trim();
+      return prefix === '' || prefix === '/';
+    });
+    if (!hasGlobalAllow) missing.push(perm);
+  }
+  return missing;
+}
+
+export function mergeGlobalAllowGrants(existing: Grant[], toAdd: readonly PermissionName[], nowMs = Date.now()): Grant[] {
+  const missing = getMissingGlobalPermissions(existing, toAdd, nowMs);
+  if (missing.length === 0) return existing;
+  const next = [...existing];
+  for (const perm of missing) {
+    next.push({ permission: perm, effect: 'allow' });
+  }
+  return next;
+}
+
 /**
- * Mirrors DTT-JP/mcphub SPEC.md §3 permission evaluation order:
- * 1) Emergency stop / disabled / forbidden sign -> deny
- * 2) Matching grants (device, path prefix, expiry): deepest path wins; ties: deny > approve > allow
- * 3) "/" or empty path applies globally
- * 4) Default table fallback (deny if absent)
+ * Mirrors DTT-JP/mcphub v0.1.3 internal/hub/authz.go exactly:
+ * 1) Disabled / emergency stop / forbidden sign (AI only, non device.view) -> deny
+ * 2) Matching grants (device, case-insensitive path prefix, expiry): deepest wins; ties: deny > approve > allow
+ *    file.delete falls back to file.write when unmatched (AI becomes approve), and denies if child write is denied
+ * 3) admin has NO entry in defaults — explicit grants are required for /api/v1/* endpoints
+ * 4) Default table fallback (human: device.view/call.create/mail.use; ai: mail.use; admin: none)
  */
 export function simulatePermission(input: {
   principalKind: PrincipalKind;
@@ -173,47 +298,38 @@ export function simulatePermission(input: {
 }): { decision: GrantEffect; reason: string } {
   if (input.stopped) return { decision: 'deny', reason: '緊急停止が有効なため拒否されます。' };
   if (input.disabled) return { decision: 'deny', reason: '主体が無効化されているため拒否されます。' };
-  if (input.signForbidden) return { decision: 'deny', reason: 'PC の表札が「禁止」のため拒否されます。' };
-  if (input.principalKind === 'admin') {
-    return { decision: 'allow', reason: '持ち主（admin）は管理操作・全権限が許可されます。' };
+  if (input.signForbidden && input.principalKind === 'ai' && input.permission !== 'device.view') {
+    return { decision: 'deny', reason: 'PC の表札が「禁止」のため AI 操作は拒否されます。' };
   }
 
   const nowMs = input.nowMs ?? Date.now();
-  const targetPath = input.path ? normalizePathPrefix(input.path) : '/';
-  const matching = input.grants.filter((g) => {
-    if (g.permission !== input.permission) return false;
-    if (g.expires_at) {
-      const exp = Date.parse(g.expires_at);
-      if (Number.isNaN(exp) || exp <= nowMs) return false;
-    }
-    if (g.device_id && g.device_id !== input.deviceId) return false;
-    return pathMatches(g.path_prefix ?? '/', targetPath);
-  });
+  const targetPath = input.path ? normalizePathPrefix(input.path) : '';
+  let matched = matchGrants(input.grants, input.permission, input.deviceId, targetPath, nowMs);
+  let inheritedFromWrite = false;
 
-  if (matching.length > 0) {
-    let bestDepth = -1;
-    let candidates: Grant[] = [];
-    for (const g of matching) {
-      const d = pathDepth(g.path_prefix ?? '/');
-      if (d > bestDepth) {
-        bestDepth = d;
-        candidates = [g];
-      } else if (d === bestDepth) {
-        candidates.push(g);
+  if (input.permission === 'file.delete') {
+    const writeMatch = matchGrants(input.grants, 'file.write', input.deviceId, targetPath, nowMs);
+    if (matched.effect === '') {
+      if (writeMatch.effect === 'allow' && input.principalKind === 'ai') {
+        return { decision: 'approve', reason: 'file.delete 未指定のため file.write の許可に従い、AI は承認必須になります。' };
       }
+      matched = writeMatch;
+      inheritedFromWrite = writeMatch.effect !== '';
+    } else if (writeMatch.effect === 'deny' && writeMatch.depth > matched.depth) {
+      return { decision: 'deny', reason: 'より深い階層で file.write が拒否されているため file.delete も拒否されます。' };
     }
-    const effects = new Set(candidates.map((c) => c.effect));
-    let effect: GrantEffect = effects.has('deny')
-      ? 'deny'
-      : effects.has('approve')
-        ? 'approve'
-        : 'allow';
-    if (input.permission === 'cmd.admin' && effect === 'allow') {
+  }
+
+  if (matched.effect !== '') {
+    let effect: GrantEffect = matched.effect;
+    if (effect === 'allow' && input.principalKind === 'ai' && input.permission === 'cmd.admin') {
       effect = 'approve';
     }
     return {
       decision: effect,
-      reason: `階層深さ ${bestDepth} の一致ルール（${candidates.length}件）を適用しました。`,
+      reason: inheritedFromWrite
+        ? `file.write の階層深さ ${matched.depth} のルールを継承しました。`
+        : `階層深さ ${matched.depth} の一致ルール（${matched.count}件）を適用しました。`,
     };
   }
 
@@ -222,6 +338,12 @@ export function simulatePermission(input: {
   }
   if (input.principalKind === 'ai' && DEFAULT_AI_PERMISSIONS.has(input.permission)) {
     return { decision: 'allow', reason: 'AI の初期値ルールにより許可されます。' };
+  }
+  if (input.principalKind === 'admin') {
+    return {
+      decision: 'deny',
+      reason: 'mcphub v0.1.3 では持ち主（admin）にも /api/v1/* の初期権限がありません。明示的な許可付与が必要です。',
+    };
   }
   return { decision: 'deny', reason: '一致する付与がなく、初期値で拒否されます。' };
 }
@@ -278,6 +400,30 @@ export function classifyApiError(err: ApiErrorPayload): {
       return {
         title: 'リクエスト上限に達しました',
         guidance: '少し待ってから再度お試しください。',
+        tone: 'warning',
+      };
+    case 'forbidden':
+      return {
+        title: '権限が不足しています',
+        guidance: 'mcphub v0.1.3 ではオーナー（admin）にも明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
+        tone: 'error',
+      };
+    case 'device_offline':
+      return {
+        title: 'PC エージェントがオフラインです',
+        guidance: '対象 PC で mcphub-agent が起動し、heartbeat が届いているか確認してください。',
+        tone: 'warning',
+      };
+    case 'device_stopped':
+      return {
+        title: 'PC 側で一時停止されています',
+        guidance: '対象 PC の手元で停止状態を解除してから再操作してください。',
+        tone: 'warning',
+      };
+    case 'path_mismatch':
+      return {
+        title: '実パスが指定パスと一致しません',
+        guidance: 'シンボリックリンク・ジャンクション・8.3 短縮名を含まない実パスを指定してください。',
         tone: 'warning',
       };
     case 'network_error':

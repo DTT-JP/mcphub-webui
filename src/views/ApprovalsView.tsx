@@ -3,6 +3,7 @@ import { RefreshCw } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { formatDateTime } from '../lib/rules';
 import type { ApprovalItem } from '../types/mcphub';
+import { EntityName } from '../components/EntityName';
 import {
   Button,
   EmptyState,
@@ -124,11 +125,38 @@ export function ApprovalsView() {
                     <p className="text-sm font-medium text-slate-900 dark:text-slate-100 break-words">
                       {item.summary}
                     </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                      依頼元: {item.requester_id}
-                      {item.device_id ? ` · PC: ${item.device_id}` : ''}
-                      {item.path ? ` · パス: ${item.path}` : ''}
-                      {item.expires_at ? ` · 期限: ${formatDateTime(item.expires_at)}` : ''}
+                    <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span>
+                        依頼元: <EntityName id={item.requester_id} />
+                      </span>
+                      {item.device_id && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            PC: <EntityName id={item.device_id} />
+                          </span>
+                        </>
+                      )}
+                      {item.file_id && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            ファイル: <EntityName id={item.file_id} />
+                          </span>
+                        </>
+                      )}
+                      {item.path && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">パス: {item.path}</span>
+                        </>
+                      )}
+                      {item.expires_at && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">期限: {formatDateTime(item.expires_at)}</span>
+                        </>
+                      )}
                     </p>
                   </div>
 

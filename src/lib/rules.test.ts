@@ -2,9 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   clientPixelToWindowPixel,
+  getMissingGlobalPermissions,
   isCimdClientId,
   isSafeRedirectUrl,
+  isScreenTarget,
+  isValidWindowsPath,
+  joinWindowsPath,
+  mergeGlobalAllowGrants,
   normalizeHubUrl,
+  normalizeSha256IfMatch,
+  parentWindowsPath,
   simulatePermission,
   validateSettingPatch,
 } from './rules';
@@ -26,11 +33,37 @@ test('isSafeRedirectUrl and isCimdClientId validate OAuth URLs', () => {
   assert.equal(isCimdClientId('oauth_client_123'), false);
 });
 
-test('simulatePermission follows DTT-JP/mcphub SPEC §3 precedence', () => {
+test('simulatePermission follows DTT-JP/mcphub v0.1.3 authz.go precedence', () => {
+  // admin has NO default grants in v0.1.3 authz.go
+  assert.equal(
+    simulatePermission({
+      principalKind: 'admin',
+      disabled: false,
+      stopped: false,
+      signForbidden: false,
+      permission: 'device.view',
+      grants: [],
+    }).decision,
+    'deny',
+  );
+  assert.equal(
+    simulatePermission({
+      principalKind: 'admin',
+      disabled: false,
+      stopped: false,
+      signForbidden: true,
+      permission: 'screen.view',
+      grants: [{ permission: 'screen.view', effect: 'allow' }],
+    }).decision,
+    'allow',
+  );
+
   // Deny "/" but allow "/temp" => "/temp/file.txt" allowed
   const grants = [
     { permission: 'file.read' as const, effect: 'deny' as const, path_prefix: '/' },
     { permission: 'file.read' as const, effect: 'allow' as const, path_prefix: '/temp' },
+    { permission: 'file.write' as const, effect: 'allow' as const, path_prefix: 'C:/workspace' },
+    { permission: 'file.write' as const, effect: 'deny' as const, path_prefix: 'C:/workspace/locked' },
     { permission: 'cmd.admin' as const, effect: 'allow' as const },
   ];
   assert.equal(
@@ -57,7 +90,32 @@ test('simulatePermission follows DTT-JP/mcphub SPEC §3 precedence', () => {
     }).decision,
     'deny',
   );
-  // cmd.admin even if granted allow always requires approval
+  // file.delete inherits file.write (AI requires approve), case-insensitive Windows paths
+  assert.equal(
+    simulatePermission({
+      principalKind: 'ai',
+      disabled: false,
+      stopped: false,
+      signForbidden: false,
+      permission: 'file.delete',
+      path: 'c:\\workspace\\tmp.txt',
+      grants,
+    }).decision,
+    'approve',
+  );
+  assert.equal(
+    simulatePermission({
+      principalKind: 'ai',
+      disabled: false,
+      stopped: false,
+      signForbidden: false,
+      permission: 'file.delete',
+      path: 'C:/workspace/locked/secret.txt',
+      grants,
+    }).decision,
+    'deny',
+  );
+  // cmd.admin even if granted allow always requires approval for AI, but allow for admin
   assert.equal(
     simulatePermission({
       principalKind: 'ai',
@@ -69,10 +127,21 @@ test('simulatePermission follows DTT-JP/mcphub SPEC §3 precedence', () => {
     }).decision,
     'approve',
   );
+  assert.equal(
+    simulatePermission({
+      principalKind: 'admin',
+      disabled: false,
+      stopped: false,
+      signForbidden: false,
+      permission: 'cmd.admin',
+      grants,
+    }).decision,
+    'allow',
+  );
   // Emergency stop overrides everything
   assert.equal(
     simulatePermission({
-      principalKind: 'ai',
+      principalKind: 'admin',
       disabled: false,
       stopped: true,
       signForbidden: false,
@@ -82,6 +151,36 @@ test('simulatePermission follows DTT-JP/mcphub SPEC §3 precedence', () => {
     }).decision,
     'deny',
   );
+});
+
+test('v0.1.3 screen targets, Windows paths, and grant helpers', () => {
+  assert.equal(isScreenTarget('screen'), true);
+  assert.equal(isScreenTarget('screen:all'), true);
+  assert.equal(isScreenTarget('monitor:0'), true);
+  assert.equal(isScreenTarget('monitor:12'), true);
+  assert.equal(isScreenTarget('monitor:abc'), false);
+  assert.equal(isScreenTarget('hwnd_123'), false);
+
+  assert.equal(isValidWindowsPath('C:/'), true);
+  assert.equal(isValidWindowsPath('C:\\Users\\alice\\note.txt'), true);
+  assert.equal(isValidWindowsPath('/workspace'), false);
+  assert.equal(isValidWindowsPath('C:/foo/../bar'), false);
+
+  assert.equal(joinWindowsPath('C:/', 'Users'), 'C:/Users');
+  assert.equal(joinWindowsPath('C:/Users', 'alice'), 'C:/Users/alice');
+  assert.equal(parentWindowsPath('C:/Users/alice'), 'C:/Users');
+  assert.equal(parentWindowsPath('C:/Users'), 'C:/');
+  assert.equal(parentWindowsPath('C:/'), 'C:/');
+
+  const validHash = 'a'.repeat(64);
+  assert.equal(normalizeSha256IfMatch(`"${validHash.toUpperCase()}"`), validHash);
+  assert.equal(normalizeSha256IfMatch('not-a-sha'), undefined);
+
+  const initial = [{ permission: 'file.read' as const, effect: 'allow' as const, device_id: 'dev_1' }];
+  assert.deepEqual(getMissingGlobalPermissions(initial, ['file.read', 'device.view']), ['file.read', 'device.view']);
+  const merged = mergeGlobalAllowGrants(initial, ['file.read', 'device.view']);
+  assert.equal(merged.length, 3);
+  assert.deepEqual(getMissingGlobalPermissions(merged, ['file.read', 'device.view']), []);
 });
 
 test('validateSettingPatch emits only modified in-range integer keys', () => {

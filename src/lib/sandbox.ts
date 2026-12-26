@@ -23,8 +23,10 @@ import type {
   VersionedGrants,
   WindowInfo,
 } from '../types/mcphub';
+import { ALL_PERMISSIONS } from '../types/mcphub';
 import { HubApiError, type HubClientAdapter } from './api';
-import { bytesToBase64Url } from './crypto';
+import { bytesToBase64Url, sha256Hex } from './crypto';
+import { isScreenTarget, normalizePathPrefix } from './rules';
 
 function agoIso(minutes: number): string {
   return new Date(Date.now() - minutes * 60_000).toISOString();
@@ -89,14 +91,21 @@ export class SandboxHubClient implements HubClientAdapter {
   ];
   private grantsByPrincipal = new Map<string, { version: number; grants: Grant[] }>([
     [
+      'owner_01',
+      {
+        version: 1,
+        grants: ALL_PERMISSIONS.map((permission) => ({ permission, effect: 'allow' as const })),
+      },
+    ],
+    [
       'ai_claude01',
       {
         version: 3,
         grants: [
           { permission: 'device.view', effect: 'allow' },
           { permission: 'file.read', effect: 'deny', path_prefix: '/' },
-          { permission: 'file.read', effect: 'allow', device_id: 'dev_win01', path_prefix: '/workspace' },
-          { permission: 'file.write', effect: 'approve', device_id: 'dev_win01', path_prefix: '/workspace/out' },
+          { permission: 'file.read', effect: 'allow', device_id: 'dev_win01', path_prefix: 'C:/workspace' },
+          { permission: 'file.write', effect: 'approve', device_id: 'dev_win01', path_prefix: 'C:/workspace/out' },
           { permission: 'cmd.run', effect: 'approve', device_id: 'dev_win01' },
         ],
       },
@@ -162,15 +171,57 @@ export class SandboxHubClient implements HubClientAdapter {
     [
       'dev_win01',
       [
-        { window_id: 'hwnd_1042', title: 'mcphub - Visual Studio Code', process: 'Code.exe', x: 0, y: 0, width: 1280, height: 720, foreground: true, minimized: false, elevated: false, monitor: 'DISPLAY1', dpi: 120 },
-        { window_id: 'hwnd_2088', title: 'Windows PowerShell', process: 'pwsh.exe', x: 120, y: 90, width: 960, height: 600, foreground: false, minimized: false, elevated: false, monitor: 'DISPLAY1', dpi: 120 },
-        { window_id: 'hwnd_3011', title: 'エクスプローラー - workspace', process: 'explorer.exe', x: 80, y: 60, width: 1024, height: 640, foreground: false, minimized: true, elevated: false, monitor: 'DISPLAY2', dpi: 96 },
+        {
+          window_id: 'hwnd_1042',
+          title: 'mcphub - Visual Studio Code',
+          process: 'Code.exe',
+          rect: { x: 0, y: 0, width: 1280, height: 720 },
+          x: 0,
+          y: 0,
+          width: 1280,
+          height: 720,
+          foreground: true,
+          minimized: false,
+          elevated: false,
+          monitor: 0,
+          dpi: 120,
+        },
+        {
+          window_id: 'hwnd_2088',
+          title: 'Windows PowerShell',
+          process: 'pwsh.exe',
+          rect: { x: 120, y: 90, width: 960, height: 600 },
+          x: 120,
+          y: 90,
+          width: 960,
+          height: 600,
+          foreground: false,
+          minimized: false,
+          elevated: false,
+          monitor: 0,
+          dpi: 120,
+        },
+        {
+          window_id: 'hwnd_3011',
+          title: 'エクスプローラー - workspace',
+          process: 'explorer.exe',
+          rect: { x: 1920, y: 60, width: 1024, height: 640 },
+          x: 1920,
+          y: 60,
+          width: 1024,
+          height: 640,
+          foreground: false,
+          minimized: true,
+          elevated: false,
+          monitor: 1,
+          dpi: 96,
+        },
       ],
     ],
   ]);
   private deviceFiles = new Map<string, string>([
-    ['/workspace/README.md', '# Local Workspace\n\nSandbox sample file for previewing DTT-JP/mcphub file editing.\n'],
-    ['/workspace/config.toml', 'listen = "127.0.0.1:8080"\npublic_url = "https://hub.example.com"\n'],
+    ['C:/workspace/README.md', '# Local Workspace\n\nSandbox sample file for previewing DTT-JP/mcphub v0.1.3 file editing.\n'],
+    ['C:/workspace/config.toml', 'listen = "127.0.0.1:8080"\npublic_url = "https://hub.example.com"\n'],
   ]);
   private sharedFiles: SharedFileItem[] = [
     { seq: 11, id: 'fil_rep01', owner_id: 'owner_01', name: 'security-checklist-2026.md', size: 18420, sha256: '4a9f0b12e4c7d8819a22f3c4e5b6a7d80123456789abcdef0123456789abcdef', created_at: agoIso(210) },
@@ -357,22 +408,40 @@ export class SandboxHubClient implements HubClientAdapter {
 
   async takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult> {
     const win = (this.windowsByDevice.get(deviceId) ?? []).find((w) => w.window_id === windowId);
-    const width = win?.width ?? 1280;
-    const height = win?.height ?? 720;
+    const width =
+      windowId === 'screen:all' ? 3840 : isScreenTarget(windowId) ? 1920 : (win?.width ?? 1280);
+    const height = isScreenTarget(windowId) ? 1080 : (win?.height ?? 720);
+    const title =
+      windowId === 'screen'
+        ? '主モニタ全体 (screen)'
+        : windowId === 'screen:all'
+          ? '全モニタ仮想デスクトップ (screen:all)'
+          : windowId.startsWith('monitor:')
+            ? `モニタ ${windowId.slice('monitor:'.length)} (${windowId})`
+            : (win?.title ?? windowId);
     this.lastCaptureId = randomId('cap');
     this.pushAudit('owner_01', 'screen.capture', `${deviceId}/${windowId}`, true, this.lastCaptureId);
     return {
       capture_id: this.lastCaptureId,
       window_id: windowId,
+      rect: { x: win?.x ?? 0, y: win?.y ?? 0, width, height },
       width,
       height,
       dpi: win?.dpi ?? 120,
-      image_url: makePreviewScreenshotDataUrl(win?.title ?? windowId, width, height),
+      mime_type: 'image/svg+xml',
+      image_url: makePreviewScreenshotDataUrl(title, Math.min(width, 1920), Math.min(height, 1080)),
       captured_at: new Date().toISOString(),
     };
   }
 
   async sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus> {
+    if (isScreenTarget(windowId)) {
+      throw new HubApiError({
+        status: 400,
+        code: 'bad_args',
+        message: '画面全体の撮影は入力に使えません。操作するウィンドウを選択してください。',
+      });
+    }
     const id = randomId('job');
     const st: JobStatus = {
       job_id: id,
@@ -386,6 +455,13 @@ export class SandboxHubClient implements HubClientAdapter {
   }
 
   async setWindowState(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus> {
+    if (isScreenTarget(windowId)) {
+      throw new HubApiError({
+        status: 400,
+        code: 'bad_args',
+        message: '画面全体の指定にはウィンドウ操作を行えません。',
+      });
+    }
     const id = randomId('job');
     const st: JobStatus = { job_id: id, state: 'succeeded', output: [], next_after: 0 };
     this.jobs.set(id, st);
@@ -431,25 +507,34 @@ export class SandboxHubClient implements HubClientAdapter {
   }
 
   async listDeviceFiles(_deviceId: string, path: string): Promise<DeviceFileEntry[]> {
-    const normalized = path || '/workspace';
-    if (normalized === '/workspace' || normalized === '/') {
+    const normalized = normalizePathPrefix(path || 'C:/').toLowerCase();
+    if (normalized === 'c:/') {
       return [
-        { name: 'README.md', path: '/workspace/README.md', is_dir: false, size: 84, sha256: 'abc123', modified_at: agoIso(50) },
-        { name: 'config.toml', path: '/workspace/config.toml', is_dir: false, size: 68, sha256: 'def456', modified_at: agoIso(120) },
-        { name: 'out', path: '/workspace/out', is_dir: true, size: 0, modified_at: agoIso(300) },
+        { name: 'workspace', path: 'C:/workspace', is_dir: true, dir: true, size: 0, modified_at: agoIso(50) },
+        { name: 'Users', path: 'C:/Users', is_dir: true, dir: true, size: 0, modified_at: agoIso(2400) },
+      ];
+    }
+    if (normalized === 'c:/workspace') {
+      return [
+        { name: 'README.md', path: 'C:/workspace/README.md', is_dir: false, dir: false, size: 84, modified_at: agoIso(50) },
+        { name: 'config.toml', path: 'C:/workspace/config.toml', is_dir: false, dir: false, size: 68, modified_at: agoIso(120) },
+        { name: 'out', path: 'C:/workspace/out', is_dir: true, dir: true, size: 0, modified_at: agoIso(300) },
       ];
     }
     return [];
   }
 
   async readDeviceFile(_deviceId: string, path: string) {
-    const content = this.deviceFiles.get(path) ?? `// ${path}\n`;
-    return { content, etag: `"${bytesToBase64Url(new TextEncoder().encode(String(content.length)))}"` };
+    const key = normalizePathPrefix(path);
+    const content = this.deviceFiles.get(key) ?? `// ${key}\n`;
+    const sha256 = await sha256Hex(content);
+    return { content, etag: sha256, sha256, size: new TextEncoder().encode(content).length };
   }
 
   async writeDeviceFile(deviceId: string, path: string, content: string) {
-    this.deviceFiles.set(path, content);
-    this.pushAudit('owner_01', 'file.write', `${deviceId}:${path}`, true, `${content.length} bytes`);
+    const key = normalizePathPrefix(path);
+    this.deviceFiles.set(key, content);
+    this.pushAudit('owner_01', 'file.write', `${deviceId}:${key}`, true, `${content.length} bytes`);
   }
 
   async deleteDeviceFile(deviceId: string, path: string) {
@@ -484,8 +569,8 @@ export class SandboxHubClient implements HubClientAdapter {
   }
 
   async listSharedFiles(after = 0): Promise<PaginatedResponse<SharedFileItem>> {
-    const filtered = this.sharedFiles.filter((f) => f.seq > after);
-    return { items: filtered, next_after: filtered.reduce((m, f) => Math.max(m, f.seq), after) };
+    const filtered = this.sharedFiles.filter((f) => (f.seq ?? 0) > after);
+    return { items: filtered, next_after: filtered.reduce((m, f) => Math.max(m, f.seq ?? 0), after) };
   }
 
   async downloadSharedFile(_fileId: string, name: string) {

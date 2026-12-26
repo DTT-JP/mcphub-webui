@@ -126,11 +126,15 @@ export interface DeviceSign {
   reason?: string;
   set_by?: string;
   expires_at?: string;
+  warning?: string;
 }
 
 export interface DeviceInfo {
   id: string;
   name: string;
+  kind?: PrincipalKind;
+  disabled?: boolean;
+  warning?: string;
   online?: boolean;
   stopped?: boolean;
   version?: string;
@@ -140,10 +144,18 @@ export interface DeviceInfo {
   sign?: DeviceSign;
 }
 
+export interface WindowRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface WindowInfo {
   window_id: string;
   title: string;
   process?: string;
+  rect?: WindowRect;
   x?: number;
   y?: number;
   width?: number;
@@ -151,16 +163,19 @@ export interface WindowInfo {
   foreground?: boolean;
   minimized?: boolean;
   elevated?: boolean;
-  monitor?: string;
+  monitor?: number | string;
   dpi?: number;
 }
 
 export interface ScreenshotResult {
   capture_id: string;
   window_id: string;
+  rect?: WindowRect;
   width: number;
   height: number;
   dpi?: number;
+  mime_type?: string;
+  image_base64?: string;
   image_url: string;
   captured_at: string;
 }
@@ -186,13 +201,15 @@ export interface DeviceFileEntry {
   name: string;
   path: string;
   is_dir: boolean;
+  dir?: boolean;
   size: number;
   sha256?: string;
   modified_at?: string;
+  modified?: string;
 }
 
 export interface SharedFileItem {
-  seq: number;
+  seq?: number;
   id: string;
   owner_id: string;
   name: string;

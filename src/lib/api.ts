@@ -25,7 +25,8 @@ import type {
   VersionedGrants,
   WindowInfo,
 } from '../types/mcphub';
-import { REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
+import { base64ToText, REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
+import { joinWindowsPath, normalizeSha256IfMatch } from './rules';
 
 export class HubApiError extends Error {
   public readonly payload: ApiErrorPayload;
@@ -74,7 +75,7 @@ export interface HubClientAdapter {
   getJob(jobId: string, after?: number): Promise<JobStatus>;
   cancelJob(jobId: string): Promise<void>;
   listDeviceFiles(deviceId: string, path: string): Promise<DeviceFileEntry[]>;
-  readDeviceFile(deviceId: string, path: string): Promise<{ content: string; etag?: string }>;
+  readDeviceFile(deviceId: string, path: string): Promise<{ content: string; etag?: string; sha256?: string; size?: number }>;
   writeDeviceFile(deviceId: string, path: string, content: string, ifMatch?: string): Promise<void>;
   deleteDeviceFile(deviceId: string, path: string): Promise<{ approval_id?: string }>;
   filePush(deviceId: string, path: string, name?: string): Promise<JobStatus>;
@@ -452,14 +453,60 @@ export class McpHubApiClient implements HubClientAdapter {
   }
 
   async listWindows(deviceId: string): Promise<{ job_id?: string; windows: WindowInfo[]; state?: string }> {
-    const { data } = await this.request<Record<string, unknown>>(
+    const { data } = await this.request<unknown>(
       'GET',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/windows`,
     );
+    const normalizeWindow = (raw: Record<string, unknown>): WindowInfo => {
+      const rect = (raw.rect && typeof raw.rect === 'object' ? raw.rect : undefined) as
+        | { x?: number; y?: number; width?: number; height?: number }
+        | undefined;
+      return {
+        window_id: String(raw.window_id ?? ''),
+        title: String(raw.title ?? '(無題のウィンドウ)'),
+        process: typeof raw.process === 'string' ? raw.process : undefined,
+        rect: rect
+          ? {
+              x: Number(rect.x ?? 0),
+              y: Number(rect.y ?? 0),
+              width: Number(rect.width ?? 0),
+              height: Number(rect.height ?? 0),
+            }
+          : undefined,
+        x: rect ? Number(rect.x ?? 0) : typeof raw.x === 'number' ? raw.x : undefined,
+        y: rect ? Number(rect.y ?? 0) : typeof raw.y === 'number' ? raw.y : undefined,
+        width: rect ? Number(rect.width ?? 0) : typeof raw.width === 'number' ? raw.width : undefined,
+        height: rect ? Number(rect.height ?? 0) : typeof raw.height === 'number' ? raw.height : undefined,
+        foreground: typeof raw.foreground === 'boolean' ? raw.foreground : undefined,
+        minimized: typeof raw.minimized === 'boolean' ? raw.minimized : undefined,
+        elevated: typeof raw.elevated === 'boolean' ? raw.elevated : undefined,
+        monitor:
+          typeof raw.monitor === 'number' || typeof raw.monitor === 'string' ? raw.monitor : undefined,
+        dpi: typeof raw.dpi === 'number' ? raw.dpi : undefined,
+      };
+    };
+
+    if (Array.isArray(data)) {
+      return {
+        state: 'succeeded',
+        windows: data
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map(normalizeWindow),
+      };
+    }
+
+    const obj = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+    const list = Array.isArray(obj.windows)
+      ? obj.windows
+      : Array.isArray(obj.items)
+        ? obj.items
+        : [];
     return {
-      job_id: typeof data.job_id === 'string' ? data.job_id : undefined,
-      state: typeof data.state === 'string' ? data.state : undefined,
-      windows: Array.isArray(data.windows) ? (data.windows as WindowInfo[]) : Array.isArray(data.items) ? (data.items as WindowInfo[]) : [],
+      job_id: typeof obj.job_id === 'string' ? obj.job_id : undefined,
+      state: typeof obj.state === 'string' ? obj.state : undefined,
+      windows: list
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map(normalizeWindow),
     };
   }
 
@@ -469,13 +516,55 @@ export class McpHubApiClient implements HubClientAdapter {
       `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot`,
       { json: {} },
     );
+    if (data.state === 'awaiting_approval') {
+      throw new HubApiError({
+        status: 202,
+        code: 'approval_required',
+        message: 'スクリーンショット撮影は承認待ちに入りました',
+      });
+    }
+    if (typeof data.job_id === 'string' && !data.image_base64 && !data.image_url && !data.data) {
+      throw new HubApiError({
+        status: 202,
+        code: 'job_pending',
+        message: `撮影がタイムアウト待機中です (job_id: ${data.job_id})。再試行してください。`,
+      });
+    }
+    const rectObj = (data.rect && typeof data.rect === 'object' ? data.rect : undefined) as
+      | { x?: number; y?: number; width?: number; height?: number }
+      | undefined;
+    const width = Number(rectObj?.width ?? data.width ?? 1280);
+    const height = Number(rectObj?.height ?? data.height ?? 720);
+    const mimeType = typeof data.mime_type === 'string' && data.mime_type ? data.mime_type : 'image/png';
+    const imageBase64 =
+      typeof data.image_base64 === 'string'
+        ? data.image_base64
+        : typeof data.data === 'string'
+          ? data.data
+          : undefined;
+    const imageUrl =
+      typeof data.image_url === 'string' && data.image_url
+        ? data.image_url
+        : imageBase64
+          ? `data:${mimeType};base64,${imageBase64}`
+          : '';
     return {
       capture_id: String(data.capture_id ?? ''),
       window_id: windowId,
-      width: Number(data.width ?? 1280),
-      height: Number(data.height ?? 720),
+      rect: rectObj
+        ? {
+            x: Number(rectObj.x ?? 0),
+            y: Number(rectObj.y ?? 0),
+            width,
+            height,
+          }
+        : undefined,
+      width,
+      height,
       dpi: typeof data.dpi === 'number' ? data.dpi : undefined,
-      image_url: typeof data.image_url === 'string' ? data.image_url : typeof data.data === 'string' ? `data:image/png;base64,${data.data}` : '',
+      mime_type: mimeType,
+      image_base64: imageBase64,
+      image_url: imageUrl,
       captured_at: String(data.captured_at ?? new Date().toISOString()),
     };
   }
@@ -522,26 +611,81 @@ export class McpHubApiClient implements HubClientAdapter {
 
   async listDeviceFiles(deviceId: string, path: string): Promise<DeviceFileEntry[]> {
     const q = `?path=${encodeURIComponent(path)}`;
-    const { data } = await this.request<{ items?: DeviceFileEntry[] }>(
+    const { data } = await this.request<Record<string, unknown>>(
       'GET',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`,
     );
-    return data.items ?? [];
+    const rawEntries = Array.isArray(data?.entries)
+      ? data.entries
+      : Array.isArray(data?.items)
+        ? data.items
+        : [];
+    return rawEntries
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((entry) => {
+        const name = String(entry.name ?? '');
+        const isDir = Boolean(entry.dir ?? entry.is_dir);
+        const fullPath =
+          typeof entry.path === 'string' && entry.path ? entry.path : joinWindowsPath(path, name);
+        const modified =
+          typeof entry.modified === 'string'
+            ? entry.modified
+            : typeof entry.modified_at === 'string'
+              ? entry.modified_at
+              : undefined;
+        return {
+          name,
+          path: fullPath,
+          is_dir: isDir,
+          dir: isDir,
+          size: Number(entry.size ?? 0),
+          sha256: typeof entry.sha256 === 'string' ? entry.sha256 : undefined,
+          modified_at: modified,
+          modified,
+        };
+      });
   }
 
-  async readDeviceFile(deviceId: string, path: string): Promise<{ content: string; etag?: string }> {
+  async readDeviceFile(deviceId: string, path: string): Promise<{ content: string; etag?: string; sha256?: string; size?: number }> {
     const q = `?path=${encodeURIComponent(path)}`;
-    const { data, headers } = await this.request<string>(
+    const { data, headers } = await this.request<unknown>(
       'GET',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`,
     );
-    return { content: typeof data === 'string' ? data : JSON.stringify(data, null, 2), etag: headers.get('ETag') ?? undefined };
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const obj = data as Record<string, unknown>;
+      if (obj.type === 'file' && typeof obj.data_base64 === 'string') {
+        const sha = normalizeSha256IfMatch(typeof obj.sha256 === 'string' ? obj.sha256 : undefined);
+        return {
+          content: base64ToText(obj.data_base64),
+          etag: sha,
+          sha256: sha,
+          size: typeof obj.size === 'number' ? obj.size : undefined,
+        };
+      }
+      if (obj.state === 'awaiting_approval') {
+        throw new HubApiError({
+          status: 202,
+          code: 'approval_required',
+          message: 'ファイルの読み取りは承認待ちに入りました',
+        });
+      }
+      return {
+        content: JSON.stringify(obj, null, 2),
+        etag: normalizeSha256IfMatch(headers.get('ETag') ?? undefined),
+      };
+    }
+    return {
+      content: typeof data === 'string' ? data : '',
+      etag: normalizeSha256IfMatch(headers.get('ETag') ?? undefined),
+    };
   }
 
   async writeDeviceFile(deviceId: string, path: string, content: string, ifMatch?: string): Promise<void> {
     const q = `?path=${encodeURIComponent(path)}`;
     const headers: Record<string, string> = {};
-    if (ifMatch) headers['If-Match'] = ifMatch;
+    const validSha = normalizeSha256IfMatch(ifMatch);
+    if (validSha) headers['If-Match'] = validSha;
     await this.request<void>('PUT', `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`, {
       binary: new TextEncoder().encode(content),
       headers,

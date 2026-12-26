@@ -1,17 +1,27 @@
-import { useEffect, useState } from 'react';
-import { Camera, FolderOpen, Monitor, Play, RefreshCw, Square } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowUp, Camera, FolderOpen, Monitor, Play, RefreshCw, ShieldAlert, Square } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { base64ToText } from '../lib/crypto';
-import { clientPixelToWindowPixel, formatBytes } from '../lib/rules';
-import type {
-  DeviceFileEntry,
-  DeviceInfo,
-  JobStatus,
-  ScreenshotResult,
-  SharedFileItem,
-  SignState,
-  WindowInfo,
+import {
+  clientPixelToWindowPixel,
+  formatBytes,
+  isScreenTarget,
+  isValidWindowsPath,
+  normalizeSha256IfMatch,
+  parentWindowsPath,
+} from '../lib/rules';
+import {
+  ALL_PERMISSIONS,
+  type DeviceFileEntry,
+  type DeviceInfo,
+  type DeviceSign,
+  type JobStatus,
+  type ScreenshotResult,
+  type SharedFileItem,
+  type SignState,
+  type WindowInfo,
 } from '../types/mcphub';
+import { EntityName } from '../components/EntityName';
 import {
   Button,
   EmptyState,
@@ -27,23 +37,39 @@ import {
 
 type DeviceTab = 'screen' | 'command' | 'files';
 
+function parseKeysInput(raw: string): string[] {
+  return raw
+    .split('+')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
 export function DevicesView() {
-  const { client, pushToast, handleError } = useHub();
+  const {
+    client,
+    allPrincipals,
+    refreshDirectory,
+    grantOwnerPermissions,
+    pushToast,
+    handleError,
+  } = useHub();
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [tab, setTab] = useState<DeviceTab>('screen');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [granting, setGranting] = useState(false);
 
-  // Sign form
+  // Sign form & fetched live sign
+  const [currentSign, setCurrentSign] = useState<DeviceSign | null>(null);
   const [signState, setSignState] = useState<SignState>('free');
   const [signReason, setSignReason] = useState('');
   const [signTtl, setSignTtl] = useState('');
   const [savingSign, setSavingSign] = useState(false);
 
-  // Windows & screen capture
+  // Windows & screen capture (v0.1.3 supports screen, screen:all, monitor:N)
   const [windows, setWindows] = useState<WindowInfo[]>([]);
-  const [selectedWindowId, setSelectedWindowId] = useState('');
+  const [selectedWindowId, setSelectedWindowId] = useState('screen');
   const [capture, setCapture] = useState<ScreenshotResult | null>(null);
   const [inputText, setInputText] = useState('');
   const [inputKey, setInputKey] = useState('Return');
@@ -59,16 +85,16 @@ export function DevicesView() {
   const [jobOutputText, setJobOutputText] = useState('');
   const [runningJob, setRunningJob] = useState(false);
 
-  // Device files & direct transfers
-  const [dirPath, setDirPath] = useState('/workspace');
+  // Device files & direct transfers (Windows paths required by v0.1.3 devicePath)
+  const [dirPath, setDirPath] = useState('C:/');
   const [deviceFiles, setDeviceFiles] = useState<DeviceFileEntry[]>([]);
   const [editingPath, setEditingPath] = useState('');
   const [editingContent, setEditingContent] = useState('');
-  const [editingEtag, setEditingEtag] = useState<string | undefined>(undefined);
-  const [pushPath, setPushPath] = useState('/workspace/README.md');
+  const [editingSha256, setEditingSha256] = useState<string | undefined>(undefined);
+  const [pushPath, setPushPath] = useState('C:/workspace/README.md');
   const [pushName, setPushName] = useState('');
   const [pullFileId, setPullFileId] = useState('');
-  const [pullPath, setPullPath] = useState('/workspace/downloaded.bin');
+  const [pullPath, setPullPath] = useState('C:/workspace/downloaded.bin');
   const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
 
   const loadDevices = async () => {
@@ -82,14 +108,11 @@ export function DevicesView() {
       ]);
       setDevices(list);
       setSharedFiles(sf.items);
+      await refreshDirectory();
       if (list.length > 0) {
-        const nextId = list.some((d) => d.id === selectedId) ? selectedId : list[0].id;
-        setSelectedId(nextId);
-        const cur = list.find((d) => d.id === nextId);
-        if (cur?.sign) {
-          setSignState(cur.sign.state);
-          setSignReason(cur.sign.reason ?? '');
-        }
+        setSelectedId((prev) => (list.some((d) => d.id === prev) ? prev : list[0].id));
+      } else {
+        setSelectedId('');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PC 一覧の取得に失敗しました。');
@@ -103,26 +126,84 @@ export function DevicesView() {
   }, [client]);
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
+  const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
 
+  const hiddenDevices = useMemo(() => {
+    const visibleIds = new Set(devices.map((d) => d.id));
+    return allPrincipals.filter((p) => p.kind === 'device' && !visibleIds.has(p.id));
+  }, [allPrincipals, devices]);
+
+  const screenTargets = useMemo(() => {
+    const monitorSet = new Set<number>([0, 1]);
+    for (const w of windows) {
+      if (typeof w.monitor === 'number' && Number.isInteger(w.monitor) && w.monitor >= 0) {
+        monitorSet.add(w.monitor);
+      }
+    }
+    const sortedMonitors = Array.from(monitorSet).sort((a, b) => a - b);
+    return [
+      { id: 'screen', label: '主モニタ全体', meta: 'screen · 閲覧専用' },
+      { id: 'screen:all', label: '全モニタ（仮想デスクトップ）', meta: 'screen:all · 閲覧専用' },
+      ...sortedMonitors.map((idx) => ({
+        id: `monitor:${idx}`,
+        label: `モニタ ${idx}`,
+        meta: `monitor:${idx} · 閲覧専用`,
+      })),
+    ];
+  }, [windows]);
+
+  // Fetch real sign from GET /api/v1/devices/{id}/sign whenever selected device changes
   useEffect(() => {
-    if (!selectedDevice) return;
-    setSignState(selectedDevice.sign?.state ?? 'free');
-    setSignReason(selectedDevice.sign?.reason ?? '');
+    if (!client || !selectedId) {
+      setCurrentSign(null);
+      return;
+    }
+    let cancelled = false;
     setCapture(null);
     setWindows([]);
-    setSelectedWindowId('');
-  }, [selectedId]);
+    setSelectedWindowId('screen');
+    setLastClickCoord(null);
+    void client
+      .getSign(selectedId)
+      .then((sign) => {
+        if (cancelled) return;
+        setCurrentSign(sign);
+        setSignState(sign.state);
+        setSignReason(sign.reason ?? '');
+      })
+      .catch(() => {
+        if (cancelled) return;
+        const fallback = selectedDevice?.sign ?? null;
+        setCurrentSign(fallback);
+        setSignState(fallback?.state ?? 'free');
+        setSignReason(fallback?.reason ?? '');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, selectedId]);
+
+  const handleGrantDevices = async (perms: readonly (typeof ALL_PERMISSIONS)[number][]) => {
+    setGranting(true);
+    try {
+      const ok = await grantOwnerPermissions(perms);
+      if (ok) await loadDevices();
+    } finally {
+      setGranting(false);
+    }
+  };
 
   const handleSaveSign = async () => {
     if (!client || !selectedId) return;
     setSavingSign(true);
     try {
       const ttl = signTtl.trim() ? Number(signTtl.trim()) : undefined;
-      await client.putSign(selectedId, {
+      const updated = await client.putSign(selectedId, {
         state: signState,
         reason: signReason.trim() || undefined,
         ttl_sec: ttl && Number.isFinite(ttl) && ttl > 0 ? ttl : undefined,
       });
+      setCurrentSign(updated);
       pushToast({ tone: 'success', title: '表札を更新しました' });
       await loadDevices();
     } catch (err) {
@@ -138,7 +219,7 @@ export function DevicesView() {
     try {
       const res = await client.listWindows(selectedId);
       setWindows(res.windows);
-      if (res.windows.length > 0) {
+      if (res.windows.length > 0 && !isScreenTarget(selectedWindowId)) {
         setSelectedWindowId((prev) =>
           res.windows.some((w) => w.window_id === prev) ? prev : res.windows[0].window_id,
         );
@@ -158,7 +239,13 @@ export function DevicesView() {
       const res = await client.takeScreenshot(selectedId, selectedWindowId);
       setCapture(res);
       setLastClickCoord(null);
-      pushToast({ tone: 'success', title: 'スクリーンショットを撮影しました', detail: res.capture_id });
+      pushToast({
+        tone: 'success',
+        title: isScreenTarget(selectedWindowId)
+          ? '画面全体を撮影しました（閲覧専用）'
+          : 'スクリーンショットを撮影しました',
+        detail: `${res.width}×${res.height} · ${res.capture_id}`,
+      });
     } catch (err) {
       handleError(err);
     } finally {
@@ -168,6 +255,14 @@ export function DevicesView() {
 
   const handleImageClick = async (e: React.MouseEvent<HTMLImageElement>) => {
     if (!client || !selectedId || !selectedWindowId || !capture) return;
+    if (isScreenTarget(capture.window_id) || isScreenTarget(selectedWindowId)) {
+      pushToast({
+        tone: 'info',
+        title: '画面全体の撮影は閲覧専用です',
+        detail: 'クリック操作する場合は左のウィンドウ一覧から対象ウィンドウを選んで撮影してください。',
+      });
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const mapped = clientPixelToWindowPixel(
       e.clientX - rect.left,
@@ -183,8 +278,7 @@ export function DevicesView() {
         capture_id: capture.capture_id,
         action: clickButton === 'double' ? 'double_click' : 'click',
         button: clickButton === 'double' ? 'left' : clickButton,
-        x: mapped.x,
-        y: mapped.y,
+        at: { x: mapped.x, y: mapped.y },
       });
       pushToast({
         tone: 'info',
@@ -197,11 +291,19 @@ export function DevicesView() {
   };
 
   const handleSendText = async () => {
-    if (!client || !selectedId || !selectedWindowId || !inputText) return;
+    if (!client || !selectedId || !selectedWindowId || !inputText || isScreenCaptureTarget) return;
+    if (!capture?.capture_id || capture.window_id !== selectedWindowId) {
+      pushToast({
+        tone: 'warning',
+        title: '先に対象ウィンドウを撮影してください',
+        detail: 'mcphub v0.1.3 の入力操作には有効な capture_id が必要です。',
+      });
+      return;
+    }
     try {
       await client.sendWindowInput(selectedId, selectedWindowId, {
-        capture_id: capture?.capture_id,
-        action: 'type',
+        capture_id: capture.capture_id,
+        action: 'text',
         text: inputText,
       });
       setInputText('');
@@ -212,21 +314,31 @@ export function DevicesView() {
   };
 
   const handleSendKey = async () => {
-    if (!client || !selectedId || !selectedWindowId || !inputKey) return;
+    if (!client || !selectedId || !selectedWindowId || !inputKey || isScreenCaptureTarget) return;
+    if (!capture?.capture_id || capture.window_id !== selectedWindowId) {
+      pushToast({
+        tone: 'warning',
+        title: '先に対象ウィンドウを撮影してください',
+        detail: 'mcphub v0.1.3 のキー送信には有効な capture_id が必要です。',
+      });
+      return;
+    }
+    const keys = parseKeysInput(inputKey);
+    if (keys.length === 0) return;
     try {
       await client.sendWindowInput(selectedId, selectedWindowId, {
-        capture_id: capture?.capture_id,
-        action: 'key',
-        key: inputKey,
+        capture_id: capture.capture_id,
+        action: 'keys',
+        keys,
       });
-      pushToast({ tone: 'success', title: `キー送信: ${inputKey}` });
+      pushToast({ tone: 'success', title: `キー送信: ${keys.join(' + ')}` });
     } catch (err) {
       handleError(err);
     }
   };
 
   const handleWindowAction = async (action: 'focus' | 'minimize' | 'maximize' | 'restore' | 'close') => {
-    if (!client || !selectedId || !selectedWindowId) return;
+    if (!client || !selectedId || !selectedWindowId || isScreenCaptureTarget) return;
     try {
       await client.setWindowState(selectedId, selectedWindowId, { action });
       pushToast({ tone: 'success', title: `ウィンドウ操作を送信: ${action}` });
@@ -288,10 +400,19 @@ export function DevicesView() {
     }
   };
 
-  const handleListDeviceFiles = async () => {
+  const handleListDeviceFiles = async (targetPath = dirPath) => {
     if (!client || !selectedId) return;
+    if (!isValidWindowsPath(targetPath)) {
+      pushToast({
+        tone: 'warning',
+        title: 'Windows 形式でパスを指定してください',
+        detail: 'mcphub v0.1.3 では C:/ のようなドライブ文字付き絶対パスが必要です。',
+      });
+      return;
+    }
     try {
-      setDeviceFiles(await client.listDeviceFiles(selectedId, dirPath));
+      setDirPath(targetPath);
+      setDeviceFiles(await client.listDeviceFiles(selectedId, targetPath));
     } catch (err) {
       handleError(err);
     }
@@ -300,19 +421,14 @@ export function DevicesView() {
   const handleOpenDeviceFile = async (entry: DeviceFileEntry) => {
     if (!client || !selectedId) return;
     if (entry.is_dir) {
-      setDirPath(entry.path);
-      try {
-        setDeviceFiles(await client.listDeviceFiles(selectedId, entry.path));
-      } catch (err) {
-        handleError(err);
-      }
+      await handleListDeviceFiles(entry.path);
       return;
     }
     try {
       const res = await client.readDeviceFile(selectedId, entry.path);
       setEditingPath(entry.path);
       setEditingContent(res.content);
-      setEditingEtag(res.etag);
+      setEditingSha256(res.sha256 ?? res.etag);
     } catch (err) {
       handleError(err);
     }
@@ -320,9 +436,24 @@ export function DevicesView() {
 
   const handleSaveDeviceFile = async () => {
     if (!client || !selectedId || !editingPath) return;
+    if (!isValidWindowsPath(editingPath)) {
+      pushToast({
+        tone: 'warning',
+        title: 'Windows 形式でパスを指定してください',
+        detail: '例: C:/workspace/note.txt',
+      });
+      return;
+    }
     try {
-      await client.writeDeviceFile(selectedId, editingPath, editingContent, editingEtag);
-      pushToast({ tone: 'success', title: 'PC 上のファイルを保存しました', detail: editingPath });
+      const ifMatch = normalizeSha256IfMatch(editingSha256);
+      await client.writeDeviceFile(selectedId, editingPath, editingContent, ifMatch);
+      pushToast({
+        tone: 'success',
+        title: ifMatch ? 'ファイルを上書き保存しました' : 'ファイルを新規作成しました',
+        detail: editingPath,
+      });
+      const reread = await client.readDeviceFile(selectedId, editingPath).catch(() => null);
+      if (reread) setEditingSha256(reread.sha256 ?? reread.etag);
     } catch (err) {
       handleError(err);
     }
@@ -333,8 +464,8 @@ export function DevicesView() {
     try {
       const job = await client.filePush(selectedId, pushPath.trim(), pushName.trim() || undefined);
       pushToast({ tone: 'success', title: `file_push ジョブを作成しました (${job.state})`, detail: job.job_id });
-      const sf = await client.listSharedFiles(0);
-      setSharedFiles(sf.items);
+      const sf = await client.listSharedFiles(0).catch(() => null);
+      if (sf) setSharedFiles(sf.items);
     } catch (err) {
       handleError(err);
     }
@@ -350,11 +481,13 @@ export function DevicesView() {
     }
   };
 
+  const signWarning = currentSign?.warning || selectedDevice?.warning;
+
   return (
     <div>
       <PageHeader
         title="PC・画面操作"
-        description="Windows エージェントの表札管理、ウィンドウ一覧・原寸撮影・物理ピクセル入力、コマンド実行、直接ファイル転送を行います。"
+        description="v0.1.3 準拠の表札管理、画面全体・ウィンドウ撮影、入力、コマンド実行、直接ファイル転送。"
         actions={
           <Button variant="secondary" onClick={() => void loadDevices()} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -362,6 +495,46 @@ export function DevicesView() {
           </Button>
         }
       />
+
+      {hiddenDevices.length > 0 && (
+        <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3 min-w-0">
+            <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
+                登録済みの PC が {hiddenDevices.length} 台ありますが、権限不足で非表示になっています
+              </p>
+              <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
+                mcphub v0.1.3 ではオーナー（admin）にも device.view の初期権限がありません。対象:{' '}
+                {hiddenDevices.map((d, idx) => (
+                  <span key={d.id}>
+                    {idx > 0 ? '、' : ''}
+                    <EntityName id={d.id} fallback={d.name} />
+                  </span>
+                ))}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2 shrink-0">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={granting}
+              onClick={() => void handleGrantDevices(['device.view'])}
+            >
+              device.view のみ付与
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={granting}
+              onClick={() => void handleGrantDevices(ALL_PERMISSIONS)}
+            >
+              {granting ? '付与中...' : '全権限を付与'}
+            </Button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="mb-6">
@@ -376,8 +549,12 @@ export function DevicesView() {
       ) : devices.length === 0 ? (
         <div className="panel rounded-xl">
           <EmptyState
-            title="エージェント PC がありません"
-            description="主体・権限画面で device 主体を作成し、端末トークンを発行して Windows エージェントを接続してください。"
+            title={hiddenDevices.length > 0 ? '表示できる PC がありません（権限未付与）' : 'エージェント PC がありません'}
+            description={
+              hiddenDevices.length > 0
+                ? '上の「device.view のみ付与」または「全権限を付与」を押すと、登録済みの PC が表示されます。'
+                : '主体・権限画面で device 主体を作成し、端末トークンを発行して Windows エージェントを接続してください。'
+            }
           />
         </div>
       ) : (
@@ -395,7 +572,7 @@ export function DevicesView() {
                   >
                     {devices.map((d) => (
                       <option key={d.id} value={d.id}>
-                        {d.name} ({d.id})
+                        {d.name}
                       </option>
                     ))}
                   </select>
@@ -450,15 +627,61 @@ export function DevicesView() {
                 </Button>
               </div>
             </div>
+
             {selectedDevice && (
-              <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                {selectedDevice.online !== false ? 'オンライン' : 'オフライン'}
-                {typeof selectedDevice.cpu === 'number' ? ` · CPU ${selectedDevice.cpu}%` : ''}
-                {selectedDevice.mem_used && selectedDevice.mem_total
-                  ? ` · RAM ${formatBytes(selectedDevice.mem_used)} / ${formatBytes(selectedDevice.mem_total)}`
-                  : ''}
-                {selectedDevice.version ? ` · v${selectedDevice.version}` : ''}
+              <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span>
+                  PC: <EntityName id={selectedDevice.id} fallback={selectedDevice.name} />
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums">
+                  {typeof selectedDevice.online === 'boolean'
+                    ? selectedDevice.online
+                      ? 'オンライン'
+                      : 'オフライン'
+                    : '接続状態は操作時に確認'}
+                </span>
+                {selectedDevice.disabled && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <StatusText tone="error">主体無効化中</StatusText>
+                  </>
+                )}
+                {typeof selectedDevice.cpu === 'number' && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">CPU {selectedDevice.cpu}%</span>
+                  </>
+                )}
+                {selectedDevice.mem_used && selectedDevice.mem_total && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      RAM {formatBytes(selectedDevice.mem_used)} / {formatBytes(selectedDevice.mem_total)}
+                    </span>
+                  </>
+                )}
+                {selectedDevice.version && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">v{selectedDevice.version}</span>
+                  </>
+                )}
+                {currentSign?.set_by && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      表札設定者: <EntityName id={currentSign.set_by} />
+                    </span>
+                  </>
+                )}
               </p>
+            )}
+
+            {signWarning && (
+              <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                {signWarning}
+              </div>
             )}
           </div>
 
@@ -475,48 +698,84 @@ export function DevicesView() {
 
           {tab === 'screen' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <section className="lg:col-span-4 panel rounded-xl overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                  <h2 className="text-sm font-semibold">ウィンドウ一覧</h2>
-                  <Button size="sm" variant="secondary" onClick={() => void handleLoadWindows()} disabled={busyScreen}>
-                    <Monitor className="w-3.5 h-3.5" />
-                    取得
-                  </Button>
-                </div>
-                {windows.length === 0 ? (
-                  <EmptyState
-                    title="未取得"
-                    description="「取得」ボタンを押すと対象 PC のウィンドウ一覧を表示します。"
-                  />
-                ) : (
+              <section className="lg:col-span-4 space-y-4">
+                <div className="panel rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                    <h2 className="text-sm font-semibold">画面全体（v0.1.3）</h2>
+                  </div>
                   <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {windows.map((w) => {
-                      const active = w.window_id === selectedWindowId;
+                    {screenTargets.map((target) => {
+                      const active = target.id === selectedWindowId;
                       return (
-                        <li key={w.window_id}>
+                        <li key={target.id}>
                           <button
                             type="button"
-                            onClick={() => setSelectedWindowId(w.window_id)}
-                            className={`w-full text-left px-4 py-3 transition-colors ${
+                            onClick={() => setSelectedWindowId(target.id)}
+                            className={`w-full text-left px-4 py-2.5 transition-colors ${
                               active
                                 ? 'bg-slate-100 dark:bg-slate-800'
                                 : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                             }`}
                           >
-                            <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                              {w.title}
+                            <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                              {target.label}
                             </p>
-                            <p className="mt-0.5 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                              {w.process || w.window_id} · {w.width ?? 0}×{w.height ?? 0}
-                              {w.minimized ? ' · 最小化' : ''}
-                              {w.elevated ? ' · 管理者' : ''}
+                            <p className="mt-0.5 text-xs font-mono text-slate-500 dark:text-slate-400">
+                              {target.meta}
                             </p>
                           </button>
                         </li>
                       );
                     })}
                   </ul>
-                )}
+                </div>
+
+                <div className="panel rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                    <h2 className="text-sm font-semibold">ウィンドウ一覧</h2>
+                    <Button size="sm" variant="secondary" onClick={() => void handleLoadWindows()} disabled={busyScreen}>
+                      <Monitor className="w-3.5 h-3.5" />
+                      取得
+                    </Button>
+                  </div>
+                  {windows.length === 0 ? (
+                    <EmptyState
+                      title="未取得"
+                      description="「取得」ボタンを押すと対象 PC のウィンドウ一覧を表示します。"
+                    />
+                  ) : (
+                    <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {windows.map((w) => {
+                        const active = w.window_id === selectedWindowId;
+                        const width = w.rect?.width ?? w.width ?? 0;
+                        const height = w.rect?.height ?? w.height ?? 0;
+                        return (
+                          <li key={w.window_id}>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedWindowId(w.window_id)}
+                              className={`w-full text-left px-4 py-3 transition-colors ${
+                                active
+                                  ? 'bg-slate-100 dark:bg-slate-800'
+                                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                              }`}
+                            >
+                              <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                {w.title}
+                              </p>
+                              <p className="mt-0.5 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                {w.process || w.window_id} · {width}×{height}
+                                {w.monitor !== undefined ? ` · monitor:${w.monitor}` : ''}
+                                {w.minimized ? ' · 最小化' : ''}
+                                {w.elevated ? ' · 管理者' : ''}
+                              </p>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
               </section>
 
               <section className="lg:col-span-8 panel rounded-xl p-5 space-y-4">
@@ -534,8 +793,9 @@ export function DevicesView() {
                     <select
                       aria-label="クリック種別"
                       value={clickButton}
+                      disabled={isScreenCaptureTarget}
                       onChange={(e) => setClickButton(e.target.value as typeof clickButton)}
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] shrink-0"
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] shrink-0 disabled:opacity-50"
                     >
                       <option value="left">左クリック</option>
                       <option value="double">ダブルクリック</option>
@@ -549,7 +809,7 @@ export function DevicesView() {
                         key={act}
                         size="sm"
                         variant="secondary"
-                        disabled={!selectedWindowId}
+                        disabled={!selectedWindowId || isScreenCaptureTarget}
                         onClick={() => void handleWindowAction(act)}
                       >
                         {act === 'focus'
@@ -566,26 +826,34 @@ export function DevicesView() {
                   </div>
                 </div>
 
+                {isScreenCaptureTarget && (
+                  <p className="text-xs text-slate-600 dark:text-slate-400 rounded-lg bg-slate-100 dark:bg-slate-800/70 px-3 py-2">
+                    画面全体の撮影（{selectedWindowId}）は閲覧専用です。クリック・文字入力・ウィンドウ操作を行う場合は、左のウィンドウ一覧から対象ウィンドウを選択してください。
+                  </p>
+                )}
+
                 {capture ? (
                   <div className="space-y-2">
                     <div className="overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950">
                       <img
                         src={capture.image_url}
-                        alt={`ウィンドウ ${capture.window_id} のスクリーンショット`}
+                        alt={`撮影対象 ${capture.window_id} のスクリーンショット`}
                         onClick={(e) => void handleImageClick(e)}
-                        className="w-full h-auto cursor-crosshair block"
+                        className={`w-full h-auto block ${
+                          isScreenTarget(capture.window_id) ? 'cursor-default' : 'cursor-crosshair'
+                        }`}
                         referrerPolicy="no-referrer"
                       />
                     </div>
                     <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      capture_id: {capture.capture_id} · {capture.width}×{capture.height} px
+                      target: {capture.window_id} · capture_id: {capture.capture_id} · {capture.width}×{capture.height} px
                       {capture.dpi ? ` · ${capture.dpi} DPI` : ''}
                       {lastClickCoord ? ` · 直前クリック (${lastClickCoord.x}, ${lastClickCoord.y})` : ''}
                     </p>
                   </div>
                 ) : (
                   <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-sm text-slate-500 dark:text-slate-400">
-                    左のウィンドウ一覧から対象を選び、「原寸撮影」を実行してください。
+                    左の「画面全体」または「ウィンドウ一覧」から対象を選び、「原寸撮影」を実行してください。
                   </div>
                 )}
 
@@ -595,11 +863,16 @@ export function DevicesView() {
                       type="text"
                       aria-label="入力テキスト"
                       value={inputText}
+                      disabled={isScreenCaptureTarget}
                       onChange={(e) => setInputText(e.target.value)}
                       placeholder="ウィンドウへ送信する文字列"
                       className={inputClass}
                     />
-                    <Button variant="secondary" disabled={!selectedWindowId || !inputText} onClick={() => void handleSendText()}>
+                    <Button
+                      variant="secondary"
+                      disabled={!selectedWindowId || !inputText || isScreenCaptureTarget}
+                      onClick={() => void handleSendText()}
+                    >
                       文字送信
                     </Button>
                   </div>
@@ -608,11 +881,16 @@ export function DevicesView() {
                       type="text"
                       aria-label="送信キー"
                       value={inputKey}
+                      disabled={isScreenCaptureTarget}
                       onChange={(e) => setInputKey(e.target.value)}
                       placeholder="例: Ctrl+C, Return"
                       className={`${inputClass} font-mono`}
                     />
-                    <Button variant="secondary" disabled={!selectedWindowId || !inputKey} onClick={() => void handleSendKey()}>
+                    <Button
+                      variant="secondary"
+                      disabled={!selectedWindowId || !inputKey || isScreenCaptureTarget}
+                      onClick={() => void handleSendKey()}
+                    >
                       キー送信
                     </Button>
                   </div>
@@ -645,7 +923,7 @@ export function DevicesView() {
                         type="text"
                         value={cwd}
                         onChange={(e) => setCwd(e.target.value)}
-                        placeholder="C:\workspace"
+                        placeholder="C:/workspace"
                         className={`${inputClass} font-mono`}
                       />
                     </Field>
@@ -660,7 +938,7 @@ export function DevicesView() {
                       onChange={(e) => setElevated(e.target.checked)}
                       className="rounded border-slate-300 dark:border-slate-600"
                     />
-                    <span>管理者権限で実行（elevated / cmd.admin 承認必須）</span>
+                    <span>管理者権限で実行（elevated / AIは cmd.admin 承認必須）</span>
                   </label>
                   <Button type="submit" variant="primary" disabled={runningJob || !command.trim()}>
                     <Play className="w-4 h-4" />
@@ -717,11 +995,19 @@ export function DevicesView() {
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
                 <section className="lg:col-span-5 panel rounded-xl overflow-hidden">
                   <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex gap-2">
+                    <Button
+                      variant="secondary"
+                      aria-label="親フォルダへ移動"
+                      onClick={() => void handleListDeviceFiles(parentWindowsPath(dirPath))}
+                    >
+                      <ArrowUp className="w-4 h-4" />
+                    </Button>
                     <input
                       type="text"
                       aria-label="PC ディレクトリパス"
                       value={dirPath}
                       onChange={(e) => setDirPath(e.target.value)}
+                      placeholder="C:/"
                       className={`${inputClass} font-mono text-xs`}
                     />
                     <Button variant="secondary" onClick={() => void handleListDeviceFiles()}>
@@ -732,7 +1018,7 @@ export function DevicesView() {
                   {deviceFiles.length === 0 ? (
                     <EmptyState
                       title="一覧未取得"
-                      description="パスを入力して「表示」をクリックしてください。"
+                      description="Windows 絶対パス（例: C:/ や C:/Users）を入力して「表示」をクリックしてください。"
                     />
                   ) : (
                     <ul className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -757,18 +1043,28 @@ export function DevicesView() {
                 </section>
 
                 <section className="lg:col-span-7 panel rounded-xl p-5 space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="text-sm font-semibold">ファイル編集（If-Match 排他制御）</h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-semibold">ファイル編集（If-Match SHA-256 排他制御）</h2>
+                      <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                        {editingSha256
+                          ? `上書きモード · SHA-256: ${editingSha256.slice(0, 12)}…`
+                          : '新規作成モード（If-Match 空）'}
+                      </p>
+                    </div>
                     <Button size="sm" variant="primary" disabled={!editingPath} onClick={() => void handleSaveDeviceFile()}>
-                      上書き保存
+                      {editingSha256 ? '上書き保存' : '新規作成'}
                     </Button>
                   </div>
                   <input
                     type="text"
                     aria-label="編集対象パス"
                     value={editingPath}
-                    onChange={(e) => setEditingPath(e.target.value)}
-                    placeholder="/workspace/README.md"
+                    onChange={(e) => {
+                      setEditingPath(e.target.value);
+                      setEditingSha256(undefined);
+                    }}
+                    placeholder="C:/workspace/README.md"
                     className={`${inputClass} font-mono text-xs`}
                   />
                   <textarea
@@ -777,7 +1073,7 @@ export function DevicesView() {
                     value={editingContent}
                     onChange={(e) => setEditingContent(e.target.value)}
                     className={`${textareaClass} font-mono text-xs`}
-                    placeholder="左の一覧からファイルを開くか、パスを指定してください。"
+                    placeholder="左の一覧からファイルを開くか、Windows パスを指定してください。"
                   />
                 </section>
               </div>
@@ -791,6 +1087,7 @@ export function DevicesView() {
                       type="text"
                       value={pushPath}
                       onChange={(e) => setPushPath(e.target.value)}
+                      placeholder="C:/workspace/report.pdf"
                       className={`${inputClass} font-mono text-xs`}
                     />
                   </Field>
@@ -832,6 +1129,7 @@ export function DevicesView() {
                       type="text"
                       value={pullPath}
                       onChange={(e) => setPullPath(e.target.value)}
+                      placeholder="C:/workspace/downloaded.bin"
                       className={`${inputClass} font-mono text-xs`}
                     />
                   </Field>

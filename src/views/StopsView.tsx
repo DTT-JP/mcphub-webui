@@ -4,6 +4,7 @@ import { useHub } from '../context/HubContext';
 import { formatDateTime } from '../lib/rules';
 import { ALL_PERMISSIONS, type Principal, type StopEntry, type StopScope } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { EntityName } from '../components/EntityName';
 import { Button, EmptyState, ErrorNotice, Field, inputClass, PageHeader, SkeletonRows } from '../components/ui';
 
 const SCOPE_LABELS: Record<StopScope, string> = {
@@ -14,7 +15,7 @@ const SCOPE_LABELS: Record<StopScope, string> = {
 };
 
 export function StopsView() {
-  const { client, refreshBadges, pushToast, handleError } = useHub();
+  const { client, refreshBadges, formatEntityLabel, pushToast, handleError } = useHub();
   const [stops, setStops] = useState<StopEntry[]>([]);
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [loading, setLoading] = useState(true);
@@ -156,7 +157,7 @@ export function StopsView() {
                   <option value="">対象を選択...</option>
                   {targetOptions.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.id})
+                      {p.name}
                     </option>
                   ))}
                 </select>
@@ -210,7 +211,16 @@ export function StopsView() {
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-red-700 dark:text-red-400">
                     {SCOPE_LABELS[st.scope]}
-                    {st.target ? ` · ${st.target}` : ''}
+                    {st.target ? (
+                      <>
+                        {' · '}
+                        {st.scope === 'permission' ? (
+                          <span className="font-mono">{st.target}</span>
+                        ) : (
+                          <EntityName id={st.target} />
+                        )}
+                      </>
+                    ) : null}
                   </p>
                   <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
                     {st.reason || '理由なし'}
@@ -236,7 +246,7 @@ export function StopsView() {
       <ConfirmModal
         open={Boolean(releaseTarget)}
         title="緊急停止を解除しますか？"
-        description={`対象: ${releaseTarget ? `${SCOPE_LABELS[releaseTarget.scope]}${releaseTarget.target ? ` (${releaseTarget.target})` : ''}` : ''}。解除は本人鍵の署名付きで監査ログに記録されます。`}
+        description={`対象: ${releaseTarget ? `${SCOPE_LABELS[releaseTarget.scope]}${releaseTarget.target ? ` (${releaseTarget.scope === 'permission' ? releaseTarget.target : formatEntityLabel(releaseTarget.target)})` : ''}` : ''}。解除は本人鍵の署名付きで監査ログに記録されます。`}
         confirmLabel="解除する"
         danger
         busy={releasing}

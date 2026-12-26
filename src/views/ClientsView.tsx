@@ -4,10 +4,11 @@ import { useHub } from '../context/HubContext';
 import { formatDateTime } from '../lib/rules';
 import type { ClientInfo } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { EntityName } from '../components/EntityName';
 import { Button, EmptyState, ErrorNotice, Field, inputClass, PageHeader, SkeletonRows } from '../components/ui';
 
 export function ClientsView() {
-  const { client, activeProfile, pushToast, handleError } = useHub();
+  const { client, activeProfile, refreshDirectory, pushToast, handleError } = useHub();
   const [clients, setClients] = useState<ClientInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -22,6 +23,7 @@ export function ClientsView() {
     setError(null);
     try {
       setClients(await client.listClients());
+      void refreshDirectory();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'クライアント一覧の取得に失敗しました。');
     } finally {
@@ -128,14 +130,14 @@ export function ClientsView() {
                   return (
                     <tr key={c.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100">
-                        {c.name}
+                        <EntityName id={c.id} fallback={c.name} />
                         {isCurrent && (
                           <span className="ml-2 text-xs font-normal text-blue-600 dark:text-blue-400">
                             現在の端末
                           </span>
                         )}
                       </td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">{c.id}</td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">{c.id}</td>
                       <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {formatDateTime(c.created_at)}
                       </td>
