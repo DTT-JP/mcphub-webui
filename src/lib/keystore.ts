@@ -6,7 +6,6 @@ const STORE_PROFILES = 'profiles';
 
 const PREF_THEME_KEY = 'mcphub.theme';
 const PREF_LAST_PROFILE_KEY = 'mcphub.lastProfileId';
-const PREF_AUTOLOCK_KEY = 'mcphub.autoLockSec';
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -109,19 +108,63 @@ export function setLastProfileId(id: string | null): void {
   }
 }
 
+export const DEFAULT_IDLE_LOCK_SEC = 120; // 2 min idle -> lock screen
+export const DEFAULT_MAX_SESSION_AUTH_SEC = 1800; // 30 min active -> lock screen
+export const DEFAULT_LOCKED_WIPE_SEC = 60; // 1 min locked -> wipe memory & logout
+
+const PREF_IDLE_LOCK_KEY = 'mcphub.idleLockSec';
+const PREF_MAX_AUTH_KEY = 'mcphub.maxSessionAuthSec';
+const PREF_LOCKED_WIPE_KEY = 'mcphub.lockedWipeSec';
+
 export function getAutoLockSec(): number {
   try {
-    const raw = Number(localStorage.getItem(PREF_AUTOLOCK_KEY));
-    if (Number.isFinite(raw) && raw >= 60 && raw <= 3600) return Math.floor(raw);
+    const raw = Number(localStorage.getItem(PREF_IDLE_LOCK_KEY));
+    if (Number.isFinite(raw) && raw >= 30 && raw <= 3600) return Math.floor(raw);
   } catch {
     // ignore
   }
-  return 900; // 15 min default
+  return DEFAULT_IDLE_LOCK_SEC;
 }
 
 export function setAutoLockSec(sec: number): void {
   try {
-    localStorage.setItem(PREF_AUTOLOCK_KEY, String(Math.floor(sec)));
+    localStorage.setItem(PREF_IDLE_LOCK_KEY, String(Math.floor(sec)));
+  } catch {
+    // ignore
+  }
+}
+
+export function getMaxSessionAuthSec(): number {
+  try {
+    const raw = Number(localStorage.getItem(PREF_MAX_AUTH_KEY));
+    if (Number.isFinite(raw) && raw >= 60 && raw <= 7200) return Math.floor(raw);
+  } catch {
+    // ignore
+  }
+  return DEFAULT_MAX_SESSION_AUTH_SEC;
+}
+
+export function setMaxSessionAuthSec(sec: number): void {
+  try {
+    localStorage.setItem(PREF_MAX_AUTH_KEY, String(Math.floor(sec)));
+  } catch {
+    // ignore
+  }
+}
+
+export function getLockedWipeSec(): number {
+  try {
+    const raw = Number(localStorage.getItem(PREF_LOCKED_WIPE_KEY));
+    if (Number.isFinite(raw) && raw >= 15 && raw <= 600) return Math.floor(raw);
+  } catch {
+    // ignore
+  }
+  return DEFAULT_LOCKED_WIPE_SEC;
+}
+
+export function setLockedWipeSec(sec: number): void {
+  try {
+    localStorage.setItem(PREF_LOCKED_WIPE_KEY, String(Math.floor(sec)));
   } catch {
     // ignore
   }

@@ -1,19 +1,36 @@
 import type {
+  AdminAiTaskItem,
+  AdminFileItem,
+  AdminJobItem,
+  AdminMailDetail,
+  AdminMailItem,
+  AdminOverview,
+  AdminSignItem,
+  AiModelsResponse,
   AiTaskItem,
   ApiErrorPayload,
   ApprovalItem,
   AuditEntry,
+  BoardThreadDetail,
+  BoardThreadItem,
   CallItem,
   ClientInfo,
   DeviceFileEntry,
   DeviceInfo,
   DeviceSign,
+  DeviceTransferItem,
+  DirectoryEntry,
+  FileVersionItem,
   Grant,
   IssuedTokenResult,
   JobStatus,
+  MailAndCallResult,
   MailItem,
+  OAuthClientInfo,
   OAuthRequestDetail,
+  OAuthRequestItem,
   PaginatedResponse,
+  PendingPairingItem,
   Principal,
   ScreenshotResult,
   SettingsMap,
@@ -21,9 +38,13 @@ import type {
   SignState,
   StopEntry,
   StopScope,
+  TokenInfo,
   UnlockedKeyMaterial,
+  UploadItem,
   VersionedGrants,
+  WhoamiInfo,
   WindowInfo,
+  WriteTextFileResult,
 } from '../types/mcphub';
 import { base64ToText, REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
 import { joinWindowsPath, nextNumericEtag, normalizeGrantsEtag, normalizeSha256IfMatch } from './rules';
@@ -44,29 +65,45 @@ export interface HubClientAdapter {
   // Session & auth
   reauth(): Promise<{ valid_until: string }>;
   logout(): Promise<void>;
+  getWhoami(): Promise<WhoamiInfo>;
+  getDirectory(): Promise<DirectoryEntry[]>;
 
-  // Clients & pairing
+  // Overview (v0.1.6)
+  getAdminOverview(): Promise<AdminOverview>;
+
+  // Clients, pairing, sessions (v0.1.6)
   listClients(): Promise<ClientInfo[]>;
   revokeClient(id: string): Promise<void>;
+  listPendingPairings(): Promise<PendingPairingItem[]>;
   approvePairing(code: string): Promise<void>;
+  listSessions(): Promise<TokenInfo[]>;
+  revokeSession(id: string): Promise<void>;
 
   // Approvals
   listApprovals(): Promise<ApprovalItem[]>;
   decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number): Promise<void>;
 
-  // OAuth consent
+  // OAuth consent & management (v0.1.6)
+  listOAuthRequests(): Promise<OAuthRequestItem[]>;
   getOAuthRequest(id: string): Promise<OAuthRequestDetail>;
   decideOAuth(id: string, decision: 'allow' | 'deny'): Promise<{ redirect_url: string }>;
+  listOAuthClients(): Promise<OAuthClientInfo[]>;
+  deleteOAuthClient(id: string): Promise<void>;
 
   // Emergency stops
   listStops(): Promise<StopEntry[]>;
   addStop(params: { scope: StopScope; target?: string; reason?: string }): Promise<StopEntry>;
   deleteStop(id: string): Promise<void>;
 
-  // Devices & remote ops
+  // Devices, jobs, signs, transfers & remote ops
   listDevices(): Promise<DeviceInfo[]>;
   getSign(deviceId: string): Promise<DeviceSign>;
   putSign(deviceId: string, params: { state: SignState; reason?: string; ttl_sec?: number }): Promise<DeviceSign>;
+  listAdminSigns(): Promise<AdminSignItem[]>;
+  adminDeleteSign(deviceId: string): Promise<void>;
+  listAdminJobs(): Promise<AdminJobItem[]>;
+  adminCancelJob(jobId: string): Promise<void>;
+  getDeviceTransfers(deviceId: string): Promise<DeviceTransferItem[]>;
   listWindows(deviceId: string): Promise<{ job_id?: string; windows: WindowInfo[]; state?: string }>;
   takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult>;
   sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
@@ -81,31 +118,60 @@ export interface HubClientAdapter {
   filePush(deviceId: string, path: string, name?: string): Promise<JobStatus>;
   filePull(deviceId: string, fileId: string, path: string, ifMatch?: string): Promise<JobStatus>;
 
-  // Shared files & chunked upload
+  // Shared files, admin files, versions, text edit & uploads (v0.1.6)
   listSharedFiles(after?: number): Promise<PaginatedResponse<SharedFileItem>>;
+  listAdminFiles(after?: number): Promise<AdminFileItem[]>;
+  fetchSharedFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }>;
+  fetchAdminFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }>;
   downloadSharedFile(fileId: string, name: string): Promise<void>;
+  downloadAdminFile(fileId: string, name: string): Promise<void>;
   deleteSharedFile(fileId: string): Promise<{ approval_id?: string }>;
+  adminDeleteFile(fileId: string): Promise<void>;
+  listFileVersions(fileId: string): Promise<{ logical_id: string; items: FileVersionItem[] }>;
+  writeTextFile(params: { name: string; content: string; mode?: 'create' | 'overwrite' | 'append'; if_match?: string }): Promise<WriteTextFileResult>;
+  updateTextFile(fileId: string, params: { content: string; mode?: 'overwrite' | 'append'; if_match?: string }): Promise<WriteTextFileResult>;
+  listAdminUploads(): Promise<UploadItem[]>;
+  deleteAdminUpload(uploadId: string): Promise<void>;
   startUpload(params: { name: string; size: number; sha256: string }): Promise<{ upload_id: string; part_size: number }>;
   getUploadStatus(uploadId: string): Promise<{ part_size: number; parts: number[] }>;
   uploadPart(uploadId: string, partNum: number, chunk: Uint8Array): Promise<void>;
   completeUpload(uploadId: string, sha256: string): Promise<SharedFileItem>;
 
-  // Calls & mail
+  // Calls, mail, admin comms & board threads (v0.1.6)
   listCalls(after?: number): Promise<PaginatedResponse<CallItem>>;
+  listAdminCalls(after?: number): Promise<PaginatedResponse<CallItem>>;
+  adminCancelCall(id: string): Promise<void>;
+  getBoard(boardId: string): Promise<CallItem[]>;
   createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }>;
   actCall(id: string, action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel', body?: Record<string, unknown>): Promise<Record<string, unknown>>;
   listMail(after?: number): Promise<PaginatedResponse<MailItem>>;
+  listAdminMail(after?: number): Promise<PaginatedResponse<AdminMailItem>>;
+  getAdminMail(id: string): Promise<AdminMailDetail>;
   sendMail(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string }): Promise<{ id: string }>;
+  sendMailAndCall(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string; not_before?: string; expires_at?: string; detail_ref?: string }): Promise<MailAndCallResult>;
+  listBoardThreads(after?: number): Promise<PaginatedResponse<BoardThreadItem>>;
+  getBoardThread(id: string, after?: number): Promise<BoardThreadDetail>;
+  createBoardThread(params: { title: string; body: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; post_id: string }>;
+  createBoardPost(threadId: string, params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; thread_id: string }>;
+  adminUpdateBoardThread(id: string, params: { pinned?: boolean; locked?: boolean }): Promise<{ id: string; pinned: boolean; locked: boolean }>;
+  adminDeleteBoardThread(id: string): Promise<void>;
 
-  // AI tasks
-  createAiTask(params: { prompt: string; file_ids?: string[]; model?: string }): Promise<{ task_id: string }>;
+  // AI tasks & models (v0.1.6)
+  listAiModels(): Promise<AiModelsResponse>;
+  listAdminAiTasks(): Promise<AdminAiTaskItem[]>;
+  adminCancelAiTask(taskId: string): Promise<void>;
+  createAiTask(params: { prompt: string; file_ids?: string[]; model?: string }): Promise<{ task_id: string; model?: string }>;
   getAiTask(taskId: string): Promise<AiTaskItem>;
 
-  // Principals, tokens, grants
+  // Principals, tokens, notify/wake, grants (v0.1.6)
   listPrincipals(): Promise<Principal[]>;
   addPrincipal(params: { name: string; kind: 'ai' | 'device' }): Promise<Principal>;
   setPrincipalDisabled(id: string, disabled: boolean): Promise<void>;
+  setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void>;
+  setPrincipalWake(id: string, params: { wake_policy?: string; wake_detail?: string }): Promise<void>;
   deletePrincipal(id: string): Promise<void>;
+  listAdminTokens(): Promise<TokenInfo[]>;
+  listPrincipalTokens(principalId: string): Promise<TokenInfo[]>;
   issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult>;
   revokeToken(tokenId: string): Promise<void>;
   getGrants(principalId: string): Promise<VersionedGrants>;
@@ -402,7 +468,11 @@ export class McpHubApiClient implements HubClientAdapter {
 
   async listApprovals(): Promise<ApprovalItem[]> {
     const { data } = await this.request<{ items: ApprovalItem[] }>('GET', '/api/admin/approvals');
-    return data.items ?? [];
+    // mcphub GET /api/admin/approvals always queries WHERE state='pending' and omits `state`.
+    return (data.items ?? []).map((item) => ({
+      ...item,
+      state: item.state || 'pending',
+    }));
   }
 
   async decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number): Promise<void> {
@@ -729,7 +799,7 @@ export class McpHubApiClient implements HubClientAdapter {
     return { items: data.items ?? [], next_after: data.next_after ?? after };
   }
 
-  async downloadSharedFile(fileId: string, name: string): Promise<void> {
+  async fetchSharedFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
     const uri = `/api/v1/files/${encodeURIComponent(fileId)}`;
     const challenge = await fetchChallenge(this.hubUrl, this.clientId);
     const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
@@ -743,6 +813,11 @@ export class McpHubApiClient implements HubClientAdapter {
     });
     if (!res.ok) throw await parseError(res);
     const blob = await res.blob();
+    return { blob, contentType: res.headers.get('content-type') || blob.type || '' };
+  }
+
+  async downloadSharedFile(fileId: string, name: string): Promise<void> {
+    const { blob } = await this.fetchSharedFileBlob(fileId);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -797,6 +872,15 @@ export class McpHubApiClient implements HubClientAdapter {
     const q = after > 0 ? `?after=${after}` : '';
     const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/v1/calls${q}`);
     return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+
+  async getBoard(boardId: string): Promise<CallItem[]> {
+    const clean = boardId.trim();
+    if (!clean) return [];
+    const { data } = await fetchJson<{ items: CallItem[] }>(`${this.hubUrl}/board/${encodeURIComponent(clean)}`, {
+      method: 'GET',
+    });
+    return data.items ?? [];
   }
 
   async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }> {
@@ -902,6 +986,283 @@ export class McpHubApiClient implements HubClientAdapter {
       etagFromHeader: Boolean(headerEtag),
       grants: Array.isArray(data) ? data : grants,
     };
+  }
+
+  async getWhoami(): Promise<WhoamiInfo> {
+    const { data } = await this.request<WhoamiInfo>('GET', '/api/v1/whoami');
+    return data;
+  }
+
+  async getDirectory(): Promise<DirectoryEntry[]> {
+    const { data } = await this.request<{ items: DirectoryEntry[] }>('GET', '/api/v1/directory');
+    return data.items ?? [];
+  }
+
+  async getAdminOverview(): Promise<AdminOverview> {
+    const { data } = await this.request<AdminOverview>('GET', '/api/admin/overview');
+    return data;
+  }
+
+  async listPendingPairings(): Promise<PendingPairingItem[]> {
+    const { data } = await this.request<{ items: PendingPairingItem[] }>('GET', '/api/admin/pairing/pending');
+    return data.items ?? [];
+  }
+
+  async listSessions(): Promise<TokenInfo[]> {
+    const { data } = await this.request<{ items: TokenInfo[] }>('GET', '/api/admin/sessions');
+    return data.items ?? [];
+  }
+
+  async revokeSession(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/sessions/${encodeURIComponent(id)}`);
+  }
+
+  async listOAuthRequests(): Promise<OAuthRequestItem[]> {
+    const { data } = await this.request<{ items: OAuthRequestItem[] }>('GET', '/api/admin/oauth/requests');
+    return data.items ?? [];
+  }
+
+  async listOAuthClients(): Promise<OAuthClientInfo[]> {
+    const { data } = await this.request<{ items: OAuthClientInfo[] }>('GET', '/api/admin/oauth/clients');
+    return data.items ?? [];
+  }
+
+  async deleteOAuthClient(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/oauth/clients/${encodeURIComponent(id)}`);
+  }
+
+  async listAdminSigns(): Promise<AdminSignItem[]> {
+    const { data } = await this.request<{ items: AdminSignItem[] }>('GET', '/api/admin/signs');
+    return data.items ?? [];
+  }
+
+  async adminDeleteSign(deviceId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/signs/${encodeURIComponent(deviceId)}`);
+  }
+
+  async listAdminJobs(): Promise<AdminJobItem[]> {
+    const { data } = await this.request<{ items: AdminJobItem[] }>('GET', '/api/admin/jobs');
+    return data.items ?? [];
+  }
+
+  async adminCancelJob(jobId: string): Promise<void> {
+    await this.request<void>('POST', `/api/admin/jobs/${encodeURIComponent(jobId)}/cancel`);
+  }
+
+  async getDeviceTransfers(deviceId: string): Promise<DeviceTransferItem[]> {
+    const { data } = await this.request<{ items: DeviceTransferItem[] }>(
+      'GET',
+      `/api/admin/devices/${encodeURIComponent(deviceId)}/transfers`,
+    );
+    return data.items ?? [];
+  }
+
+  async listAdminFiles(after = 0): Promise<AdminFileItem[]> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<{ items: AdminFileItem[] }>('GET', `/api/admin/files${q}`);
+    return data.items ?? [];
+  }
+
+  async fetchAdminFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
+    const uri = `/api/admin/files/${encodeURIComponent(fileId)}/content`;
+    const challenge = await fetchChallenge(this.hubUrl, this.clientId);
+    const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
+    const res = await fetch(`${this.hubUrl}${uri}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        'X-Challenge': challenge,
+        'X-Client-Signature': clientSig,
+      },
+    });
+    if (!res.ok) throw await parseError(res);
+    const blob = await res.blob();
+    return { blob, contentType: res.headers.get('content-type') || blob.type || '' };
+  }
+
+  async downloadAdminFile(fileId: string, name: string): Promise<void> {
+    const { blob } = await this.fetchAdminFileBlob(fileId);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async adminDeleteFile(fileId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/files/${encodeURIComponent(fileId)}`);
+  }
+
+  async listFileVersions(fileId: string): Promise<{ logical_id: string; items: FileVersionItem[] }> {
+    const { data } = await this.request<{ logical_id: string; items: FileVersionItem[] }>(
+      'GET',
+      `/api/v1/files/${encodeURIComponent(fileId)}/versions`,
+    );
+    return { logical_id: data.logical_id ?? fileId, items: data.items ?? [] };
+  }
+
+  async writeTextFile(params: {
+    name: string;
+    content: string;
+    mode?: 'create' | 'overwrite' | 'append';
+    if_match?: string;
+  }): Promise<WriteTextFileResult> {
+    const { data } = await this.request<WriteTextFileResult>('POST', '/api/v1/files/text', { json: params });
+    return data;
+  }
+
+  async updateTextFile(
+    fileId: string,
+    params: { content: string; mode?: 'overwrite' | 'append'; if_match?: string },
+  ): Promise<WriteTextFileResult> {
+    const { data } = await this.request<WriteTextFileResult>(
+      'PUT',
+      `/api/v1/files/${encodeURIComponent(fileId)}/text`,
+      { json: params },
+    );
+    return data;
+  }
+
+  async listAdminUploads(): Promise<UploadItem[]> {
+    const { data } = await this.request<{ items: UploadItem[] }>('GET', '/api/admin/uploads');
+    return data.items ?? [];
+  }
+
+  async deleteAdminUpload(uploadId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/uploads/${encodeURIComponent(uploadId)}`);
+  }
+
+  async listAdminCalls(after = 0): Promise<PaginatedResponse<CallItem>> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/admin/calls${q}`);
+    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+
+  async adminCancelCall(id: string): Promise<void> {
+    await this.request<void>('POST', `/api/admin/calls/${encodeURIComponent(id)}/cancel`);
+  }
+
+  async listAdminMail(after = 0): Promise<PaginatedResponse<AdminMailItem>> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<PaginatedResponse<AdminMailItem>>('GET', `/api/admin/mail${q}`);
+    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+
+  async getAdminMail(id: string): Promise<AdminMailDetail> {
+    const { data } = await this.request<AdminMailDetail>('GET', `/api/admin/mail/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async sendMailAndCall(params: {
+    to: string[];
+    subject: string;
+    body: string;
+    attachment_ids?: string[];
+    reply_to?: string;
+    urgency?: string;
+    not_before?: string;
+    expires_at?: string;
+    detail_ref?: string;
+  }): Promise<MailAndCallResult> {
+    const { data } = await this.request<MailAndCallResult>('POST', '/api/v1/mail-and-call', { json: params });
+    return data;
+  }
+
+  async listBoardThreads(after = 0): Promise<PaginatedResponse<BoardThreadItem>> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<PaginatedResponse<BoardThreadItem>>('GET', `/api/v1/board/threads${q}`);
+    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  }
+
+  async getBoardThread(id: string, after = 0): Promise<BoardThreadDetail> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<BoardThreadDetail>(
+      'GET',
+      `/api/v1/board/threads/${encodeURIComponent(id)}${q}`,
+    );
+    return { thread: data.thread, posts: data.posts ?? [], next_after: data.next_after ?? after };
+  }
+
+  async createBoardThread(params: {
+    title: string;
+    body: string;
+    notify_targets?: string[];
+    urgency?: string;
+  }): Promise<{ id: string; post_id: string }> {
+    const { data } = await this.request<{ id: string; post_id: string }>('POST', '/api/v1/board/threads', {
+      json: params,
+    });
+    return data;
+  }
+
+  async createBoardPost(
+    threadId: string,
+    params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string },
+  ): Promise<{ id: string; thread_id: string }> {
+    const { data } = await this.request<{ id: string; thread_id: string }>(
+      'POST',
+      `/api/v1/board/threads/${encodeURIComponent(threadId)}/posts`,
+      { json: params },
+    );
+    return data;
+  }
+
+  async adminUpdateBoardThread(
+    id: string,
+    params: { pinned?: boolean; locked?: boolean },
+  ): Promise<{ id: string; pinned: boolean; locked: boolean }> {
+    const { data } = await this.request<{ id: string; pinned: boolean; locked: boolean }>(
+      'PUT',
+      `/api/admin/board/threads/${encodeURIComponent(id)}`,
+      { json: params },
+    );
+    return data;
+  }
+
+  async adminDeleteBoardThread(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/board/threads/${encodeURIComponent(id)}`);
+  }
+
+  async listAiModels(): Promise<AiModelsResponse> {
+    const { data } = await this.request<AiModelsResponse>('GET', '/api/v1/ai/models');
+    return {
+      default_model: data.default_model ?? '',
+      fallback_models: data.fallback_models ?? [],
+      items: data.items ?? [],
+    };
+  }
+
+  async listAdminAiTasks(): Promise<AdminAiTaskItem[]> {
+    const { data } = await this.request<{ items: AdminAiTaskItem[] }>('GET', '/api/admin/ai/tasks');
+    return data.items ?? [];
+  }
+
+  async adminCancelAiTask(taskId: string): Promise<void> {
+    await this.request<void>('POST', `/api/admin/ai/tasks/${encodeURIComponent(taskId)}/cancel`);
+  }
+
+  async setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void> {
+    await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}/notify`, { json: params });
+  }
+
+  async setPrincipalWake(id: string, params: { wake_policy?: string; wake_detail?: string }): Promise<void> {
+    await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}/wake`, { json: params });
+  }
+
+  async listAdminTokens(): Promise<TokenInfo[]> {
+    const { data } = await this.request<{ items: TokenInfo[] }>('GET', '/api/admin/tokens');
+    return data.items ?? [];
+  }
+
+  async listPrincipalTokens(principalId: string): Promise<TokenInfo[]> {
+    const { data } = await this.request<{ items: TokenInfo[] }>(
+      'GET',
+      `/api/admin/principals/${encodeURIComponent(principalId)}/tokens`,
+    );
+    return data.items ?? [];
   }
 
   async getSettings(): Promise<SettingsMap> {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   Activity,
   Bot,
@@ -39,29 +39,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setTheme,
     activeProfile,
     isSandbox,
-    reauthValidUntil,
+    idleLockLeftSec,
+    maxAuthLeftSec,
     pendingApprovalsCount,
     activeStopsCount,
+    lockScreen,
     lockSession,
     triggerReauthModal,
   } = useHub();
 
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [reauthLeftSec, setReauthLeftSec] = useState<number>(0);
-
-  useEffect(() => {
-    if (!reauthValidUntil) {
-      setReauthLeftSec(0);
-      return;
-    }
-    const update = () => {
-      const diff = Math.max(0, Math.floor((Date.parse(reauthValidUntil) - Date.now()) / 1000));
-      setReauthLeftSec(diff);
-    };
-    update();
-    const id = window.setInterval(update, 1000);
-    return () => window.clearInterval(id);
-  }, [reauthValidUntil]);
+  const nextLockLeftSec = Math.min(idleLockLeftSec, maxAuthLeftSec);
 
   const navItems: NavItem[] = [
     { path: '/', label: '概要', icon: Activity, group: '運用' },
@@ -226,11 +214,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void triggerReauthModal('本人確認ウィンドウを手動で更新します。')}
+              onClick={() => void triggerReauthModal('本人確認を更新して連続利用時間をリセットします。')}
               className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 tabular-nums font-mono"
-              title="クリックして再認証"
+              title={`無操作ロックまで ${formatDurationSec(idleLockLeftSec)} / 連続利用上限まで ${formatDurationSec(maxAuthLeftSec)}（クリックで延長）`}
             >
-              <span>{reauthLeftSec > 0 ? `再認証 ${formatDurationSec(reauthLeftSec)}` : '再認証期限切れ'}</span>
+              <span>ロックまで {formatDurationSec(nextLockLeftSec)}</span>
             </button>
 
             <button
@@ -244,7 +232,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <button
               type="button"
-              onClick={() => void lockSession({ callLogout: true })}
+              onClick={() => lockScreen('manual')}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 min-h-[36px]"
             >
               <Lock className="w-3.5 h-3.5" />

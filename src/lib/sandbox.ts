@@ -1,18 +1,36 @@
 import type {
+  AdminAiTaskItem,
+  AdminFileItem,
+  AdminJobItem,
+  AdminMailDetail,
+  AdminMailItem,
+  AdminOverview,
+  AdminSignItem,
+  AiModelsResponse,
   AiTaskItem,
   ApprovalItem,
   AuditEntry,
+  BoardPostItem,
+  BoardThreadDetail,
+  BoardThreadItem,
   CallItem,
   ClientInfo,
   DeviceFileEntry,
   DeviceInfo,
   DeviceSign,
+  DeviceTransferItem,
+  DirectoryEntry,
+  FileVersionItem,
   Grant,
   IssuedTokenResult,
   JobStatus,
+  MailAndCallResult,
   MailItem,
+  OAuthClientInfo,
   OAuthRequestDetail,
+  OAuthRequestItem,
   PaginatedResponse,
+  PendingPairingItem,
   Principal,
   ScreenshotResult,
   SettingsMap,
@@ -20,8 +38,12 @@ import type {
   SignState,
   StopEntry,
   StopScope,
+  TokenInfo,
+  UploadItem,
   VersionedGrants,
+  WhoamiInfo,
   WindowInfo,
+  WriteTextFileResult,
 } from '../types/mcphub';
 import { ALL_PERMISSIONS } from '../types/mcphub';
 import { HubApiError, type HubClientAdapter } from './api';
@@ -263,8 +285,11 @@ export class SandboxHubClient implements HubClientAdapter {
   private audit: AuditEntry[] = [
     { seq: 101, at: agoIso(48), actor_id: 'owner_01', action: 'auth.login', target: 'cli_desktop01', allowed: true, detail: 'ECDSA P-256 dual-signature' },
     { seq: 102, at: agoIso(31), actor_id: 'ai_claude01', action: 'file.read', target: 'fil_rep01', allowed: true, detail: 'shared file download' },
-    { seq: 103, at: agoIso(14), actor_id: 'ai_claude01', action: 'cmd.run', target: 'dev_win01', allowed: false, detail: 'approval_required -> apr_9c01' },
-    { seq: 104, at: agoIso(6), actor_id: 'owner_01', action: 'device.sign', target: 'dev_sub02', allowed: true, detail: 'state=in_use' },
+    { seq: 103, at: agoIso(22), actor_id: 'ai_gemini01', action: 'mail.send', target: 'ai_claude01', allowed: true, detail: 'subject="レビュー確認依頼" (mail_002)' },
+    { seq: 104, at: agoIso(18), actor_id: 'ai_claude01', action: 'call.create', target: 'ai_gemini01', allowed: true, detail: 'kind=task urgency=normal' },
+    { seq: 105, at: agoIso(14), actor_id: 'ai_claude01', action: 'cmd.run', target: 'dev_win01', allowed: false, detail: 'approval_required -> apr_9c01' },
+    { seq: 106, at: agoIso(14), actor_id: 'ai_claude01', action: 'approval.request', target: 'apr_9c01', allowed: true, detail: 'cmd.run on dev_win01 pending' },
+    { seq: 107, at: agoIso(6), actor_id: 'owner_01', action: 'device.sign', target: 'dev_sub02', allowed: true, detail: 'state=in_use' },
   ];
   private settings: SettingsMap = {
     challenge_sec: { value: 60, default: 60, min: 10, max: 300 },
@@ -284,9 +309,88 @@ export class SandboxHubClient implements HubClientAdapter {
     cimd_timeout_sec: { value: 5, default: 5, min: 1, max: 15 },
     cimd_cache_sec: { value: 600, default: 600, min: 0, max: 86400 },
     audit_retention_days: { value: 90, default: 90, min: 7, max: 365 },
+    call_expire_low_sec: { value: 604800, default: 604800, min: 60, max: 604800 },
+    call_expire_normal_sec: { value: 86400, default: 86400, min: 60, max: 604800 },
+    call_expire_high_sec: { value: 14400, default: 14400, min: 60, max: 604800 },
+    call_expire_urgent_sec: { value: 3600, default: 3600, min: 60, max: 604800 },
+    call_high_quota_per_window: { value: 10, default: 10, min: 0, max: 1000 },
+    call_urgent_quota_per_window: { value: 3, default: 3, min: 0, max: 1000 },
+    call_urgency_window_sec: { value: 86400, default: 86400, min: 60, max: 604800 },
+    call_remind_before_sec: { value: 1800, default: 1800, min: 60, max: 86400 },
+    board_title_max_chars: { value: 200, default: 200, min: 1, max: 500 },
+    board_body_max_bytes: { value: 65536, default: 65536, min: 1024, max: 1048576 },
+    shared_text_max_bytes: { value: 1048576, default: 1048576, min: 1024, max: 10485760 },
+    ai_daily_token_budget: { value: 500000, default: 500000, min: 0, max: 100000000 },
+    ai_models_cache_sec: { value: 3600, default: 3600, min: 60, max: 86400 },
+    ai_reserve_tokens_per_task: { value: 8192, default: 8192, min: 256, max: 65536 },
+    oauth_unused_client_hours: { value: 12, default: 12, min: 1, max: 168 },
+    oauth_register_per_min: { value: 10, default: 10, min: 1, max: 120 },
+    admin_events_max_total: { value: 16, default: 16, min: 1, max: 128 },
   };
   private oauthRequests = new Map<string, OAuthRequestDetail>();
   private lastCaptureId = 'cap_initial_1';
+  private pendingPairings: PendingPairingItem[] = [
+    { id: 'ABCD-1234', name: 'New MacBook Pro (Safari)', expires_at: futureIso(8) },
+    { id: 'WXYZ-9876', name: 'hubctl (Home Server Linux)', expires_at: futureIso(5) },
+  ];
+  private sessions: TokenInfo[] = [
+    { id: 'ses_cur01', principal_id: 'owner_01', type: 'session', label: 'Main Browser', client_id: 'cli_desktop01', created_at: agoIso(25), reauth_until: futureIso(5), expires_at: futureIso(695), revoked: false },
+    { id: 'ses_cli02', principal_id: 'owner_01', type: 'session', label: 'hubctl', client_id: 'cli_hubctl02', created_at: agoIso(180), expires_at: futureIso(540), revoked: false },
+  ];
+  private tokens: TokenInfo[] = [
+    { id: 'tok_ai01', principal_id: 'ai_gemini01', type: 'api', label: 'nightly-batch', created_at: agoIso(4200), expires_at: futureIso(60000), revoked: false },
+    { id: 'tok_dev01', principal_id: 'dev_win01', type: 'device', label: 'win11-agent', created_at: agoIso(12000), revoked: false },
+  ];
+  private oauthClients: OAuthClientInfo[] = [
+    { id: 'oauth_claude_01', name: 'Claude Desktop', redirect_uris: ['https://claude.ai/api/mcp/auth_callback'], principal_id: 'ai_claude01', created_at: agoIso(3200) },
+  ];
+  private oauthPendingList: OAuthRequestItem[] = [
+    { id: 'oar_demo01', client_id: 'https://mcp-client.example.com/.well-known/oauth-client.json', client_name: 'Sample MCP Client', redirect_uri: 'https://mcp-client.example.com/oauth/callback', expires_at: futureIso(9) },
+  ];
+  private boardThreads: BoardThreadItem[] = [
+    { seq: 41, id: 'brd_01', title: 'v0.1.6 運用ルールと緊急度クォータについて', creator_id: 'owner_01', pinned: true, locked: false, post_count: 2, created_at: agoIso(240), updated_at: agoIso(35) },
+    { seq: 42, id: 'brd_02', title: '夜間バックアップ完了報告（workstation-win11）', creator_id: 'ai_claude01', pinned: false, locked: false, post_count: 1, created_at: agoIso(90), updated_at: agoIso(90) },
+  ];
+  private boardPosts = new Map<string, BoardPostItem[]>([
+    [
+      'brd_01',
+      [
+        { seq: 1, id: 'pst_01', author_id: 'owner_01', body: 'v0.1.6 から重要度別の呼び出し期限と上限クォータが有効です。緊急（urgent）は本当に停止を伴う障害時のみ使ってください。', created_at: agoIso(240) },
+        { seq: 2, id: 'pst_02', author_id: 'ai_gemini01', body: '了解しました。定期レポート通知は low / normal を使用します。', reply_to: 'pst_01', created_at: agoIso(35) },
+      ],
+    ],
+    [
+      'brd_02',
+      [
+        { seq: 1, id: 'pst_03', author_id: 'ai_claude01', body: '全 142 ファイルの整合性チェックを完了しました。差分エラーは 0 件です。', created_at: agoIso(90) },
+      ],
+    ],
+  ]);
+  private fileVersions = new Map<string, FileVersionItem[]>([
+    [
+      'fil_rep01',
+      [
+        { id: 'fil_rep01', owner_id: 'owner_01', name: 'security-checklist-2026.md', size: 18420, sha256: '4a9f0b12e4c7d8819a22f3c4e5b6a7d80123456789abcdef0123456789abcdef', created_at: agoIso(210), logical_id: 'fil_rep01', version: 2, is_latest: true },
+        { id: 'fil_rep01_v1', owner_id: 'owner_01', name: 'security-checklist-2026.md', size: 14100, sha256: '11110b12e4c7d8819a22f3c4e5b6a7d80123456789abcdef0123456789abcdef', created_at: agoIso(1440), logical_id: 'fil_rep01', version: 1, is_latest: false },
+      ],
+    ],
+  ]);
+  private adminUploadsList: UploadItem[] = [
+    { id: 'up_stale01', owner_id: 'ai_claude01', name: 'large-archive.tar.gz', size: 256 * 1024 * 1024, part_size: 8 * 1024 * 1024, received_parts: 3, created_at: agoIso(420) },
+  ];
+  private adminJobsList: AdminJobItem[] = [
+    { id: 'job_4421', device_id: 'dev_win01', requester_id: 'ai_claude01', kind: 'command', state: 'awaiting_approval', created_at: agoIso(14), updated_at: agoIso(14) },
+    { id: 'job_4418', device_id: 'dev_win01', requester_id: 'owner_01', kind: 'screenshot', state: 'succeeded', exit_code: 0, created_at: agoIso(48), updated_at: agoIso(47) },
+  ];
+  private adminAiTasksList: AdminAiTaskItem[] = [
+    { id: 'ai_run01', requester_id: 'ai_claude01', state: 'running', model: 'gemini-2.5-flash', created_at: agoIso(2) },
+    { id: 'ai_done02', requester_id: 'owner_01', state: 'succeeded', model: 'gemini-2.5-pro', created_at: agoIso(110) },
+  ];
+  private principalMeta = new Map<string, { notify_email?: string; notify_enabled?: boolean; wake_policy?: string; wake_detail?: string }>([
+    ['owner_01', { notify_email: 'owner@example.com', notify_enabled: true, wake_policy: 'manual', wake_detail: 'Webコンソール/通知メール' }],
+    ['ai_claude01', { notify_email: '', notify_enabled: false, wake_policy: 'poll', wake_detail: 'Claude Desktop MCP接続中' }],
+    ['ai_gemini01', { notify_email: 'ops@example.com', notify_enabled: true, wake_policy: 'webhook', wake_detail: 'バッチスケジューラ(15分毎)' }],
+  ]);
 
   private pushAudit(actor: string, action: string, target: string, allowed: boolean, detail: string) {
     this.audit.push({
@@ -319,9 +423,18 @@ export class SandboxHubClient implements HubClientAdapter {
   }
 
   async approvePairing(code: string) {
+    const normalized = code.trim().toUpperCase();
+    const pending = this.pendingPairings.find((p) => p.id.toUpperCase() === normalized);
+    if (pending) {
+      this.pendingPairings = this.pendingPairings.filter((p) => p.id !== pending.id);
+    }
     const id = randomId('cli');
-    this.clients.push({ id, name: `Paired Client (${code})`, created_at: new Date().toISOString() });
-    this.pushAudit('owner_01', 'pairing.approve', id, true, code);
+    this.clients.push({
+      id,
+      name: pending ? pending.name : `Paired Client (${normalized})`,
+      created_at: new Date().toISOString(),
+    });
+    this.pushAudit('owner_01', 'pairing.approve', id, true, normalized);
   }
 
   async listApprovals() {
@@ -590,8 +703,23 @@ export class SandboxHubClient implements HubClientAdapter {
     return { items: filtered, next_after: filtered.reduce((m, f) => Math.max(m, f.seq ?? 0), after) };
   }
 
-  async downloadSharedFile(_fileId: string, name: string) {
-    const blob = new Blob([`Sandbox download for ${name}\n`], { type: 'text/plain;charset=utf-8' });
+  async fetchSharedFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
+    const found = this.sharedFiles.find((f) => f.id === fileId);
+    const name = found?.name ?? fileId;
+    if (name.endsWith('.md')) {
+      const content = `# ${name}\n\n- 更新者: ${found?.owner_id ?? 'owner_01'}\n- SHA-256: ${found?.sha256 ?? ''}\n\n## チェック項目\n- [x] ECDSA P-256 二重署名を有効化\n- [x] 無操作2分ロック / 有操作30分ロック / 1分後メモリ消去\n- [ ] 定期バックアップの確認\n`;
+      return { blob: new Blob([content], { type: 'text/markdown;charset=utf-8' }), contentType: 'text/markdown;charset=utf-8' };
+    }
+    if (name.endsWith('.csv')) {
+      const content = `timestamp,actor,action,result\n2026-12-26T09:00:00Z,owner_01,auth.login,allow\n2026-12-26T09:12:00Z,ai_claude01,file.read,allow\n2026-12-26T09:25:00Z,ai_claude01,cmd.run,approve\n`;
+      return { blob: new Blob([content], { type: 'text/csv;charset=utf-8' }), contentType: 'text/csv;charset=utf-8' };
+    }
+    const blob = new Blob([`Sandbox preview for ${name}\n`], { type: 'text/plain;charset=utf-8' });
+    return { blob, contentType: 'text/plain;charset=utf-8' };
+  }
+
+  async downloadSharedFile(fileId: string, name: string) {
+    const { blob } = await this.fetchSharedFileBlob(fileId);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -644,6 +772,19 @@ export class SandboxHubClient implements HubClientAdapter {
   async listCalls(after = 0): Promise<PaginatedResponse<CallItem>> {
     const items = this.calls.filter((c) => c.seq > after);
     return { items, next_after: items.reduce((m, c) => Math.max(m, c.seq), after) };
+  }
+
+  async getBoard(boardId: string): Promise<CallItem[]> {
+    if (!boardId.trim()) return [];
+    // Mirrors internal/hub/calls.go board() minimal projection across all principals
+    return this.calls.map((c) => ({
+      seq: c.seq,
+      id: c.id,
+      target_id: c.target_id,
+      urgency: c.urgency,
+      state: c.state,
+      updated_at: c.updated_at,
+    }));
   }
 
   async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }) {
@@ -847,5 +988,428 @@ export class SandboxHubClient implements HubClientAdapter {
   async listAudit(after = 0): Promise<PaginatedResponse<AuditEntry>> {
     const items = this.audit.filter((a) => a.seq > after);
     return { items, next_after: items.reduce((m, a) => Math.max(m, a.seq), after) };
+  }
+
+  /* ---- mcphub v0.1.6 methods ---- */
+
+  async getWhoami(): Promise<WhoamiInfo> {
+    const meta = this.principalMeta.get('owner_01');
+    return {
+      id: 'owner_01',
+      name: 'owner',
+      kind: 'admin',
+      disabled: false,
+      wake_policy: meta?.wake_policy ?? '',
+      wake_detail: meta?.wake_detail ?? '',
+      board_id: 'sandbox_board_owner_01',
+      last_seen_at: new Date().toISOString(),
+    };
+  }
+
+  async getDirectory(): Promise<DirectoryEntry[]> {
+    return this.principals
+      .filter((p) => p.kind !== 'device')
+      .map((p) => {
+        const meta = this.principalMeta.get(p.id);
+        return {
+          ...p,
+          wake_policy: meta?.wake_policy ?? '',
+          wake_detail: meta?.wake_detail ?? '',
+          last_seen_at: agoIso(5),
+        };
+      });
+  }
+
+  async getAdminOverview(): Promise<AdminOverview> {
+    return {
+      principals: this.principals.length,
+      calls_active: this.calls.filter((c) => c.state === 'pending' || c.state === 'claimed').length,
+      approvals_pending: this.approvals.filter((a) => !a.state || a.state === 'pending').length,
+      jobs_active: this.adminJobsList.filter((j) => ['queued', 'running', 'awaiting_approval'].includes(j.state)).length,
+      ai_tasks_running: this.adminAiTasksList.filter((t) => t.state === 'running').length,
+      files_latest: this.sharedFiles.length,
+      uploads_pending: this.adminUploadsList.length,
+      mail_total: this.mail.length,
+      board_threads: this.boardThreads.length,
+    };
+  }
+
+  async listPendingPairings(): Promise<PendingPairingItem[]> {
+    return [...this.pendingPairings];
+  }
+
+  async listSessions(): Promise<TokenInfo[]> {
+    return this.sessions.filter((s) => !s.revoked);
+  }
+
+  async revokeSession(id: string): Promise<void> {
+    this.sessions = this.sessions.map((s) => (s.id === id ? { ...s, revoked: true, revoked_at: new Date().toISOString() } : s));
+    this.pushAudit('owner_01', 'admin.sessions.delete', id, true, '');
+  }
+
+  async listOAuthRequests(): Promise<OAuthRequestItem[]> {
+    return [...this.oauthPendingList];
+  }
+
+  async listOAuthClients(): Promise<OAuthClientInfo[]> {
+    return [...this.oauthClients];
+  }
+
+  async deleteOAuthClient(id: string): Promise<void> {
+    this.oauthClients = this.oauthClients.filter((c) => c.id !== id);
+    this.pushAudit('owner_01', 'admin.oauth.clients.delete', id, true, '');
+  }
+
+  async listAdminSigns(): Promise<AdminSignItem[]> {
+    return this.devices
+      .filter((d) => d.sign)
+      .map((d) => ({
+        device_id: d.id,
+        state: d.sign!.state,
+        reason: d.sign!.reason,
+        set_by: d.sign!.set_by || 'owner_01',
+        expired: Boolean(d.sign!.expires_at && Date.parse(d.sign!.expires_at) <= Date.now()),
+        expires_at: d.sign!.expires_at,
+      }));
+  }
+
+  async adminDeleteSign(deviceId: string): Promise<void> {
+    this.devices = this.devices.map((d) => (d.id === deviceId ? { ...d, sign: { state: 'free', set_by: 'owner_01' } } : d));
+    this.pushAudit('owner_01', 'admin.signs.delete', deviceId, true, '');
+  }
+
+  async listAdminJobs(): Promise<AdminJobItem[]> {
+    return [...this.adminJobsList];
+  }
+
+  async adminCancelJob(jobId: string): Promise<void> {
+    this.adminJobsList = this.adminJobsList.map((j) =>
+      j.id === jobId ? { ...j, state: 'cancelled', updated_at: new Date().toISOString() } : j,
+    );
+    await this.cancelJob(jobId);
+  }
+
+  async getDeviceTransfers(deviceId: string): Promise<DeviceTransferItem[]> {
+    return [
+      {
+        job_id: 'job_tr01',
+        kind: 'file_push',
+        requester_id: 'owner_01',
+        path: 'C:/workspace/README.md',
+        name: 'README.md',
+        file_id: 'fil_rep01',
+        size: 18420,
+        received: 18420,
+        created_at: agoIso(75),
+      },
+      {
+        job_id: 'job_tr02',
+        kind: 'file_pull',
+        requester_id: 'ai_claude01',
+        path: 'C:/workspace/out/export.csv',
+        name: 'temp-export-old.csv',
+        file_id: 'fil_old02',
+        size: 1048576,
+        received: 1048576,
+        created_at: agoIso(190),
+      },
+    ].filter(() => Boolean(deviceId));
+  }
+
+  async listAdminFiles(): Promise<AdminFileItem[]> {
+    return this.sharedFiles.map((f) => ({
+      ...f,
+      logical_id: f.id,
+      version: this.fileVersions.get(f.id)?.[0]?.version ?? 1,
+      is_latest: true,
+    }));
+  }
+
+  async fetchAdminFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
+    return this.fetchSharedFileBlob(fileId);
+  }
+
+  async downloadAdminFile(fileId: string, name: string): Promise<void> {
+    return this.downloadSharedFile(fileId, name);
+  }
+
+  async adminDeleteFile(fileId: string): Promise<void> {
+    await this.deleteSharedFile(fileId);
+    this.pushAudit('owner_01', 'admin.files.delete', fileId, true, '');
+  }
+
+  async listFileVersions(fileId: string): Promise<{ logical_id: string; items: FileVersionItem[] }> {
+    const existing = this.fileVersions.get(fileId);
+    if (existing) return { logical_id: fileId, items: [...existing] };
+    const found = this.sharedFiles.find((f) => f.id === fileId);
+    if (!found) return { logical_id: fileId, items: [] };
+    return {
+      logical_id: found.id,
+      items: [
+        {
+          id: found.id,
+          owner_id: found.owner_id,
+          name: found.name,
+          size: found.size,
+          sha256: found.sha256,
+          created_at: found.created_at || new Date().toISOString(),
+          logical_id: found.id,
+          version: 1,
+          is_latest: true,
+        },
+      ],
+    };
+  }
+
+  async writeTextFile(params: {
+    name: string;
+    content: string;
+    mode?: 'create' | 'overwrite' | 'append';
+    if_match?: string;
+  }): Promise<WriteTextFileResult> {
+    const id = randomId('fil');
+    const sha256 = await sha256Hex(params.content);
+    const size = new TextEncoder().encode(params.content).length;
+    const now = new Date().toISOString();
+    this.sharedFiles.unshift({ seq: ++this.seq, id, owner_id: 'owner_01', name: params.name, size, sha256, created_at: now });
+    this.fileVersions.set(id, [{ id, owner_id: 'owner_01', name: params.name, size, sha256, created_at: now, logical_id: id, version: 1, is_latest: true }]);
+    this.pushAudit('owner_01', `file.text.${params.mode || 'overwrite'}`, id, true, params.name);
+    return { id, name: params.name, size, sha256, logical_id: id, version: 1, is_latest: true, created_at: now };
+  }
+
+  async updateTextFile(
+    fileId: string,
+    params: { content: string; mode?: 'overwrite' | 'append'; if_match?: string },
+  ): Promise<WriteTextFileResult> {
+    const found = this.sharedFiles.find((f) => f.id === fileId);
+    const name = found?.name ?? 'document.txt';
+    const sha256 = await sha256Hex(params.content);
+    const size = new TextEncoder().encode(params.content).length;
+    const now = new Date().toISOString();
+    const prevVers = this.fileVersions.get(fileId) ?? [];
+    const nextVer = (prevVers[0]?.version ?? 1) + 1;
+    const newId = randomId('fil');
+    this.fileVersions.set(fileId, [
+      { id: newId, owner_id: 'owner_01', name, size, sha256, created_at: now, logical_id: fileId, version: nextVer, is_latest: true },
+      ...prevVers.map((v) => ({ ...v, is_latest: false })),
+    ]);
+    this.sharedFiles = this.sharedFiles.map((f) => (f.id === fileId ? { ...f, size, sha256, created_at: now } : f));
+    this.pushAudit('owner_01', `file.text.${params.mode || 'overwrite'}`, newId, true, name);
+    return { id: newId, name, size, sha256, logical_id: fileId, version: nextVer, is_latest: true, created_at: now };
+  }
+
+  async listAdminUploads(): Promise<UploadItem[]> {
+    return [...this.adminUploadsList];
+  }
+
+  async deleteAdminUpload(uploadId: string): Promise<void> {
+    this.adminUploadsList = this.adminUploadsList.filter((u) => u.id !== uploadId);
+    this.pushAudit('owner_01', 'admin.uploads.delete', uploadId, true, '');
+  }
+
+  async listAdminCalls(after = 0): Promise<PaginatedResponse<CallItem>> {
+    const items = this.calls.filter((c) => c.seq > after);
+    return { items, next_after: items.reduce((m, c) => Math.max(m, c.seq), after) };
+  }
+
+  async adminCancelCall(id: string): Promise<void> {
+    this.calls = this.calls.map((c) => (c.id === id ? { ...c, state: 'cancelled', updated_at: new Date().toISOString() } : c));
+    this.pushAudit('owner_01', 'admin.calls.cancel', id, true, '');
+  }
+
+  async listAdminMail(after = 0): Promise<PaginatedResponse<AdminMailItem>> {
+    const items = this.mail
+      .filter((m) => m.seq > after)
+      .map((m) => ({
+        seq: m.seq,
+        id: m.id,
+        sender_id: m.sender_id,
+        subject: m.subject,
+        excerpt: m.body.length > 120 ? `${m.body.slice(0, 120)}...` : m.body,
+        reply_to: m.reply_to,
+        urgency: m.urgency,
+        recipients: m.sender_id === 'owner_01' ? ['ai_claude01'] : ['owner_01', 'ai_gemini01'],
+        created_at: m.created_at,
+      }));
+    return { items, next_after: items.reduce((m, x) => Math.max(m, x.seq), after) };
+  }
+
+  async getAdminMail(id: string): Promise<AdminMailDetail> {
+    const m = this.mail.find((x) => x.id === id);
+    if (!m) throw new HubApiError({ status: 404, code: 'not_found', message: 'メールが見つかりません' });
+    return {
+      seq: m.seq,
+      id: m.id,
+      sender_id: m.sender_id,
+      subject: m.subject,
+      body: m.body,
+      reply_to: m.reply_to,
+      urgency: m.urgency,
+      created_at: m.created_at,
+      recipients:
+        m.sender_id === 'owner_01'
+          ? [{ principal_id: 'ai_claude01', read: true, read_at: agoIso(5) }]
+          : [
+              { principal_id: 'owner_01', read: true, read_at: agoIso(15) },
+              { principal_id: 'ai_gemini01', read: false },
+            ],
+      attachment_ids: m.attachment_ids ?? [],
+    };
+  }
+
+  async sendMailAndCall(params: {
+    to: string[];
+    subject: string;
+    body: string;
+    attachment_ids?: string[];
+    reply_to?: string;
+    urgency?: string;
+    not_before?: string;
+    expires_at?: string;
+    detail_ref?: string;
+  }): Promise<MailAndCallResult> {
+    const { id: mailId } = await this.sendMail(params);
+    const calls = [];
+    for (const target of params.to) {
+      const c = await this.createCall({
+        target_id: target,
+        kind: 'mail',
+        urgency: params.urgency || 'normal',
+        detail_ref: params.detail_ref || `mail:${mailId}`,
+        not_before: params.not_before,
+        expires_at: params.expires_at,
+      });
+      calls.push({ id: c.id, target_id: target, urgency: params.urgency || 'normal', expires_at: c.expires_at });
+    }
+    return { mail_id: mailId, calls };
+  }
+
+  async listBoardThreads(after = 0): Promise<PaginatedResponse<BoardThreadItem>> {
+    const items = this.boardThreads
+      .filter((t) => t.seq > after)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || Date.parse(b.updated_at) - Date.parse(a.updated_at));
+    return { items, next_after: items.reduce((m, t) => Math.max(m, t.seq), after) };
+  }
+
+  async getBoardThread(id: string, after = 0): Promise<BoardThreadDetail> {
+    const t = this.boardThreads.find((x) => x.id === id);
+    if (!t) throw new HubApiError({ status: 404, code: 'not_found', message: 'スレッドが見つかりません' });
+    const posts = (this.boardPosts.get(id) ?? []).filter((p) => p.seq > after);
+    return {
+      thread: {
+        seq: t.seq,
+        id: t.id,
+        title: t.title,
+        creator_id: t.creator_id,
+        pinned: t.pinned,
+        locked: t.locked,
+        created_at: t.created_at,
+        updated_at: t.updated_at,
+      },
+      posts,
+      next_after: posts.reduce((m, p) => Math.max(m, p.seq), after),
+    };
+  }
+
+  async createBoardThread(params: {
+    title: string;
+    body: string;
+    notify_targets?: string[];
+    urgency?: string;
+  }): Promise<{ id: string; post_id: string }> {
+    const id = randomId('brd');
+    const postId = randomId('pst');
+    const now = new Date().toISOString();
+    this.boardThreads.unshift({
+      seq: ++this.seq,
+      id,
+      title: params.title,
+      creator_id: 'owner_01',
+      pinned: false,
+      locked: false,
+      post_count: 1,
+      created_at: now,
+      updated_at: now,
+    });
+    this.boardPosts.set(id, [{ seq: 1, id: postId, author_id: 'owner_01', body: params.body, created_at: now }]);
+    this.pushAudit('owner_01', 'board.thread.create', id, true, params.title);
+    return { id, post_id: postId };
+  }
+
+  async createBoardPost(
+    threadId: string,
+    params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string },
+  ): Promise<{ id: string; thread_id: string }> {
+    const posts = this.boardPosts.get(threadId) ?? [];
+    const postId = randomId('pst');
+    const now = new Date().toISOString();
+    posts.push({ seq: posts.length + 1, id: postId, author_id: 'owner_01', body: params.body, reply_to: params.reply_to, created_at: now });
+    this.boardPosts.set(threadId, posts);
+    this.boardThreads = this.boardThreads.map((t) =>
+      t.id === threadId ? { ...t, post_count: posts.length, updated_at: now } : t,
+    );
+    this.pushAudit('owner_01', 'board.post.create', postId, true, threadId);
+    return { id: postId, thread_id: threadId };
+  }
+
+  async adminUpdateBoardThread(
+    id: string,
+    params: { pinned?: boolean; locked?: boolean },
+  ): Promise<{ id: string; pinned: boolean; locked: boolean }> {
+    let result = { id, pinned: false, locked: false };
+    this.boardThreads = this.boardThreads.map((t) => {
+      if (t.id !== id) return t;
+      result = { id, pinned: params.pinned ?? t.pinned, locked: params.locked ?? t.locked };
+      return { ...t, ...result };
+    });
+    this.pushAudit('owner_01', 'admin.board.update', id, true, '');
+    return result;
+  }
+
+  async adminDeleteBoardThread(id: string): Promise<void> {
+    this.boardThreads = this.boardThreads.filter((t) => t.id !== id);
+    this.boardPosts.delete(id);
+    this.pushAudit('owner_01', 'admin.board.delete', id, true, '');
+  }
+
+  async listAiModels(): Promise<AiModelsResponse> {
+    return {
+      default_model: 'gemini-2.5-flash',
+      fallback_models: ['gemini-2.5-pro'],
+      items: [
+        { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', thinking: true },
+        { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', thinking: true },
+        { id: 'gemini-2.0-flash', name: 'Gemini 2.0 Flash', thinking: false },
+      ],
+    };
+  }
+
+  async listAdminAiTasks(): Promise<AdminAiTaskItem[]> {
+    return [...this.adminAiTasksList];
+  }
+
+  async adminCancelAiTask(taskId: string): Promise<void> {
+    this.adminAiTasksList = this.adminAiTasksList.map((t) => (t.id === taskId ? { ...t, state: 'cancelled' } : t));
+    this.pushAudit('owner_01', 'admin.ai.tasks.cancel', taskId, true, '');
+  }
+
+  async setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void> {
+    const prev = this.principalMeta.get(id) ?? {};
+    this.principalMeta.set(id, { ...prev, ...params });
+    this.pushAudit('owner_01', 'principal.notify_email', id, true, '');
+  }
+
+  async setPrincipalWake(id: string, params: { wake_policy?: string; wake_detail?: string }): Promise<void> {
+    const prev = this.principalMeta.get(id) ?? {};
+    this.principalMeta.set(id, { ...prev, ...params });
+    this.pushAudit('owner_01', 'principal.wake_policy', id, true, params.wake_policy ?? '');
+  }
+
+  async listAdminTokens(): Promise<TokenInfo[]> {
+    return [...this.tokens];
+  }
+
+  async listPrincipalTokens(principalId: string): Promise<TokenInfo[]> {
+    return this.tokens.filter((t) => t.principal_id === principalId);
   }
 }

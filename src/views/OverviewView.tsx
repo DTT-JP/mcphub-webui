@@ -1,14 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, OctagonAlert, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatDateTime, formatRelativeTime, getMissingGlobalPermissions } from '../lib/rules';
+import {
+  fetchAllLatestAudit,
+  formatDateTime,
+  formatRelativeTime,
+  getMissingGlobalPermissions,
+  isApprovalPending,
+} from '../lib/rules';
 import {
   ALL_PERMISSIONS,
+  type AdminOverview,
   type ApprovalItem,
   type AuditEntry,
   type CallItem,
   type DeviceInfo,
   type MailItem,
+  type PendingPairingItem,
   type StopEntry,
 } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
@@ -35,6 +43,8 @@ export function OverviewView() {
   const [calls, setCalls] = useState<CallItem[]>([]);
   const [mail, setMail] = useState<MailItem[]>([]);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
+  const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
+  const [pendingPairings, setPendingPairings] = useState<PendingPairingItem[]>([]);
   const [stoppingAll, setStoppingAll] = useState(false);
   const [grantingAll, setGrantingAll] = useState(false);
 
@@ -43,20 +53,29 @@ export function OverviewView() {
     setLoading(true);
     setError(null);
     try {
-      const [ap, st, dv, cl, ml, au] = await Promise.all([
+      const [ap, st, dv, cl, ml, au, ov, pp] = await Promise.all([
         client.listApprovals(),
         client.listStops(),
         client.listDevices().catch(() => [] as DeviceInfo[]),
-        client.listCalls(0).catch(() => ({ items: [] as CallItem[], next_after: 0 })),
+        client.listAdminCalls(0).catch(() => client.listCalls(0).catch(() => ({ items: [] as CallItem[], next_after: 0 }))),
         client.listMail(0).catch(() => ({ items: [] as MailItem[], next_after: 0 })),
-        client.listAudit(0).catch(() => ({ items: [] as AuditEntry[], next_after: 0 })),
+        fetchAllLatestAudit((after) => client.listAudit(after)).catch(() => ({
+          items: [] as AuditEntry[],
+          nextAfter: 0,
+          pagesLoaded: 0,
+          hitCap: false,
+        })),
+        client.getAdminOverview().catch(() => null),
+        client.listPendingPairings().catch(() => [] as PendingPairingItem[]),
       ]);
-      setApprovals(ap.filter((x) => x.state === 'pending'));
+      setApprovals(ap.filter((x) => isApprovalPending(x)));
       setStops(st);
       setDevices(dv);
       setCalls(cl.items.filter((x) => x.state === 'pending' || x.state === 'claimed'));
       setMail(ml.items.slice(0, 5));
-      setAudit([...au.items].reverse().slice(0, 6));
+      setAudit(au.items.slice(0, 6));
+      setAdminOverview(ov);
+      setPendingPairings(pp);
       await Promise.all([refreshBadges(), refreshDirectory()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : '概要データの読み込みに失敗しました。');
@@ -214,11 +233,48 @@ export function OverviewView() {
         >
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">未完了の呼び出し</p>
           <p className="mt-2 text-3xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {loading ? '—' : calls.length}
+            {loading ? '—' : (adminOverview?.calls_active ?? calls.length)}
           </p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">受信メール {mail.length} 件</p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {adminOverview ? `全メール ${adminOverview.mail_total} 件 · 掲示板 ${adminOverview.board_threads}` : `受信メール ${mail.length} 件`}
+          </p>
         </button>
       </section>
+
+      {(pendingPairings.length > 0 || adminOverview) && (
+        <section className="panel rounded-xl px-5 py-3.5 mb-8 flex flex-wrap items-center justify-between gap-4 text-xs">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-slate-600 dark:text-slate-400">
+            {adminOverview && (
+              <>
+                <button type="button" onClick={() => navigate('/principals')} className="hover:text-slate-900 dark:hover:text-slate-100">
+                  主体 <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">{adminOverview.principals}</span>
+                </button>
+                <button type="button" onClick={() => navigate('/files')} className="hover:text-slate-900 dark:hover:text-slate-100">
+                  共有ファイル <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">{adminOverview.files_latest}</span>
+                  {adminOverview.uploads_pending > 0 && (
+                    <span className="ml-1 text-amber-600 dark:text-amber-400">（途中 {adminOverview.uploads_pending}）</span>
+                  )}
+                </button>
+                <button type="button" onClick={() => navigate('/devices')} className="hover:text-slate-900 dark:hover:text-slate-100">
+                  実行中ジョブ <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">{adminOverview.jobs_active}</span>
+                </button>
+                <button type="button" onClick={() => navigate('/ai')} className="hover:text-slate-900 dark:hover:text-slate-100">
+                  実行中 AI <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">{adminOverview.ai_tasks_running}</span>
+                </button>
+              </>
+            )}
+          </div>
+          {pendingPairings.length > 0 && (
+            <button
+              type="button"
+              onClick={() => navigate('/clients')}
+              className="font-semibold text-amber-700 dark:text-amber-300 hover:underline whitespace-nowrap"
+            >
+              承認待ちペアリング {pendingPairings.length} 件 → 承認へ
+            </button>
+          )}
+        </section>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Pending approvals summary */}
@@ -324,7 +380,7 @@ export function OverviewView() {
                       ? 'warn'
                       : 'ok';
                 return (
-                  <li key={d.id} className="px-5 py-3.5 flex items-center justify-between gap-3">
+                  <li key={d.id} className="px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
                         <EntityName id={d.id} fallback={d.name} />
@@ -335,7 +391,16 @@ export function OverviewView() {
                         </p>
                       )}
                     </div>
-                    <StatusText tone={signTone}>{signLabel}</StatusText>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <StatusText tone={signTone}>{signLabel}</StatusText>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => navigate(`/devices?device=${encodeURIComponent(d.id)}`)}
+                      >
+                        操作
+                      </Button>
+                    </div>
                   </li>
                 );
               })}

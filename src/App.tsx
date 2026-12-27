@@ -6,6 +6,7 @@
 import { HubProvider, useHub } from './context/HubContext';
 import { AppShell } from './components/AppShell';
 import { AuthScreen } from './components/AuthScreen';
+import { LockOverlay } from './components/LockOverlay';
 import { OAuthConsentView } from './components/OAuthConsentView';
 import { ReauthModal } from './components/ReauthModal';
 import { ToastHost } from './components/ToastHost';
@@ -23,10 +24,14 @@ import { AuditView } from './views/AuditView';
 import { KeysView } from './views/KeysView';
 
 function RouterContent() {
-  const { isAuthenticated, route } = useHub();
+  const { isAuthenticated, isLocked, route } = useHub();
 
   if (!isAuthenticated) {
     return <AuthScreen />;
+  }
+
+  if (isLocked) {
+    return <LockOverlay />;
   }
 
   let view = <OverviewView />;

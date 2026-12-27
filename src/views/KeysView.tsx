@@ -13,6 +13,10 @@ export function KeysView() {
     activeProfile,
     autoLockSec,
     setAutoLockSec,
+    maxSessionAuthSec,
+    setMaxSessionAuthSec,
+    lockedWipeSec,
+    setLockedWipeSec,
     changePassphrase,
     importBackupJson,
     removeProfile,
@@ -110,24 +114,66 @@ export function KeysView() {
       />
 
       <div className="space-y-6">
-        <section className="panel rounded-xl p-6 max-w-2xl">
-          <Field
-            label="無操作時の自動ロック時間"
-            htmlFor="auto-lock-select"
-            hint="指定時間操作がないと、メモリ上の復号済み鍵とセッショントークンを自動破棄します。"
-          >
-            <select
-              id="auto-lock-select"
-              value={String(autoLockSec)}
-              onChange={(e) => setAutoLockSec(Number(e.target.value))}
-              className={`${inputClass} max-w-xs`}
+        <section className="panel rounded-xl p-6 max-w-3xl space-y-4">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">ロック・メモリ消去ポリシー</h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              ロック中は画面を完全に非表示にしてパスフレーズを要求します。猶予時間を過ぎるとメモリ上の鍵とセッショントークンを自動破棄し、ログアウトします。
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <Field
+              label="無操作ロック"
+              htmlFor="auto-lock-select"
+              hint="操作がないと画面をロック"
             >
-              <option value="300">5分</option>
-              <option value="900">15分（推奨）</option>
-              <option value="1800">30分</option>
-              <option value="3600">60分</option>
-            </select>
-          </Field>
+              <select
+                id="auto-lock-select"
+                value={String(autoLockSec)}
+                onChange={(e) => setAutoLockSec(Number(e.target.value))}
+                className={inputClass}
+              >
+                <option value="60">1分</option>
+                <option value="120">2分（既定）</option>
+                <option value="300">5分</option>
+                <option value="600">10分</option>
+                <option value="900">15分</option>
+              </select>
+            </Field>
+            <Field
+              label="有操作での最大連続利用"
+              htmlFor="max-auth-select"
+              hint="最後のPW入力からの上限"
+            >
+              <select
+                id="max-auth-select"
+                value={String(maxSessionAuthSec)}
+                onChange={(e) => setMaxSessionAuthSec(Number(e.target.value))}
+                className={inputClass}
+              >
+                <option value="900">15分</option>
+                <option value="1800">30分（既定）</option>
+                <option value="3600">60分</option>
+              </select>
+            </Field>
+            <Field
+              label="ロック後の完全消去まで"
+              htmlFor="wipe-sec-select"
+              hint="超過で鍵破棄・ログアウト"
+            >
+              <select
+                id="wipe-sec-select"
+                value={String(lockedWipeSec)}
+                onChange={(e) => setLockedWipeSec(Number(e.target.value))}
+                className={inputClass}
+              >
+                <option value="30">30秒</option>
+                <option value="60">1分（既定）</option>
+                <option value="120">2分</option>
+                <option value="300">5分</option>
+              </select>
+            </Field>
+          </div>
         </section>
 
         <section className="panel rounded-xl overflow-hidden">

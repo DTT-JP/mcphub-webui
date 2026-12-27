@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatDateTime } from '../lib/rules';
+import { fetchAllLatestAudit, formatDateTime } from '../lib/rules';
 import type { AuditEntry } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
 import {
@@ -19,6 +19,8 @@ export function AuditView() {
   const { client, resolveEntity } = useHub();
   const [entries, setEntries] = useState<AuditEntry[]>([]);
   const [nextAfter, setNextAfter] = useState(0);
+  const [hitCap, setHitCap] = useState(false);
+  const [pagesLoaded, setPagesLoaded] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -30,9 +32,11 @@ export function AuditView() {
     setLoading(true);
     setError(null);
     try {
-      const res = await client.listAudit(0);
+      const res = await fetchAllLatestAudit((after) => client.listAudit(after));
       setEntries(res.items);
-      setNextAfter(res.next_after);
+      setNextAfter(res.nextAfter);
+      setHitCap(res.hitCap);
+      setPagesLoaded(res.pagesLoaded);
     } catch (err) {
       setError(err instanceof Error ? err.message : '監査ログの取得に失敗しました。');
     } finally {
@@ -44,13 +48,19 @@ export function AuditView() {
     if (!client) return;
     setLoadingMore(true);
     try {
-      const res = await client.listAudit(nextAfter);
+      const res = await fetchAllLatestAudit((after) => client.listAudit(after), {
+        startAfter: nextAfter,
+      });
       if (res.items.length > 0) {
         setEntries((prev) => {
-          const seen = new Set(prev.map((x) => x.seq));
-          return [...prev, ...res.items.filter((x) => !seen.has(x.seq))];
+          const bySeq = new Map<number, AuditEntry>();
+          for (const item of prev) bySeq.set(item.seq, item);
+          for (const item of res.items) bySeq.set(item.seq, item);
+          return Array.from(bySeq.values()).sort((a, b) => b.seq - a.seq);
         });
-        setNextAfter(res.next_after);
+        setNextAfter(res.nextAfter);
+        setHitCap(res.hitCap);
+        setPagesLoaded((p) => p + res.pagesLoaded);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '追加ログの取得に失敗しました。');
@@ -65,9 +75,7 @@ export function AuditView() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return [...entries]
-      .reverse()
-      .filter((e) => {
+    return entries.filter((e) => {
         if (resultFilter === 'allowed' && !e.allowed) return false;
         if (resultFilter === 'denied' && e.allowed) return false;
         if (!q) return true;
@@ -88,15 +96,15 @@ export function AuditView() {
     <div>
       <PageHeader
         title="監査ログ"
-        description="すべての認証・権限判定・設定変更・PC 操作履歴を時系列（seq 連番）で閲覧できます。"
+        description="起動時に最新ページまで自動取得し、新しい順（seq 降順）で表示します。"
         actions={
           <>
             <Button variant="secondary" onClick={() => void loadMore()} disabled={loadingMore || loading}>
-              新着を取得 (after={nextAfter})
+              {hitCap ? `続きを取得 (after=${nextAfter})` : '新着を確認'}
             </Button>
             <Button variant="secondary" onClick={() => void loadInitial()} disabled={loading}>
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-              再読込
+              最新まで再読込
             </Button>
           </>
         }
@@ -121,6 +129,11 @@ export function AuditView() {
           placeholder="操作・主体・対象・詳細を検索"
           className={`${inputClass} sm:max-w-xs`}
         />
+        {!loading && entries.length > 0 && (
+          <p className="text-xs text-slate-500 dark:text-slate-400 sm:ml-auto font-mono tabular-nums">
+            最新 seq #{entries[0]?.seq ?? 0}（{pagesLoaded} ページ取得{hitCap ? '・上限到達' : ''}）
+          </p>
+        )}
       </div>
 
       {error && (

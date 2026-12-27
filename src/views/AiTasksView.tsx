@@ -1,25 +1,45 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, Send } from 'lucide-react';
+import { RefreshCw, Send, StopCircle } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatBytes } from '../lib/rules';
-import type { AiTaskItem, SharedFileItem } from '../types/mcphub';
-import { Button, Field, inputClass, PageHeader, StatusText, textareaClass } from '../components/ui';
+import { formatBytes, formatDateTime } from '../lib/rules';
+import type { AdminAiTaskItem, AiModelsResponse, AiTaskItem, SharedFileItem } from '../types/mcphub';
+import { EntityName } from '../components/EntityName';
+import { Button, EmptyState, Field, inputClass, PageHeader, SkeletonRows, StatusText, textareaClass } from '../components/ui';
 
 export function AiTasksView() {
   const { client, pushToast, handleError } = useHub();
   const [prompt, setPrompt] = useState('');
   const [model, setModel] = useState('');
+  const [modelsInfo, setModelsInfo] = useState<AiModelsResponse | null>(null);
   const [fileIds, setFileIds] = useState<string[]>([]);
   const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
   const [tasks, setTasks] = useState<AiTaskItem[]>([]);
+  const [adminTasks, setAdminTasks] = useState<AdminAiTaskItem[]>([]);
+  const [loadingAdmin, setLoadingAdmin] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
+  const loadMeta = async () => {
     if (!client) return;
-    void client
-      .listSharedFiles(0)
-      .then((res) => setSharedFiles(res.items))
-      .catch(() => setSharedFiles([]));
+    setLoadingAdmin(true);
+    try {
+      const [files, models, allTasks] = await Promise.all([
+        client.listAdminFiles(0).catch(async () => {
+          const leg = await client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 }));
+          return leg.items;
+        }),
+        client.listAiModels().catch(() => null),
+        client.listAdminAiTasks().catch(() => [] as AdminAiTaskItem[]),
+      ]);
+      setSharedFiles(files);
+      setModelsInfo(models);
+      setAdminTasks(allTasks);
+    } finally {
+      setLoadingAdmin(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadMeta();
   }, [client]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -27,7 +47,7 @@ export function AiTasksView() {
     if (!client || !prompt.trim()) return;
     setSubmitting(true);
     try {
-      const { task_id } = await client.createAiTask({
+      const { task_id, model: chosenModel } = await client.createAiTask({
         prompt: prompt.trim(),
         model: model.trim() || undefined,
         file_ids: fileIds.length > 0 ? fileIds : undefined,
@@ -36,11 +56,13 @@ export function AiTasksView() {
         task_id,
         state: 'queued',
         prompt: prompt.trim(),
+        model: chosenModel,
       }));
       setTasks((prev) => [initial, ...prev]);
       setPrompt('');
       setFileIds([]);
       pushToast({ tone: 'success', title: 'AI タスクを投入しました', detail: task_id });
+      void loadMeta();
     } catch (err) {
       handleError(err);
     } finally {
@@ -58,11 +80,28 @@ export function AiTasksView() {
     }
   };
 
+  const handleCancelAdminTask = async (taskId: string) => {
+    if (!client) return;
+    try {
+      await client.adminCancelAiTask(taskId);
+      pushToast({ tone: 'info', title: 'AI タスクを中止しました', detail: taskId });
+      await loadMeta();
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
   return (
     <div>
       <PageHeader
         title="AI タスク"
-        description="Hub サーバー側の GEMINI_API_KEY を使って Gemini API タスクを実行します。共有ファイルを添付して解析できます。"
+        description="Hub サーバー側の GEMINI_API_KEY を使って Gemini API タスクを実行し、全主体の実行中タスク監視・中止とモデル一覧を確認できます。"
+        actions={
+          <Button variant="secondary" onClick={() => void loadMeta()} disabled={loadingAdmin}>
+            <RefreshCw className={`w-4 h-4 ${loadingAdmin ? 'animate-spin' : ''}`} />
+            更新
+          </Button>
+        }
       />
 
       <form onSubmit={(e) => void handleSubmit(e)} className="panel rounded-xl p-6 mb-6 space-y-4">
@@ -78,15 +117,35 @@ export function AiTasksView() {
           />
         </Field>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <Field label="モデル名（任意）" htmlFor="ai-model" hint="未指定時は Hub の hub.toml (gemini_model) を使用">
-            <input
-              id="ai-model"
-              type="text"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder="gemini-3.8-flash"
-              className={`${inputClass} font-mono`}
-            />
+          <Field
+            label="モデル（任意）"
+            htmlFor="ai-model"
+            hint={modelsInfo?.default_model ? `Hub 既定: ${modelsInfo.default_model}` : '未指定時は Hub の gemini_model を使用'}
+          >
+            {modelsInfo && modelsInfo.items.length > 0 ? (
+              <select
+                id="ai-model"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                className={`${inputClass} font-mono`}
+              >
+                <option value="">既定 ({modelsInfo.default_model || 'Hub設定'})</option>
+                {modelsInfo.items.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}{m.thinking ? ' (thinking)' : ''}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                id="ai-model"
+                type="text"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="gemini-2.5-flash"
+                className={`${inputClass} font-mono`}
+              />
+            )}
           </Field>
           {sharedFiles.length > 0 && (
             <div>
@@ -123,37 +182,95 @@ export function AiTasksView() {
         </div>
       </form>
 
-      <div className="space-y-4">
-        {tasks.map((t) => (
-          <article key={t.task_id} className="panel rounded-xl p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-mono">
-                <span>{t.task_id}</span>
-                <span aria-hidden="true">·</span>
-                <StatusText tone={t.state === 'succeeded' ? 'ok' : t.state === 'failed' ? 'error' : 'warn'}>
-                  {t.state}
-                </StatusText>
-                {t.model && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>{t.model}</span>
-                  </>
-                )}
+      {tasks.length > 0 && (
+        <div className="space-y-4 mb-6">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">この画面で投入したタスク</h2>
+          {tasks.map((t) => (
+            <article key={t.task_id} className="panel rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-mono">
+                  <span>{t.task_id}</span>
+                  <span aria-hidden="true">·</span>
+                  <StatusText tone={t.state === 'succeeded' ? 'ok' : t.state === 'failed' ? 'error' : 'warn'}>
+                    {t.state}
+                  </StatusText>
+                  {t.model && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{t.model}</span>
+                    </>
+                  )}
+                </div>
+                <Button size="sm" variant="secondary" onClick={() => void refreshTask(t.task_id)}>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  結果更新
+                </Button>
               </div>
-              <Button size="sm" variant="secondary" onClick={() => void refreshTask(t.task_id)}>
-                <RefreshCw className="w-3.5 h-3.5" />
-                結果更新
-              </Button>
-            </div>
-            {t.prompt && (
-              <p className="text-xs text-slate-500 dark:text-slate-400">入力: {t.prompt}</p>
-            )}
-            <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 text-sm whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-sans">
-              {t.result || t.error || '処理中です。「結果更新」で最新状態を取得できます。'}
-            </pre>
-          </article>
-        ))}
-      </div>
+              {t.prompt && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">入力: {t.prompt}</p>
+              )}
+              <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 text-sm whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-sans">
+                {t.result || t.error || '処理中です。「結果更新」で最新状態を取得できます。'}
+              </pre>
+            </article>
+          ))}
+        </div>
+      )}
+
+      <section className="panel rounded-xl overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">全主体の AI タスク履歴</h2>
+          <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">{adminTasks.length} 件</span>
+        </div>
+        {loadingAdmin ? (
+          <SkeletonRows rows={3} />
+        ) : adminTasks.length === 0 ? (
+          <EmptyState
+            title="AI タスク履歴はありません"
+            description="v0.1.6 Hub で AI タスクが実行されるとここに一覧表示され、実行中のものを中止できます。"
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
+                  <th className="px-5 py-3 font-medium">タスクID</th>
+                  <th className="px-4 py-3 font-medium">実行主体</th>
+                  <th className="px-4 py-3 font-medium">状態</th>
+                  <th className="px-4 py-3 font-medium">モデル</th>
+                  <th className="px-4 py-3 font-medium">作成日時</th>
+                  <th className="px-5 py-3 font-medium text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {adminTasks.map((t) => (
+                  <tr key={t.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="px-5 py-3 font-mono text-xs text-slate-700 dark:text-slate-300">{t.id}</td>
+                    <td className="px-4 py-3 text-xs"><EntityName id={t.requester_id} /></td>
+                    <td className="px-4 py-3 text-xs">
+                      <StatusText tone={t.state === 'succeeded' ? 'ok' : t.state === 'running' ? 'warn' : 'error'}>
+                        {t.state}
+                      </StatusText>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">{t.model || '—'}</td>
+                    <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {formatDateTime(t.created_at)}
+                    </td>
+                    <td className="px-5 py-3 text-right">
+                      {t.state === 'running' && (
+                        <Button size="sm" variant="secondary" onClick={() => void handleCancelAdminTask(t.id)}>
+                          <StopCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                          中止
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

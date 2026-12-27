@@ -1,19 +1,24 @@
 import { useEffect, useMemo, useState } from 'react';
-import { RefreshCw, Send, ShieldAlert } from 'lucide-react';
+import { Lock, MessageSquare, Pin, RefreshCw, Send, ShieldAlert, Trash2, Unlock } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
-import { buildCreateCallPayload, formatDateTime } from '../lib/rules';
+import { buildCreateCallPayload, fetchAllLatestAudit, filterAuditByPrefixes, formatDateTime } from '../lib/rules';
 import {
   CALL_KIND_LABELS,
   CALL_KINDS,
   URGENCY_OPTIONS,
+  type AdminMailDetail,
+  type AdminMailItem,
+  type AuditEntry,
+  type BoardThreadDetail,
+  type BoardThreadItem,
   type CallItem,
   type CallKind,
-  type MailItem,
   type Principal,
   type SharedFileItem,
   type Urgency,
 } from '../types/mcphub';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
 import {
   Button,
@@ -28,41 +33,95 @@ import {
   textareaClass,
 } from '../components/ui';
 
+type CommsTab = 'calls' | 'mail' | 'board' | 'activity';
+
 export function CommsView() {
   const { client, grantOwnerPermissions, refreshDirectory, pushToast, handleError } = useHub();
-  const [tab, setTab] = useState<'calls' | 'mail'>('calls');
+  const [tab, setTab] = useState<CommsTab>('calls');
   const [calls, setCalls] = useState<CallItem[]>([]);
-  const [mail, setMail] = useState<MailItem[]>([]);
+  const [adminMail, setAdminMail] = useState<AdminMailItem[]>([]);
+  const [mailDetail, setMailDetail] = useState<AdminMailDetail | null>(null);
+  const [mailDetailLoading, setMailDetailLoading] = useState(false);
+  const [threads, setThreads] = useState<BoardThreadItem[]>([]);
+  const [selectedThreadId, setSelectedThreadId] = useState('');
+  const [threadDetail, setThreadDetail] = useState<BoardThreadDetail | null>(null);
+  const [threadLoading, setThreadLoading] = useState(false);
+  const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [v016Fallback, setV016Fallback] = useState(false);
   const [mailForbidden, setMailForbidden] = useState(false);
   const [callForbidden, setCallForbidden] = useState(false);
   const [granting, setGranting] = useState(false);
 
-  // Hub's GET /api/v1/calls omits claim_id; cache it in memory after claim succeeds
-  const [claimIds, setClaimIds] = useState<Record<string, string>>({});
-
-  // Create call form (v0.1.5 requires kind in CALL_KINDS; 'notice' causes 400 bad_args)
+  // Create call form
   const [callTarget, setCallTarget] = useState('');
   const [callUrgency, setCallUrgency] = useState<Urgency>('normal');
   const [callKind, setCallKind] = useState<CallKind>('task');
   const [callDetailRef, setCallDetailRef] = useState('');
 
-  // Send mail form
+  // Send mail / mail-and-call form
   const [selectedMailId, setSelectedMailId] = useState('');
   const [mailTo, setMailTo] = useState('');
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
   const [mailUrgency, setMailUrgency] = useState<Urgency>('normal');
+  const [mailAlsoCall, setMailAlsoCall] = useState(true);
   const [mailAttachments, setMailAttachments] = useState<string[]>([]);
 
-  // Hub internal/hub/calls.go canReceive() rejects device and disabled principals with 404
+  // Board forms
+  const [newThreadTitle, setNewThreadTitle] = useState('');
+  const [newThreadBody, setNewThreadBody] = useState('');
+  const [newThreadUrgency, setNewThreadUrgency] = useState<Urgency>('normal');
+  const [replyBody, setReplyBody] = useState('');
+  const [showNewThread, setShowNewThread] = useState(false);
+  const [deleteThreadTarget, setDeleteThreadTarget] = useState<BoardThreadItem | null>(null);
+  const [deletingThread, setDeletingThread] = useState(false);
+
+  // Hub's legacy claim_id cache
+  const [claimIds, setClaimIds] = useState<Record<string, string>>({});
+
   const receivablePrincipals = useMemo(
     () => principals.filter((p) => p.kind !== 'device' && !p.disabled),
     [principals],
   );
+
+  const activityEntries = useMemo(
+    () =>
+      filterAuditByPrefixes(audit, ['call.', 'mail.', 'board.', 'file.', 'approval.', 'admin.mail', 'admin.calls', 'admin.board'])
+        .slice()
+        .sort((a, b) => b.seq - a.seq),
+    [audit],
+  );
+
+  const loadMailDetail = async (id: string) => {
+    if (!client || !id) return;
+    setMailDetailLoading(true);
+    try {
+      const detail = await client.getAdminMail(id);
+      setMailDetail(detail);
+    } catch {
+      setMailDetail(null);
+    } finally {
+      setMailDetailLoading(false);
+    }
+  };
+
+  const loadThreadDetail = async (id: string) => {
+    if (!client || !id) return;
+    setThreadLoading(true);
+    try {
+      const detail = await client.getBoardThread(id, 0);
+      setThreadDetail(detail);
+    } catch (err) {
+      handleError(err);
+      setThreadDetail(null);
+    } finally {
+      setThreadLoading(false);
+    }
+  };
 
   const load = async () => {
     if (!client) return;
@@ -70,24 +129,74 @@ export function CommsView() {
     setError(null);
     setMailForbidden(false);
     try {
-      const [cl, ml, pr, sf] = await Promise.all([
-        client.listCalls(0),
-        client.listMail(0).catch((err) => {
-          if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
-            setMailForbidden(true);
-            return { items: [] as MailItem[], next_after: 0 };
+      let usedFallback = false;
+
+      const [callsRes, mailRes, pr, sf, boardRes, au] = await Promise.all([
+        client.listAdminCalls(0).catch(async () => {
+          usedFallback = true;
+          return client.listCalls(0);
+        }),
+        client.listAdminMail(0).catch(async () => {
+          usedFallback = true;
+          try {
+            const legacy = await client.listMail(0);
+            return {
+              items: legacy.items.map((m) => ({
+                seq: m.seq,
+                id: m.id,
+                sender_id: m.sender_id,
+                subject: m.subject,
+                excerpt: m.body.length > 120 ? `${m.body.slice(0, 120)}...` : m.body,
+                reply_to: m.reply_to,
+                urgency: m.urgency,
+                recipients: [],
+                created_at: m.created_at,
+              })),
+              next_after: legacy.next_after,
+            };
+          } catch (err) {
+            if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
+              setMailForbidden(true);
+              return { items: [] as AdminMailItem[], next_after: 0 };
+            }
+            throw err;
           }
-          throw err;
         }),
         client.listPrincipals().catch(() => [] as Principal[]),
-        client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 })),
+        client.listAdminFiles(0).catch(async () => {
+          const legacy = await client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 }));
+          return legacy.items;
+        }),
+        client.listBoardThreads(0).catch(() => ({ items: [] as BoardThreadItem[], next_after: 0 })),
+        fetchAllLatestAudit((after) => client.listAudit(after)).catch(() => ({
+          items: [] as AuditEntry[],
+          nextAfter: 0,
+          pagesLoaded: 0,
+          hitCap: false,
+        })),
       ]);
-      setCalls(cl.items);
-      setMail(ml.items);
+
+      setV016Fallback(usedFallback);
+      setCalls(callsRes.items.slice().sort((a, b) => b.seq - a.seq));
+      setAdminMail(mailRes.items);
       setPrincipals(pr);
-      setSharedFiles(sf.items);
+      setSharedFiles(sf);
+      setThreads(boardRes.items);
+      setAudit(au.items);
       void refreshDirectory();
-      if (ml.items.length > 0 && !selectedMailId) setSelectedMailId(ml.items[0].id);
+
+      if (mailRes.items.length > 0 && !selectedMailId) {
+        setSelectedMailId(mailRes.items[0].id);
+        if (!usedFallback) void loadMailDetail(mailRes.items[0].id);
+      } else if (selectedMailId && !usedFallback) {
+        void loadMailDetail(selectedMailId);
+      }
+
+      if (boardRes.items.length > 0 && !selectedThreadId) {
+        setSelectedThreadId(boardRes.items[0].id);
+        void loadThreadDetail(boardRes.items[0].id);
+      }
+
       const validTargets = pr.filter((p) => p.kind !== 'device' && !p.disabled);
       if (validTargets.length > 0) {
         setCallTarget((prev) =>
@@ -104,6 +213,10 @@ export function CommsView() {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    void load();
+  }, [client]);
 
   const handleGrantComms = async () => {
     setGranting(true);
@@ -123,14 +236,9 @@ export function CommsView() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const exists = current.includes(id);
-    const next = exists ? current.filter((x) => x !== id) : [...current, id];
+    const next = current.includes(id) ? current.filter((x) => x !== id) : [...current, id];
     setMailTo(next.join(', '));
   };
-
-  useEffect(() => {
-    void load();
-  }, [client]);
 
   const handleCreateCall = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,6 +263,17 @@ export function CommsView() {
       if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
         setCallForbidden(true);
       }
+      handleError(err);
+    }
+  };
+
+  const handleAdminCancelCall = async (item: CallItem) => {
+    if (!client) return;
+    try {
+      await client.adminCancelCall(item.id);
+      pushToast({ tone: 'info', title: '呼び出しを管理者権限で強制取消しました' });
+      await load();
+    } catch (err) {
       handleError(err);
     }
   };
@@ -190,35 +309,118 @@ export function CommsView() {
   const handleSendMail = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!client || !mailTo.trim() || !mailSubject.trim()) return;
+    const recipients = mailTo
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
     try {
-      const recipients = mailTo
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      await client.sendMail({
-        to: recipients,
-        subject: mailSubject.trim(),
-        body: mailBody,
-        urgency: mailUrgency,
-        attachment_ids: mailAttachments.length > 0 ? mailAttachments : undefined,
-      });
+      if (mailAlsoCall) {
+        const res = await client.sendMailAndCall({
+          to: recipients,
+          subject: mailSubject.trim(),
+          body: mailBody,
+          urgency: mailUrgency,
+          attachment_ids: mailAttachments.length > 0 ? mailAttachments : undefined,
+        });
+        pushToast({
+          tone: 'success',
+          title: `メール＋呼び出し（${res.calls.length}件）を送信しました`,
+        });
+      } else {
+        await client.sendMail({
+          to: recipients,
+          subject: mailSubject.trim(),
+          body: mailBody,
+          urgency: mailUrgency,
+          attachment_ids: mailAttachments.length > 0 ? mailAttachments : undefined,
+        });
+        pushToast({ tone: 'success', title: 'メールを送信しました' });
+      }
       setMailSubject('');
       setMailBody('');
       setMailAttachments([]);
-      pushToast({ tone: 'success', title: 'メールを送信しました' });
       await load();
     } catch (err) {
       handleError(err);
     }
   };
 
-  const selectedMail = mail.find((m) => m.id === selectedMailId);
+  const handleCreateThread = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !newThreadTitle.trim() || !newThreadBody.trim()) return;
+    try {
+      const res = await client.createBoardThread({
+        title: newThreadTitle.trim(),
+        body: newThreadBody,
+        urgency: newThreadUrgency,
+      });
+      setNewThreadTitle('');
+      setNewThreadBody('');
+      setShowNewThread(false);
+      setSelectedThreadId(res.id);
+      pushToast({ tone: 'success', title: '掲示板スレッドを作成しました' });
+      await load();
+      await loadThreadDetail(res.id);
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleReplyPost = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !selectedThreadId || !replyBody.trim()) return;
+    try {
+      await client.createBoardPost(selectedThreadId, { body: replyBody });
+      setReplyBody('');
+      pushToast({ tone: 'success', title: '返信を投稿しました' });
+      await loadThreadDetail(selectedThreadId);
+      await load();
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleToggleThreadFlag = async (t: BoardThreadItem, field: 'pinned' | 'locked') => {
+    if (!client) return;
+    try {
+      await client.adminUpdateBoardThread(t.id, { [field]: !t[field] });
+      pushToast({
+        tone: 'info',
+        title: field === 'pinned' ? (!t.pinned ? 'ピン留めしました' : 'ピン留めを解除しました') : !t.locked ? 'スレッドをロックしました' : 'ロックを解除しました',
+      });
+      await load();
+      if (selectedThreadId === t.id) await loadThreadDetail(t.id);
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleConfirmDeleteThread = async () => {
+    if (!client || !deleteThreadTarget) return;
+    setDeletingThread(true);
+    try {
+      await client.adminDeleteBoardThread(deleteThreadTarget.id);
+      if (selectedThreadId === deleteThreadTarget.id) {
+        setSelectedThreadId('');
+        setThreadDetail(null);
+      }
+      setDeleteThreadTarget(null);
+      pushToast({ tone: 'info', title: 'スレッドを削除しました' });
+      await load();
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setDeletingThread(false);
+    }
+  };
+
+  const selectedSummary = adminMail.find((m) => m.id === selectedMailId);
 
   return (
     <div>
       <PageHeader
-        title="呼び出し・メール"
-        description="AI・人間間の呼び出し状態管理と、添付ファイル付きメールの閲覧・送信を行います。"
+        title="呼び出し・メール・掲示板"
+        description="全主体の呼び出し一覧（強制取消対応）、全主体メール閲覧・既読確認、メール＋呼び出し同時送信、共有掲示板を管理します。"
         actions={
           <Button variant="secondary" onClick={() => void load()} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -227,14 +429,22 @@ export function CommsView() {
         }
       />
 
+      {v016Fallback && (
+        <div className="mb-5 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+          接続中の Hub が旧バージョンのため、自分宛データでフォールバック表示しています。全主体のメール・呼び出し一覧・強制取消・掲示板には mcphub v0.1.6 が必要です。
+        </div>
+      )}
+
       <div className="mb-5">
         <SegmentedTabs
           ariaLabel="表示切替"
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'calls', label: '呼び出し', count: calls.length },
-            { value: 'mail', label: 'メール', count: mail.length },
+            { value: 'calls', label: v016Fallback ? '呼び出し（自分宛）' : '全主体呼び出し', count: calls.length },
+            { value: 'mail', label: v016Fallback ? 'メール（自分宛）' : '全主体メール', count: adminMail.length },
+            { value: 'board', label: '掲示板', count: threads.length },
+            { value: 'activity', label: '監査履歴', count: activityEntries.length },
           ]}
         />
       </div>
@@ -256,7 +466,7 @@ export function CommsView() {
                     呼び出し作成の権限（call.create）が付与されていません
                   </p>
                   <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                    mcphub v0.1.5 ではオーナー（admin）にも call.create / mail.use の初期権限がありません。
+                    オーナー（admin）にも /api/v1/* の call.create / mail.use 権限が必要です。
                   </p>
                 </div>
               </div>
@@ -320,7 +530,7 @@ export function CommsView() {
             {loading ? (
               <SkeletonRows rows={4} />
             ) : calls.length === 0 ? (
-              <EmptyState title="呼び出しはありません" description="自分宛の呼び出しがここに表示されます。AI や持ち主宛の呼び出しを上から作成できます。" />
+              <EmptyState title="呼び出しはありません" description="AI や人間への呼び出しがここに一覧表示されます。" />
             ) : (
               <ul className="divide-y divide-slate-200 dark:divide-slate-800">
                 {calls.map((c) => {
@@ -353,9 +563,13 @@ export function CommsView() {
                         <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                           <span>種別: {c.kind || '—'}</span>
                           <span aria-hidden="true">·</span>
-                          <span>
-                            参照: {c.detail_ref ? <EntityName id={c.detail_ref} /> : '—'}
-                          </span>
+                          <span>参照: {c.detail_ref ? <EntityName id={c.detail_ref} /> : '—'}</span>
+                          {c.expires_at && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">期限: {formatDateTime(c.expires_at)}</span>
+                            </>
+                          )}
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">更新: {formatDateTime(c.updated_at)}</span>
                         </p>
@@ -380,8 +594,12 @@ export function CommsView() {
                           </>
                         )}
                         {(c.state === 'pending' || c.state === 'claimed') && (
-                          <Button size="sm" variant="ghost" onClick={() => void handleCallAction(c, 'cancel')}>
-                            取消
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void (v016Fallback ? handleCallAction(c, 'cancel') : handleAdminCancelCall(c))}
+                          >
+                            {v016Fallback ? '取消' : '強制取消'}
                           </Button>
                         )}
                       </div>
@@ -405,7 +623,7 @@ export function CommsView() {
                     メールの送受信権限（mail.use）が付与されていません
                   </p>
                   <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                    mcphub v0.1.5 ではオーナー（admin）にも mail.use / call.create の初期権限がありません。
+                    送信にはオーナー（admin）に mail.use / call.create 権限が必要です。
                   </p>
                 </div>
               </div>
@@ -416,31 +634,276 @@ export function CommsView() {
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <section className="lg:col-span-5 panel rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">{v016Fallback ? '受信箱' : '全主体メール'}</h2>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {adminMail.length} 件
+                </span>
+              </div>
+              {loading ? (
+                <SkeletonRows rows={3} />
+              ) : adminMail.length === 0 ? (
+                <EmptyState title="メールはありません" description="送受信されたメールがここに表示されます。" />
+              ) : (
+                <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {adminMail.map((m) => (
+                    <li key={m.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedMailId(m.id);
+                          if (!v016Fallback) void loadMailDetail(m.id);
+                        }}
+                        className={`w-full text-left px-4 py-3 transition-colors ${
+                          m.id === selectedMailId
+                            ? 'bg-slate-100 dark:bg-slate-800'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {m.subject || '(件名なし)'}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
+                          <EntityName id={m.sender_id} staticOnly />
+                          {m.recipients.length > 0 && (
+                            <>
+                              {' → '}
+                              {m.recipients.map((rid, idx) => (
+                                <span key={rid}>
+                                  {idx > 0 ? ', ' : ''}
+                                  <EntityName id={rid} staticOnly />
+                                </span>
+                              ))}
+                            </>
+                          )}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          {m.excerpt}
+                        </p>
+                        <p className="mt-1 text-[11px] font-mono tabular-nums text-slate-400">
+                          {formatDateTime(m.created_at)}
+                        </p>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            <section className="lg:col-span-7 space-y-6">
+              {selectedSummary && (
+                <article className="panel rounded-xl p-5 space-y-3">
+                  <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      {mailDetail?.subject || selectedSummary.subject || '(件名なし)'}
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      差出人: <EntityName id={selectedSummary.sender_id} showKind /> ·{' '}
+                      <span className="font-mono">{selectedSummary.urgency || 'normal'}</span> ·{' '}
+                      <span className="font-mono tabular-nums">{formatDateTime(selectedSummary.created_at)}</span>
+                    </p>
+                    {mailDetail && mailDetail.recipients.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
+                        <span>宛先・既読:</span>
+                        {mailDetail.recipients.map((r) => (
+                          <span key={r.principal_id} className="inline-flex items-center gap-1">
+                            <EntityName id={r.principal_id} />
+                            <span className={r.read ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                              ({r.read ? '既読' : '未読'})
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  {mailDetailLoading ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">本文を読み込み中...</p>
+                  ) : (
+                    <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+                      {mailDetail?.body ?? selectedSummary.excerpt}
+                    </p>
+                  )}
+                  {mailDetail && mailDetail.attachment_ids.length > 0 && (
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <span>添付:</span>
+                      {mailDetail.attachment_ids.map((aid, idx) => (
+                        <span key={aid}>
+                          {idx > 0 ? '、' : ''}
+                          <EntityName id={aid} />
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              )}
+
+              <form onSubmit={(e) => void handleSendMail(e)} className="panel rounded-xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h2 className="text-sm font-semibold">新規メール送信</h2>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mailAlsoCall}
+                      onChange={(e) => setMailAlsoCall(e.target.checked)}
+                    />
+                    <span>送信と同時に呼び出しも作成 (mail-and-call)</span>
+                  </label>
+                </div>
+
+                {receivablePrincipals.length > 0 && (
+                  <div>
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">宛先を名前で選択（PC除外）</p>
+                    <div className="flex flex-wrap gap-2">
+                      {receivablePrincipals.map((p) => {
+                        const selectedIds = mailTo.split(',').map((s) => s.trim()).filter(Boolean);
+                        const checked = selectedIds.includes(p.id);
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            title={`ID: ${p.id}`}
+                            onClick={() => toggleRecipient(p.id)}
+                            className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
+                              checked
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {p.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <Field label="宛先主体 ID（カンマ区切り）" htmlFor="mail-to">
+                      <input
+                        id="mail-to"
+                        type="text"
+                        value={mailTo}
+                        onChange={(e) => setMailTo(e.target.value)}
+                        placeholder="上の名前ボタンから選択、またはIDを入力"
+                        className={`${inputClass} font-mono`}
+                        required
+                      />
+                    </Field>
+                  </div>
+                  <Field label="緊急度" htmlFor="mail-urgency">
+                    <select id="mail-urgency" value={mailUrgency} onChange={(e) => setMailUrgency(e.target.value as Urgency)} className={inputClass}>
+                      {URGENCY_OPTIONS.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                </div>
+                <Field label="件名" htmlFor="mail-subject">
+                  <input id="mail-subject" type="text" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} className={inputClass} required />
+                </Field>
+                <Field label="本文" htmlFor="mail-body">
+                  <textarea id="mail-body" rows={4} value={mailBody} onChange={(e) => setMailBody(e.target.value)} className={textareaClass} required />
+                </Field>
+                {sharedFiles.length > 0 && (
+                  <div>
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">共有ファイルを添付</p>
+                    <div className="flex flex-wrap gap-3">
+                      {sharedFiles.map((f) => {
+                        const checked = mailAttachments.includes(f.id);
+                        return (
+                          <label key={f.id} className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setMailAttachments((prev) =>
+                                  e.target.checked ? [...prev, f.id] : prev.filter((x) => x !== f.id),
+                                )
+                              }
+                            />
+                            <span>{f.name}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <div className="flex justify-end">
+                  <Button type="submit" variant="primary">
+                    <Send className="w-4 h-4" />
+                    {mailAlsoCall ? 'メール＋呼び出し送信' : 'メール送信'}
+                  </Button>
+                </div>
+              </form>
+            </section>
+          </div>
+        </div>
+      )}
+
+      {tab === 'board' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           <section className="lg:col-span-5 panel rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-              <h2 className="text-sm font-semibold">受信箱</h2>
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">掲示板スレッド</h2>
+              <Button size="sm" variant="secondary" onClick={() => setShowNewThread((v) => !v)}>
+                {showNewThread ? '閉じる' : '新規スレッド'}
+              </Button>
             </div>
+
+            {showNewThread && (
+              <form onSubmit={(e) => void handleCreateThread(e)} className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/70 dark:bg-slate-900/40">
+                <Field label="タイトル" htmlFor="board-new-title">
+                  <input id="board-new-title" type="text" value={newThreadTitle} onChange={(e) => setNewThreadTitle(e.target.value)} className={inputClass} required />
+                </Field>
+                <Field label="本文" htmlFor="board-new-body">
+                  <textarea id="board-new-body" rows={3} value={newThreadBody} onChange={(e) => setNewThreadBody(e.target.value)} className={textareaClass} required />
+                </Field>
+                <div className="flex items-center justify-between gap-2">
+                  <select value={newThreadUrgency} onChange={(e) => setNewThreadUrgency(e.target.value as Urgency)} className={`${inputClass} w-auto`}>
+                    {URGENCY_OPTIONS.map((u) => (
+                      <option key={u} value={u}>{u}</option>
+                    ))}
+                  </select>
+                  <Button type="submit" size="sm" variant="primary">作成</Button>
+                </div>
+              </form>
+            )}
+
             {loading ? (
               <SkeletonRows rows={3} />
-            ) : mail.length === 0 ? (
-              <EmptyState title="メールはありません" description="受信したメールがここに表示されます。" />
+            ) : threads.length === 0 ? (
+              <EmptyState title="スレッドはまだありません" description="「新規スレッド」から共有掲示板に投稿できます。" />
             ) : (
               <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                {mail.map((m) => (
-                  <li key={m.id}>
+                {threads.map((t) => (
+                  <li key={t.id}>
                     <button
                       type="button"
-                      onClick={() => setSelectedMailId(m.id)}
+                      onClick={() => {
+                        setSelectedThreadId(t.id);
+                        void loadThreadDetail(t.id);
+                      }}
                       className={`w-full text-left px-4 py-3 transition-colors ${
-                        m.id === selectedMailId
+                        t.id === selectedThreadId
                           ? 'bg-slate-100 dark:bg-slate-800'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                       }`}
                     >
-                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{m.subject}</p>
-                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                        <EntityName id={m.sender_id} staticOnly /> ·{' '}
-                        <span className="font-mono tabular-nums">{formatDateTime(m.created_at)}</span>
+                      <div className="flex items-center gap-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {t.pinned && <Pin className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />}
+                        {t.locked && <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />}
+                        <span className="truncate">{t.title}</span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
+                        <EntityName id={t.creator_id} staticOnly />
+                        <span>·</span>
+                        <span className="font-mono tabular-nums">{t.post_count}件</span>
+                        <span>·</span>
+                        <span className="font-mono tabular-nums">{formatDateTime(t.updated_at)}</span>
                       </p>
                     </button>
                   </li>
@@ -449,126 +912,174 @@ export function CommsView() {
             )}
           </section>
 
-          <section className="lg:col-span-7 space-y-6">
-            {selectedMail && (
-              <article className="panel rounded-xl p-5 space-y-3">
-                <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">{selectedMail.subject}</h2>
-                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                    差出人: <EntityName id={selectedMail.sender_id} showKind /> ·{' '}
-                    <span className="font-mono tabular-nums">{formatDateTime(selectedMail.created_at)}</span>
-                  </p>
-                </div>
-                <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
-                  {selectedMail.body}
-                </p>
-                {selectedMail.attachment_ids && selectedMail.attachment_ids.length > 0 && (
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span>添付:</span>
-                    {selectedMail.attachment_ids.map((aid, idx) => (
-                      <span key={aid}>
-                        {idx > 0 ? '、' : ''}
-                        <EntityName id={aid} />
-                      </span>
-                    ))}
+          <section className="lg:col-span-7 panel rounded-xl overflow-hidden">
+            {!selectedThreadId || !threadDetail ? (
+              <EmptyState
+                title="スレッドを選択してください"
+                description="左の一覧からスレッドを開いて閲覧・返信・ピン留め・ロックができます。"
+              />
+            ) : (
+              <div>
+                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                      <MessageSquare className="w-4 h-4 text-slate-400 shrink-0" />
+                      <span>{threadDetail.thread.title}</span>
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      作成者: <EntityName id={threadDetail.thread.creator_id} /> ·{' '}
+                      <span className="font-mono tabular-nums">{formatDateTime(threadDetail.thread.created_at)}</span>
+                    </p>
                   </div>
-                )}
-              </article>
-            )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() =>
+                        void handleToggleThreadFlag(
+                          { ...threadDetail.thread, post_count: threadDetail.posts.length },
+                          'pinned',
+                        )
+                      }
+                    >
+                      <Pin className="w-3.5 h-3.5" />
+                      {threadDetail.thread.pinned ? 'ピン解除' : 'ピン留め'}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() =>
+                        void handleToggleThreadFlag(
+                          { ...threadDetail.thread, post_count: threadDetail.posts.length },
+                          'locked',
+                        )
+                      }
+                    >
+                      {threadDetail.thread.locked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                      {threadDetail.thread.locked ? 'ロック解除' : 'ロック'}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() =>
+                        setDeleteThreadTarget({ ...threadDetail.thread, post_count: threadDetail.posts.length })
+                      }
+                      aria-label="スレッドを削除"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                    </Button>
+                  </div>
+                </div>
 
-            <form onSubmit={(e) => void handleSendMail(e)} className="panel rounded-xl p-5 space-y-4">
-              <h2 className="text-sm font-semibold">新規メール送信</h2>
-              {principals.length > 0 && (
-                <div>
-                  <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">宛先を名前で選択</p>
-                  <div className="flex flex-wrap gap-2">
-                    {principals.map((p) => {
-                      const selectedIds = mailTo.split(',').map((s) => s.trim()).filter(Boolean);
-                      const checked = selectedIds.includes(p.id);
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          title={`ID: ${p.id}`}
-                          onClick={() => toggleRecipient(p.id)}
-                          className={`rounded-md border px-2.5 py-1 text-xs transition-colors ${
-                            checked
-                              ? 'border-blue-600 bg-blue-600 text-white'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          {p.name}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <Field label="宛先主体 ID（カンマ区切り）" htmlFor="mail-to">
-                    <input
-                      id="mail-to"
-                      type="text"
-                      value={mailTo}
-                      onChange={(e) => setMailTo(e.target.value)}
-                      placeholder="上の名前ボタンから選択、またはIDを入力"
-                      className={`${inputClass} font-mono`}
+                {threadLoading ? (
+                  <SkeletonRows rows={2} />
+                ) : (
+                  <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {threadDetail.posts.map((post) => (
+                      <li key={post.id} className="px-5 py-4 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                          <span className="font-medium text-slate-800 dark:text-slate-200">
+                            <EntityName id={post.author_id} showKind />
+                          </span>
+                          <span className="font-mono tabular-nums">{formatDateTime(post.created_at)}</span>
+                        </div>
+                        <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+                          {post.body}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <form onSubmit={(e) => void handleReplyPost(e)} className="p-5 border-t border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/50 dark:bg-slate-900/30">
+                  <Field label="返信を投稿（管理者はロック中でも投稿可）" htmlFor="board-reply-body">
+                    <textarea
+                      id="board-reply-body"
+                      rows={3}
+                      value={replyBody}
+                      onChange={(e) => setReplyBody(e.target.value)}
+                      className={textareaClass}
+                      placeholder="返信内容を入力..."
                       required
                     />
                   </Field>
-                </div>
-                <Field label="緊急度" htmlFor="mail-urgency">
-                  <select id="mail-urgency" value={mailUrgency} onChange={(e) => setMailUrgency(e.target.value as Urgency)} className={inputClass}>
-                    {URGENCY_OPTIONS.map((u) => (
-                      <option key={u} value={u}>
-                        {u}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
-              </div>
-              <Field label="件名" htmlFor="mail-subject">
-                <input id="mail-subject" type="text" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} className={inputClass} required />
-              </Field>
-              <Field label="本文" htmlFor="mail-body">
-                <textarea id="mail-body" rows={4} value={mailBody} onChange={(e) => setMailBody(e.target.value)} className={textareaClass} required />
-              </Field>
-              {sharedFiles.length > 0 && (
-                <div>
-                  <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">共有ファイルを添付</p>
-                  <div className="flex flex-wrap gap-3">
-                    {sharedFiles.map((f) => {
-                      const checked = mailAttachments.includes(f.id);
-                      return (
-                        <label key={f.id} className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) =>
-                              setMailAttachments((prev) =>
-                                e.target.checked ? [...prev, f.id] : prev.filter((x) => x !== f.id),
-                              )
-                            }
-                          />
-                          <span>{f.name}</span>
-                        </label>
-                      );
-                    })}
+                  <div className="flex justify-end">
+                    <Button type="submit" size="sm" variant="primary">
+                      <Send className="w-3.5 h-3.5" />
+                      返信する
+                    </Button>
                   </div>
-                </div>
-              )}
-              <div className="flex justify-end">
-                <Button type="submit" variant="primary">
-                  <Send className="w-4 h-4" />
-                  送信
-                </Button>
+                </form>
               </div>
-            </form>
+            )}
           </section>
-          </div>
         </div>
       )}
+
+      {tab === 'activity' && (
+        <div className="panel rounded-xl overflow-hidden">
+          {loading ? (
+            <SkeletonRows rows={4} />
+          ) : activityEntries.length === 0 ? (
+            <EmptyState
+              title="該当する監査アクティビティはありません"
+              description="全主体の呼び出し・メール・掲示板・ファイル・承認イベントが記録されるとここに表示されます。"
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
+                    <th className="px-5 py-3 font-medium">時刻</th>
+                    <th className="px-4 py-3 font-medium">主体</th>
+                    <th className="px-4 py-3 font-medium">操作</th>
+                    <th className="px-4 py-3 font-medium">対象</th>
+                    <th className="px-4 py-3 font-medium">結果</th>
+                    <th className="px-5 py-3 font-medium">詳細</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {activityEntries.map((e) => (
+                    <tr key={e.seq} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatDateTime(e.at)}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <EntityName id={e.actor_id} />
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                        {e.action}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        {e.target ? <EntityName id={e.target} /> : '—'}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <StatusText tone={e.allowed ? 'ok' : 'error'}>
+                          {e.allowed ? '許可' : '拒否/要承認'}
+                        </StatusText>
+                      </td>
+                      <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-400 max-w-sm truncate" title={e.detail || ''}>
+                        {e.detail || '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(deleteThreadTarget)}
+        title="スレッドを削除しますか？"
+        description={`「${deleteThreadTarget?.title ?? ''}」とその投稿をすべて削除します。`}
+        confirmLabel="削除する"
+        danger
+        busy={deletingThread}
+        onConfirm={() => void handleConfirmDeleteThread()}
+        onCancel={() => setDeleteThreadTarget(null)}
+      />
     </div>
   );
 }

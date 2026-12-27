@@ -27,14 +27,25 @@ import {
   deleteKeyProfile,
   getAutoLockSec,
   getLastProfileId,
+  getLockedWipeSec,
+  getMaxSessionAuthSec,
   getThemePreference,
   listKeyProfiles,
   saveKeyProfile,
   setAutoLockSec as persistAutoLockSec,
   setLastProfileId,
+  setLockedWipeSec as persistLockedWipeSec,
+  setMaxSessionAuthSec as persistMaxSessionAuthSec,
   setThemePreference as persistThemePreference,
 } from '../lib/keystore';
-import { classifyApiError, mergeGlobalAllowGrants, normalizeHubUrl } from '../lib/rules';
+import {
+  classifyApiError,
+  computeLockDecision,
+  isApprovalPending,
+  mergeGlobalAllowGrants,
+  normalizeHubUrl,
+  type LockReason,
+} from '../lib/rules';
 import { SandboxHubClient } from '../lib/sandbox';
 
 export interface EntityInfo {
@@ -72,11 +83,20 @@ interface HubContextValue {
   activeProfile: KeyProfile | null;
   client: HubClientAdapter | null;
   isAuthenticated: boolean;
+  isLocked: boolean;
+  lockReason: LockReason | null;
   isSandbox: boolean;
   sessionExpiresAt: string | null;
   reauthValidUntil: string | null;
   autoLockSec: number;
   setAutoLockSec: (sec: number) => void;
+  maxSessionAuthSec: number;
+  setMaxSessionAuthSec: (sec: number) => void;
+  lockedWipeSec: number;
+  setLockedWipeSec: (sec: number) => void;
+  idleLockLeftSec: number;
+  maxAuthLeftSec: number;
+  lockedWipeLeftSec: number;
 
   // Auth operations
   unlockAndLogin: (profileId: string, passphrase: string) => Promise<void>;
@@ -98,7 +118,9 @@ interface HubContextValue {
     draft: KeyProfile;
   }) => Promise<{ completed: boolean; profile?: KeyProfile }>;
   enterSandbox: () => void;
-  lockSession: (opts?: { callLogout?: boolean; silent?: boolean }) => Promise<void>;
+  lockScreen: (reason?: LockReason) => void;
+  unlockScreen: (passphrase?: string) => Promise<void>;
+  lockSession: (opts?: { callLogout?: boolean; silent?: boolean; reasonText?: string }) => Promise<void>;
   triggerReauthModal: (reason?: string) => Promise<boolean>;
   confirmReauth: (passphrase?: string) => Promise<void>;
   cancelReauth: () => void;
@@ -152,6 +174,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<ThemePreference>(getThemePreference);
   const [resolvedDark, setResolvedDark] = useState<boolean>(() => resolveDarkMode(getThemePreference()));
   const [autoLockSec, setAutoLockSecState] = useState<number>(getAutoLockSec);
+  const [maxSessionAuthSec, setMaxSessionAuthSecState] = useState<number>(getMaxSessionAuthSec);
+  const [lockedWipeSec, setLockedWipeSecState] = useState<number>(getLockedWipeSec);
 
   const [profiles, setProfiles] = useState<KeyProfile[]>([]);
   const [profilesLoaded, setProfilesLoaded] = useState(false);
@@ -159,6 +183,12 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const [client, setClient] = useState<HubClientAdapter | null>(null);
   const [sessionExpiresAt, setSessionExpiresAt] = useState<string | null>(null);
   const [reauthValidUntil, setReauthValidUntil] = useState<string | null>(null);
+
+  const [isLocked, setIsLocked] = useState(false);
+  const [lockReason, setLockReason] = useState<LockReason | null>(null);
+  const [idleLockLeftSec, setIdleLockLeftSec] = useState(autoLockSec);
+  const [maxAuthLeftSec, setMaxAuthLeftSec] = useState(maxSessionAuthSec);
+  const [lockedWipeLeftSec, setLockedWipeLeftSec] = useState(lockedWipeSec);
 
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [activeStopsCount, setActiveStopsCount] = useState(0);
@@ -173,8 +203,11 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const clientRef = useRef<HubClientAdapter | null>(null);
   const activeProfileRef = useRef<KeyProfile | null>(null);
   const reauthResolverRef = useRef<((ok: boolean) => void) | null>(null);
+  const silentReauthPromiseRef = useRef<Promise<boolean> | null>(null);
   const returnAfterAuthRef = useRef<string | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
+  const lastAuthAtRef = useRef<number>(Date.now());
+  const lockedAtRef = useRef<number | null>(null);
 
   clientRef.current = client;
   activeProfileRef.current = activeProfile;
@@ -234,9 +267,21 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setAutoLockSec = useCallback((sec: number) => {
-    const clamped = Math.max(60, Math.min(3600, Math.floor(sec)));
+    const clamped = Math.max(30, Math.min(3600, Math.floor(sec)));
     setAutoLockSecState(clamped);
     persistAutoLockSec(clamped);
+  }, []);
+
+  const setMaxSessionAuthSec = useCallback((sec: number) => {
+    const clamped = Math.max(60, Math.min(7200, Math.floor(sec)));
+    setMaxSessionAuthSecState(clamped);
+    persistMaxSessionAuthSec(clamped);
+  }, []);
+
+  const setLockedWipeSec = useCallback((sec: number) => {
+    const clamped = Math.max(15, Math.min(600, Math.floor(sec)));
+    setLockedWipeSecState(clamped);
+    persistLockedWipeSec(clamped);
   }, []);
 
   // History API routing
@@ -282,7 +327,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     if (!c) return;
     try {
       const [approvals, stops] = await Promise.all([c.listApprovals(), c.listStops()]);
-      setPendingApprovalsCount(approvals.filter((a) => a.state === 'pending').length);
+      setPendingApprovalsCount(approvals.filter((a) => isApprovalPending(a)).length);
       setActiveStopsCount(stops.length);
     } catch {
       // silent background badge refresh
@@ -400,7 +445,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(timer);
   }, [client, refreshBadges, refreshDirectory]);
 
-  // Reauth promise modal flow
+  // Reauth promise modal flow (manual or post-lock)
   const triggerReauthModal = useCallback((reason?: string) => {
     if (reauthResolverRef.current) {
       return Promise.resolve(false);
@@ -410,6 +455,33 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       reauthResolverRef.current = resolve;
     });
   }, []);
+
+  // Silent Hub reauth while user is actively unlocked inside the 30-min window
+  const runSilentHubReauth = useCallback(async (): Promise<boolean> => {
+    const c = clientRef.current;
+    if (!c || lockedAtRef.current !== null || !unlockedKeysRef.current) {
+      return triggerReauthModal('本人確認の有効期限が切れました。パスフレーズで再認証してください。');
+    }
+    if (Date.now() - lastAuthAtRef.current >= maxSessionAuthSec * 1000) {
+      return false;
+    }
+    if (silentReauthPromiseRef.current) {
+      return silentReauthPromiseRef.current;
+    }
+    const task = (async () => {
+      try {
+        const res = await c.reauth();
+        setReauthValidUntil(res.valid_until);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        silentReauthPromiseRef.current = null;
+      }
+    })();
+    silentReauthPromiseRef.current = task;
+    return task;
+  }, [maxSessionAuthSec, triggerReauthModal]);
 
   const confirmReauth = useCallback(
     async (passphrase?: string) => {
@@ -423,6 +495,11 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         await decryptKeyProfile(prof, passphrase);
       }
       const res = await c.reauth();
+      const now = Date.now();
+      lastAuthAtRef.current = now;
+      lastActivityRef.current = now;
+      setMaxAuthLeftSec(maxSessionAuthSec);
+      setIdleLockLeftSec(autoLockSec);
       setReauthValidUntil(res.valid_until);
       setPendingReauth({ open: false });
       const resolve = reauthResolverRef.current;
@@ -430,7 +507,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       resolve?.(true);
       pushToast({ tone: 'success', title: '本人確認を更新しました' });
     },
-    [pushToast],
+    [autoLockSec, maxSessionAuthSec, pushToast],
   );
 
   const cancelReauth = useCallback(() => {
@@ -440,8 +517,22 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     resolve?.(false);
   }, []);
 
+  const lockScreen = useCallback(
+    (reason: LockReason = 'manual') => {
+      if (!clientRef.current || lockedAtRef.current !== null) return;
+      lockedAtRef.current = Date.now();
+      setIsLocked(true);
+      setLockReason(reason);
+      setLockedWipeLeftSec(lockedWipeSec);
+      setPendingReauth({ open: false });
+      reauthResolverRef.current?.(false);
+      reauthResolverRef.current = null;
+    },
+    [lockedWipeSec],
+  );
+
   const lockSession = useCallback(
-    async (opts?: { callLogout?: boolean; silent?: boolean }) => {
+    async (opts?: { callLogout?: boolean; silent?: boolean; reasonText?: string }) => {
       const c = clientRef.current;
       if (opts?.callLogout && c && !c.isSandbox) {
         try {
@@ -451,6 +542,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         }
       }
       unlockedKeysRef.current = null;
+      lockedAtRef.current = null;
+      setIsLocked(false);
+      setLockReason(null);
       setClient(null);
       setActiveProfile(null);
       setSessionExpiresAt(null);
@@ -458,33 +552,96 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setPendingReauth({ open: false });
       reauthResolverRef.current?.(false);
       reauthResolverRef.current = null;
+      silentReauthPromiseRef.current = null;
       if (!opts?.silent) {
-        pushToast({ tone: 'info', title: 'セッションをロックしました', detail: 'メモリ上の鍵とトークンを消去しました。' });
+        pushToast({
+          tone: 'info',
+          title: 'セッションを終了しました',
+          detail: opts?.reasonText || 'メモリ上の鍵とトークンを消去しました。',
+        });
       }
     },
     [pushToast],
   );
 
-  // Idle auto-lock timer
+  const unlockScreen = useCallback(
+    async (passphrase?: string) => {
+      const c = clientRef.current;
+      const prof = activeProfileRef.current;
+      if (!c) return;
+      if (!c.isSandbox && prof) {
+        if (!passphrase) {
+          throw new Error('ロック解除のためパスフレーズを入力してください。');
+        }
+        await decryptKeyProfile(prof, passphrase);
+      }
+      try {
+        const res = await c.reauth();
+        setReauthValidUntil(res.valid_until);
+      } catch {
+        // Hub reauth failure should not block local unlock if session token is still valid;
+        // next protected call will re-attempt silent reauth.
+      }
+      const now = Date.now();
+      lockedAtRef.current = null;
+      lastActivityRef.current = now;
+      lastAuthAtRef.current = now;
+      setIsLocked(false);
+      setLockReason(null);
+      setIdleLockLeftSec(autoLockSec);
+      setMaxAuthLeftSec(maxSessionAuthSec);
+      setLockedWipeLeftSec(lockedWipeSec);
+    },
+    [autoLockSec, lockedWipeSec, maxSessionAuthSec],
+  );
+
+  // 2-min idle lock / 30-min active max lock / 1-min locked wipe state machine
   useEffect(() => {
     if (!client) return;
-    lastActivityRef.current = Date.now();
+    const nowInit = Date.now();
+    if (lockedAtRef.current === null) {
+      lastActivityRef.current = nowInit;
+    }
     const bump = () => {
+      if (lockedAtRef.current !== null) return;
       lastActivityRef.current = Date.now();
     };
     window.addEventListener('pointerdown', bump, { passive: true });
     window.addEventListener('keydown', bump, { passive: true });
+    window.addEventListener('scroll', bump, { passive: true, capture: true });
+
     const interval = window.setInterval(() => {
-      if (Date.now() - lastActivityRef.current > autoLockSec * 1000) {
-        void lockSession({ callLogout: false, silent: false });
+      const status = computeLockDecision({
+        nowMs: Date.now(),
+        lastActivityMs: lastActivityRef.current,
+        lastAuthMs: lastAuthAtRef.current,
+        lockedAtMs: lockedAtRef.current,
+        idleLockSec: autoLockSec,
+        maxSessionAuthSec,
+        lockedWipeSec,
+      });
+      setIdleLockLeftSec(status.idleLeftSec);
+      setMaxAuthLeftSec(status.maxAuthLeftSec);
+      setLockedWipeLeftSec(status.wipeLeftSec);
+
+      if (status.shouldWipe) {
+        void lockSession({
+          callLogout: true,
+          silent: false,
+          reasonText: `ロック後 ${Math.round(lockedWipeSec)} 秒経過したため、メモリ上の鍵とトークンを消去しました。`,
+        });
+      } else if (status.shouldLock && lockedAtRef.current === null) {
+        lockScreen(status.reason ?? 'idle');
       }
-    }, 15_000);
+    }, 1000);
+
     return () => {
       window.removeEventListener('pointerdown', bump);
       window.removeEventListener('keydown', bump);
+      window.removeEventListener('scroll', bump, true);
       window.clearInterval(interval);
     };
-  }, [client, autoLockSec, lockSession]);
+  }, [client, autoLockSec, maxSessionAuthSec, lockedWipeSec, lockScreen, lockSession]);
 
   const finishAuthRedirect = useCallback(() => {
     const ret = returnAfterAuthRef.current;
@@ -499,21 +656,31 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const attachLiveClient = useCallback(
     (profile: KeyProfile, keys: UnlockedKeyMaterial, token: string, expiresAt: string) => {
       unlockedKeysRef.current = keys;
+      const now = Date.now();
+      lastActivityRef.current = now;
+      lastAuthAtRef.current = now;
+      lockedAtRef.current = null;
+      setIsLocked(false);
+      setLockReason(null);
+      setIdleLockLeftSec(autoLockSec);
+      setMaxAuthLeftSec(maxSessionAuthSec);
+      setLockedWipeLeftSec(lockedWipeSec);
+
       const api = new McpHubApiClient({
         hubUrl: profile.hubUrl,
         clientId: profile.clientId,
         keys,
         token,
-        onReauthRequired: () => triggerReauthModal('本人確認の有効期限が切れました。パスフレーズで再認証してください。'),
+        onReauthRequired: () => runSilentHubReauth(),
       });
       setActiveProfile(profile);
       setClient(api);
       setSessionExpiresAt(expiresAt);
-      setReauthValidUntil(new Date(Date.now() + 5 * 60_000).toISOString());
+      setReauthValidUntil(new Date(now + 5 * 60_000).toISOString());
       setLastProfileId(profile.id);
       finishAuthRedirect();
     },
-    [finishAuthRedirect, triggerReauthModal],
+    [autoLockSec, finishAuthRedirect, lockedWipeSec, maxSessionAuthSec, runSilentHubReauth],
   );
 
   const unlockAndLogin = useCallback(
@@ -603,17 +770,26 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
 
   const enterSandbox = useCallback(() => {
     const sandbox = new SandboxHubClient();
+    const now = Date.now();
+    lastActivityRef.current = now;
+    lastAuthAtRef.current = now;
+    lockedAtRef.current = null;
+    setIsLocked(false);
+    setLockReason(null);
+    setIdleLockLeftSec(autoLockSec);
+    setMaxAuthLeftSec(maxSessionAuthSec);
+    setLockedWipeLeftSec(lockedWipeSec);
     setActiveProfile(null);
     setClient(sandbox);
-    setSessionExpiresAt(new Date(Date.now() + 12 * 3600_000).toISOString());
-    setReauthValidUntil(new Date(Date.now() + 5 * 60_000).toISOString());
+    setSessionExpiresAt(new Date(now + 12 * 3600_000).toISOString());
+    setReauthValidUntil(new Date(now + 5 * 60_000).toISOString());
     finishAuthRedirect();
     pushToast({
       tone: 'info',
       title: 'ローカル体験モードで開きました',
       detail: '実 Hub には接続していないプレビュー状態（サンプルデータ）です。',
     });
-  }, [finishAuthRedirect, pushToast]);
+  }, [autoLockSec, finishAuthRedirect, lockedWipeSec, maxSessionAuthSec, pushToast]);
 
   const removeProfile = useCallback(
     async (id: string) => {
@@ -677,16 +853,27 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       activeProfile,
       client,
       isAuthenticated: Boolean(client),
+      isLocked,
+      lockReason,
       isSandbox: Boolean(client?.isSandbox),
       sessionExpiresAt,
       reauthValidUntil,
       autoLockSec,
       setAutoLockSec,
+      maxSessionAuthSec,
+      setMaxSessionAuthSec,
+      lockedWipeSec,
+      setLockedWipeSec,
+      idleLockLeftSec,
+      maxAuthLeftSec,
+      lockedWipeLeftSec,
       unlockAndLogin,
       registerBootstrap,
       beginPairing,
       checkPairing,
       enterSandbox,
+      lockScreen,
+      unlockScreen,
       lockSession,
       triggerReauthModal,
       confirmReauth,
@@ -722,15 +909,26 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       profilesLoaded,
       activeProfile,
       client,
+      isLocked,
+      lockReason,
       sessionExpiresAt,
       reauthValidUntil,
       autoLockSec,
       setAutoLockSec,
+      maxSessionAuthSec,
+      setMaxSessionAuthSec,
+      lockedWipeSec,
+      setLockedWipeSec,
+      idleLockLeftSec,
+      maxAuthLeftSec,
+      lockedWipeLeftSec,
       unlockAndLogin,
       registerBootstrap,
       beginPairing,
       checkPairing,
       enterSandbox,
+      lockScreen,
+      unlockScreen,
       lockSession,
       triggerReauthModal,
       confirmReauth,

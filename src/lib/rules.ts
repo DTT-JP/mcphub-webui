@@ -399,8 +399,14 @@ export function classifyApiError(err: ApiErrorPayload): {
       };
     case 'signature_required':
       return {
-        title: '署名検証に失敗しました',
-        guidance: '端末時刻のズレやチャレンジ失効、登録済み鍵の不一致を確認してください。',
+        title: 'Hub 側の署名拒否 (401)',
+        guidance: 'チャレンジ期限切れ・鍵の不一致・端末失効・端末時刻ズレを確認してください。',
+        tone: 'error',
+      };
+    case 'unauthorized':
+      return {
+        title: 'Hub 側のトークン拒否 (401)',
+        guidance: 'セッション期限切れまたは失効の可能性があります。再ログインしてください。',
         tone: 'error',
       };
     case 'stale_capture':
@@ -436,7 +442,7 @@ export function classifyApiError(err: ApiErrorPayload): {
     case 'forbidden':
       return {
         title: '権限が不足しています',
-        guidance: 'mcphub v0.1.5 ではオーナー（admin）にも明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
+        guidance: 'mcphub v0.1.6 でもオーナー（admin）に /api/v1/* の明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
         tone: 'error',
       };
     case 'device_offline':
@@ -606,3 +612,169 @@ export function buildWindowTextInputPayload(input: {
   }
   return base;
 }
+
+/**
+ * mcphub GET /api/admin/approvals queries WHERE state='pending' and omits `state` from JSON.
+ * Treating undefined/empty as pending fixes badges, lists, and allow/deny buttons on live Hubs.
+ */
+export function isApprovalPending(item: { state?: string | null }): boolean {
+  const s = (item.state ?? '').trim();
+  return s === '' || s === 'pending';
+}
+
+export function filterAuditByPrefixes<T extends { action: string }>(
+  entries: readonly T[],
+  prefixes: readonly string[],
+): T[] {
+  return entries.filter((e) => prefixes.some((p) => e.action.startsWith(p)));
+}
+
+export interface LatestAuditResult<T extends { seq: number }> {
+  items: T[];
+  nextAfter: number;
+  pagesLoaded: number;
+  hitCap: boolean;
+}
+
+/**
+ * mcphub GET /api/admin/audit?after=N returns ascending pages of ~200 rows.
+ * Drain pages up to maxPages and return descending (newest-first) unique rows.
+ */
+export async function fetchAllLatestAudit<T extends { seq: number }>(
+  fetchPage: (after: number) => Promise<{ items: T[]; next_after: number }>,
+  opts?: { startAfter?: number; maxPages?: number },
+): Promise<LatestAuditResult<T>> {
+  const maxPages = opts?.maxPages ?? 50;
+  let cursor = opts?.startAfter ?? 0;
+  let pagesLoaded = 0;
+  let hitCap = false;
+  const bySeq = new Map<number, T>();
+
+  while (pagesLoaded < maxPages) {
+    const res = await fetchPage(cursor);
+    pagesLoaded += 1;
+    const rows = res.items ?? [];
+    for (const row of rows) {
+      bySeq.set(row.seq, row);
+    }
+    const maxRowSeq = rows.reduce((m, r) => (r.seq > m ? r.seq : m), cursor);
+    const nextCursor = Math.max(res.next_after ?? cursor, maxRowSeq);
+    if (rows.length === 0 || nextCursor <= cursor) {
+      cursor = nextCursor;
+      break;
+    }
+    cursor = nextCursor;
+    if (pagesLoaded >= maxPages) {
+      hitCap = true;
+    }
+  }
+
+  const items = Array.from(bySeq.values()).sort((a, b) => b.seq - a.seq);
+  return { items, nextAfter: cursor, pagesLoaded, hitCap };
+}
+
+export type FilePreviewKind = 'image' | 'pdf' | 'text' | 'binary';
+
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg']);
+const TEXT_EXTS = new Set([
+  'txt', 'md', 'markdown', 'json', 'jsonl', 'csv', 'tsv', 'log', 'yaml', 'yml', 'toml',
+  'ini', 'conf', 'cfg', 'env', 'xml', 'html', 'htm', 'css', 'scss', 'js', 'jsx', 'ts',
+  'tsx', 'mjs', 'cjs', 'py', 'go', 'rs', 'sh', 'bash', 'ps1', 'bat', 'cmd', 'sql',
+  'c', 'cc', 'cpp', 'h', 'hpp', 'java', 'kt', 'swift', 'rb', 'php', 'dockerfile', 'gitignore',
+]);
+
+export function detectFilePreviewKind(name: string, contentType?: string): FilePreviewKind {
+  const ct = (contentType ?? '').split(';')[0].trim().toLowerCase();
+  const cleanName = name.trim().toLowerCase();
+  const baseName = cleanName.split(/[/\\]/).pop() ?? cleanName;
+  const dot = baseName.lastIndexOf('.');
+  const ext = dot >= 0 ? baseName.slice(dot + 1) : '';
+
+  if (ct.startsWith('image/') || IMAGE_EXTS.has(ext)) return 'image';
+  if (ct === 'application/pdf' || ext === 'pdf') return 'pdf';
+  if (
+    ct.startsWith('text/') ||
+    ct === 'application/json' ||
+    ct === 'application/xml' ||
+    ct === 'application/javascript' ||
+    ct === 'application/x-yaml' ||
+    ct === 'application/toml' ||
+    TEXT_EXTS.has(ext) ||
+    baseName === 'readme' ||
+    baseName === 'dockerfile' ||
+    baseName === 'makefile'
+  ) {
+    return 'text';
+  }
+  return 'binary';
+}
+
+export type LockReason = 'idle' | 'max_age' | 'manual';
+
+export interface LockTimerDecision {
+  shouldLock: boolean;
+  reason?: LockReason;
+  shouldWipe: boolean;
+  idleLeftSec: number;
+  maxAuthLeftSec: number;
+  wipeLeftSec: number;
+}
+
+export function computeLockDecision(input: {
+  nowMs: number;
+  lastActivityMs: number;
+  lastAuthMs: number;
+  lockedAtMs: number | null;
+  idleLockSec: number;
+  maxSessionAuthSec: number;
+  lockedWipeSec: number;
+}): LockTimerDecision {
+  const idleLeftSec = Math.max(0, Math.ceil((input.idleLockSec * 1000 - (input.nowMs - input.lastActivityMs)) / 1000));
+  const maxAuthLeftSec = Math.max(
+    0,
+    Math.ceil((input.maxSessionAuthSec * 1000 - (input.nowMs - input.lastAuthMs)) / 1000),
+  );
+
+  if (input.lockedAtMs !== null) {
+    const wipeLeftSec = Math.max(
+      0,
+      Math.ceil((input.lockedWipeSec * 1000 - (input.nowMs - input.lockedAtMs)) / 1000),
+    );
+    return {
+      shouldLock: true,
+      shouldWipe: input.nowMs - input.lockedAtMs >= input.lockedWipeSec * 1000,
+      idleLeftSec: 0,
+      maxAuthLeftSec,
+      wipeLeftSec,
+    };
+  }
+
+  if (input.nowMs - input.lastAuthMs >= input.maxSessionAuthSec * 1000) {
+    return {
+      shouldLock: true,
+      reason: 'max_age',
+      shouldWipe: false,
+      idleLeftSec,
+      maxAuthLeftSec: 0,
+      wipeLeftSec: input.lockedWipeSec,
+    };
+  }
+  if (input.nowMs - input.lastActivityMs >= input.idleLockSec * 1000) {
+    return {
+      shouldLock: true,
+      reason: 'idle',
+      shouldWipe: false,
+      idleLeftSec: 0,
+      maxAuthLeftSec,
+      wipeLeftSec: input.lockedWipeSec,
+    };
+  }
+  return {
+    shouldLock: false,
+    shouldWipe: false,
+    idleLeftSec,
+    maxAuthLeftSec,
+    wipeLeftSec: input.lockedWipeSec,
+  };
+}
+

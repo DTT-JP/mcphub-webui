@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { RefreshCw, ShieldBan } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatDateTime } from '../lib/rules';
-import type { ApprovalItem } from '../types/mcphub';
+import { fetchAllLatestAudit, filterAuditByPrefixes, formatDateTime, isApprovalPending } from '../lib/rules';
+import type { ApprovalItem, AuditEntry } from '../types/mcphub';
+import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
 import {
   Button,
@@ -15,22 +16,34 @@ import {
 } from '../components/ui';
 
 export function ApprovalsView() {
-  const { client, refreshBadges, pushToast, handleError } = useHub();
+  const { client, refreshBadges, refreshDirectory, pushToast, handleError } = useHub();
   const [items, setItems] = useState<ApprovalItem[]>([]);
-  const [filter, setFilter] = useState<'pending' | 'all'>('pending');
+  const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [filter, setFilter] = useState<'pending' | 'all' | 'history'>('pending');
   const [ttlChoice, setTtlChoice] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [stopTarget, setStopTarget] = useState<ApprovalItem | null>(null);
+  const [stopping, setStopping] = useState(false);
 
   const load = async () => {
     if (!client) return;
     setLoading(true);
     setError(null);
     try {
-      const list = await client.listApprovals();
+      const [list, auditRes] = await Promise.all([
+        client.listApprovals(),
+        fetchAllLatestAudit((after) => client.listAudit(after)).catch(() => ({
+          items: [] as AuditEntry[],
+          nextAfter: 0,
+          pagesLoaded: 0,
+          hitCap: false,
+        })),
+      ]);
       setItems(list);
-      await refreshBadges();
+      setAuditEntries(filterAuditByPrefixes(auditRes.items, ['approval.']));
+      await Promise.all([refreshBadges(), refreshDirectory()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : '承認待ち一覧の取得に失敗しました。');
     } finally {
@@ -62,14 +75,40 @@ export function ApprovalsView() {
     }
   };
 
-  const pendingCount = items.filter((i) => i.state === 'pending').length;
-  const visible = filter === 'pending' ? items.filter((i) => i.state === 'pending') : items;
+  const handleConfirmStopRequester = async () => {
+    if (!client || !stopTarget) return;
+    setStopping(true);
+    try {
+      await client.addStop({
+        scope: 'principal',
+        target: stopTarget.requester_id,
+        reason: `承認待ち ${stopTarget.id} からの緊急停止`,
+      });
+      pushToast({
+        tone: 'info',
+        title: '依頼元を緊急停止しました',
+        detail: stopTarget.requester_id,
+      });
+      setStopTarget(null);
+      await load();
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const pendingCount = useMemo(() => items.filter((i) => isApprovalPending(i)).length, [items]);
+  const visible = useMemo(
+    () => (filter === 'pending' ? items.filter((i) => isApprovalPending(i)) : items),
+    [filter, items],
+  );
 
   return (
     <div>
       <PageHeader
         title="承認待ち"
-        description="承認必須の操作（cmd.admin・file.delete など）に対し、今回だけ許可・期限付き許可・拒否を実行します。"
+        description="全主体の承認必須リクエスト（cmd.admin・file.delete など）の許可・拒否・依頼元停止、および承認履歴を確認します。"
         actions={
           <Button variant="secondary" onClick={() => void load()} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -85,7 +124,8 @@ export function ApprovalsView() {
           onChange={setFilter}
           options={[
             { value: 'pending', label: '待機中', count: pendingCount },
-            { value: 'all', label: 'すべて', count: items.length },
+            { value: 'all', label: '取得済み一覧', count: items.length },
+            { value: 'history', label: '履歴（全主体・監査）', count: auditEntries.length },
           ]}
         />
       </div>
@@ -96,108 +136,182 @@ export function ApprovalsView() {
         </div>
       )}
 
-      <div className="panel rounded-xl overflow-hidden">
-        {loading ? (
-          <SkeletonRows rows={4} />
-        ) : visible.length === 0 ? (
-          <EmptyState
-            title="該当する承認リクエストはありません"
-            description="承認が必要な操作が AI またはエージェントから届くとここに表示されます。"
-          />
-        ) : (
-          <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-            {visible.map((item) => {
-              const isPending = item.state === 'pending';
-              const tone =
-                item.state === 'allowed' ? 'ok' : item.state === 'denied' ? 'error' : 'warn';
-              const label =
-                item.state === 'allowed' ? '許可済' : item.state === 'denied' ? '拒否済' : '承認待ち';
-              return (
-                <li key={item.id} className="p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      <StatusText tone={tone}>{label}</StatusText>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono">{item.id}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono">{item.permissions.join(', ')}</span>
+      {filter === 'history' ? (
+        <div className="panel rounded-xl overflow-hidden">
+          {loading ? (
+            <SkeletonRows rows={4} />
+          ) : auditEntries.length === 0 ? (
+            <EmptyState
+              title="承認に関する監査履歴はありません"
+              description="全主体の approval.request / approval.allow / approval.deny がここに表示されます。"
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
+                    <th className="px-5 py-3 font-medium">時刻</th>
+                    <th className="px-4 py-3 font-medium">操作</th>
+                    <th className="px-4 py-3 font-medium">実行者 / 依頼元</th>
+                    <th className="px-4 py-3 font-medium">対象</th>
+                    <th className="px-4 py-3 font-medium">詳細</th>
+                    <th className="px-5 py-3 font-medium text-right">結果</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {auditEntries.map((row) => (
+                    <tr key={row.seq} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatDateTime(row.at)}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {row.action}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <EntityName id={row.actor_id} />
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <EntityName id={row.target} />
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400 break-all">
+                        {row.detail || '—'}
+                      </td>
+                      <td className="px-5 py-3 text-right whitespace-nowrap">
+                        <StatusText tone={row.allowed ? 'ok' : 'error'}>
+                          {row.allowed ? '許可' : '拒否'}
+                        </StatusText>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="panel rounded-xl overflow-hidden">
+          {loading ? (
+            <SkeletonRows rows={4} />
+          ) : visible.length === 0 ? (
+            <EmptyState
+              title="該当する承認リクエストはありません"
+              description="全主体からの承認必須リクエストがここに表示されます。過去の許可・拒否は「履歴（全主体・監査）」タブで確認できます。"
+            />
+          ) : (
+            <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+              {visible.map((item) => {
+                const isPending = isApprovalPending(item);
+                const tone =
+                  item.state === 'allowed' ? 'ok' : item.state === 'denied' ? 'error' : 'warn';
+                const label =
+                  item.state === 'allowed' ? '許可済' : item.state === 'denied' ? '拒否済' : '承認待ち';
+                return (
+                  <li key={item.id} className="p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                        <StatusText tone={tone}>{label}</StatusText>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono">{item.id}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono">{item.permissions.join(', ')}</span>
+                      </div>
+                      <p className="text-sm font-medium text-slate-900 dark:text-slate-100 break-words">
+                        {item.summary}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span>
+                          依頼元: <EntityName id={item.requester_id} />
+                        </span>
+                        {item.device_id && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              PC: <EntityName id={item.device_id} />
+                            </span>
+                          </>
+                        )}
+                        {item.file_id && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              ファイル: <EntityName id={item.file_id} />
+                            </span>
+                          </>
+                        )}
+                        {item.path && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono">パス: {item.path}</span>
+                          </>
+                        )}
+                        {item.expires_at && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">期限: {formatDateTime(item.expires_at)}</span>
+                          </>
+                        )}
+                      </p>
                     </div>
-                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100 break-words">
-                      {item.summary}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                      <span>
-                        依頼元: <EntityName id={item.requester_id} />
-                      </span>
-                      {item.device_id && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            PC: <EntityName id={item.device_id} />
-                          </span>
-                        </>
-                      )}
-                      {item.file_id && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>
-                            ファイル: <EntityName id={item.file_id} />
-                          </span>
-                        </>
-                      )}
-                      {item.path && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">パス: {item.path}</span>
-                        </>
-                      )}
-                      {item.expires_at && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">期限: {formatDateTime(item.expires_at)}</span>
-                        </>
-                      )}
-                    </p>
-                  </div>
 
-                  {isPending && (
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <select
-                        aria-label={`${item.id} の許可期間`}
-                        value={ttlChoice[item.id] ?? '0'}
-                        onChange={(e) => setTtlChoice((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                        className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] min-w-[140px] shrink-0"
-                      >
-                        <option value="0">今回だけ許可</option>
-                        <option value="300">5分間有効</option>
-                        <option value="1800">30分間有効</option>
-                        <option value="3600">1時間有効</option>
-                        <option value="86400">24時間有効</option>
-                      </select>
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        disabled={busyId === item.id}
-                        onClick={() => void decide(item.id, 'deny')}
-                      >
-                        拒否
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        disabled={busyId === item.id}
-                        onClick={() => void decide(item.id, 'allow')}
-                      >
-                        許可
-                      </Button>
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </div>
+                    {isPending && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <select
+                          aria-label={`${item.id} の許可期間`}
+                          value={ttlChoice[item.id] ?? '0'}
+                          onChange={(e) => setTtlChoice((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] min-w-[140px] shrink-0"
+                        >
+                          <option value="0">今回だけ許可</option>
+                          <option value="300">5分間有効</option>
+                          <option value="1800">30分間有効</option>
+                          <option value="3600">1時間有効</option>
+                          <option value="86400">24時間有効</option>
+                        </select>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busyId === item.id}
+                          onClick={() => setStopTarget(item)}
+                        >
+                          <ShieldBan className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                          依頼元を停止
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busyId === item.id}
+                          onClick={() => void decide(item.id, 'deny')}
+                        >
+                          拒否
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={busyId === item.id}
+                          onClick={() => void decide(item.id, 'allow')}
+                        >
+                          許可
+                        </Button>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(stopTarget)}
+        title="この依頼元を緊急停止しますか？"
+        description={`依頼元「${stopTarget?.requester_id ?? ''}」に対して主体スコープの緊急停止を作成します。解除するまでこの主体からの操作・呼び出し・承認許可はすべてブロックされます。`}
+        confirmLabel="緊急停止する"
+        danger
+        busy={stopping}
+        onConfirm={() => void handleConfirmStopRequester()}
+        onCancel={() => setStopTarget(null)}
+      />
     </div>
   );
 }

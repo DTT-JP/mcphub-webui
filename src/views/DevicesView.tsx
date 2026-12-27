@@ -6,6 +6,7 @@ import {
   buildWindowTextInputPayload,
   clientPixelToWindowPixel,
   formatBytes,
+  formatDateTime,
   isScreenTarget,
   isValidWindowsPath,
   normalizeSha256IfMatch,
@@ -14,9 +15,12 @@ import {
 } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
+  type AdminJobItem,
+  type AdminSignItem,
   type DeviceFileEntry,
   type DeviceInfo,
   type DeviceSign,
+  type DeviceTransferItem,
   type JobStatus,
   type ScreenshotResult,
   type SharedFileItem,
@@ -38,7 +42,7 @@ import {
   textareaClass,
 } from '../components/ui';
 
-type DeviceTab = 'screen' | 'command' | 'files';
+type DeviceTab = 'screen' | 'command' | 'files' | 'admin';
 
 function parseKeysInput(raw: string): string[] {
   return raw
@@ -50,6 +54,8 @@ function parseKeysInput(raw: string): string[] {
 export function DevicesView() {
   const {
     client,
+    route,
+    navigate,
     allPrincipals,
     refreshDirectory,
     grantOwnerPermissions,
@@ -103,6 +109,58 @@ export function DevicesView() {
   const [pullPath, setPullPath] = useState('C:/workspace/downloaded.bin');
   const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
 
+  // Admin jobs, signs & transfers (v0.1.6)
+  const [adminJobs, setAdminJobs] = useState<AdminJobItem[]>([]);
+  const [adminSigns, setAdminSigns] = useState<AdminSignItem[]>([]);
+  const [transfers, setTransfers] = useState<DeviceTransferItem[]>([]);
+  const [loadingAdminTab, setLoadingAdminTab] = useState(false);
+
+  const loadAdminOverview = async (devId = selectedId) => {
+    if (!client) return;
+    setLoadingAdminTab(true);
+    try {
+      const [jobs, signs, tr] = await Promise.all([
+        client.listAdminJobs().catch(() => [] as AdminJobItem[]),
+        client.listAdminSigns().catch(() => [] as AdminSignItem[]),
+        devId ? client.getDeviceTransfers(devId).catch(() => [] as DeviceTransferItem[]) : Promise.resolve([]),
+      ]);
+      setAdminJobs(jobs);
+      setAdminSigns(signs);
+      setTransfers(tr);
+    } finally {
+      setLoadingAdminTab(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'admin') {
+      void loadAdminOverview(selectedId);
+    }
+  }, [tab, selectedId, client]);
+
+  const handleAdminCancelJob = async (jobId: string) => {
+    if (!client) return;
+    try {
+      await client.adminCancelJob(jobId);
+      pushToast({ tone: 'info', title: 'ジョブを強制停止しました', detail: jobId });
+      await loadAdminOverview(selectedId);
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleAdminDeleteSign = async (deviceId: string) => {
+    if (!client) return;
+    try {
+      await client.adminDeleteSign(deviceId);
+      pushToast({ tone: 'info', title: '表札を解除しました' });
+      await loadAdminOverview(selectedId);
+      await loadDevices();
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
   const loadDevices = async () => {
     if (!client) return;
     setLoading(true);
@@ -116,7 +174,11 @@ export function DevicesView() {
       setSharedFiles(sf.items);
       await refreshDirectory();
       if (list.length > 0) {
-        setSelectedId((prev) => (list.some((d) => d.id === prev) ? prev : list[0].id));
+        const requestedDevice = new URLSearchParams(route.search).get('device');
+        setSelectedId((prev) => {
+          if (requestedDevice && list.some((d) => d.id === requestedDevice)) return requestedDevice;
+          return list.some((d) => d.id === prev) ? prev : list[0].id;
+        });
       } else {
         setSelectedId('');
       }
@@ -130,6 +192,13 @@ export function DevicesView() {
   useEffect(() => {
     void loadDevices();
   }, [client]);
+
+  useEffect(() => {
+    const requestedDevice = new URLSearchParams(route.search).get('device');
+    if (requestedDevice && devices.some((d) => d.id === requestedDevice)) {
+      setSelectedId(requestedDevice);
+    }
+  }, [route.search, devices]);
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
   const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
@@ -510,12 +579,17 @@ export function DevicesView() {
     <div>
       <PageHeader
         title="PC・画面操作"
-        description="v0.1.5 準拠の表札管理、画面全体・ウィンドウ撮影、入力（text / paste / type_keys）、コマンド実行、直接ファイル転送。"
+        description="PC の表札管理、画面全体・ウィンドウ撮影、入力（text / paste / type_keys）、コマンド実行、直接ファイル転送をここに集約しています。"
         actions={
-          <Button variant="secondary" onClick={() => void loadDevices()} disabled={loading}>
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-            更新
-          </Button>
+          <>
+            <Button variant="secondary" onClick={() => navigate('/principals')}>
+              主体・権限で管理
+            </Button>
+            <Button variant="secondary" onClick={() => void loadDevices()} disabled={loading}>
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+              更新
+            </Button>
+          </>
         }
       />
 
@@ -716,6 +790,7 @@ export function DevicesView() {
               { value: 'screen', label: '画面・ウィンドウ操作' },
               { value: 'command', label: 'コマンド実行' },
               { value: 'files', label: 'PCファイル・直接転送' },
+              { value: 'admin', label: 'ジョブ・表札・転送' },
             ]}
           />
 
@@ -724,7 +799,7 @@ export function DevicesView() {
               <section className="lg:col-span-4 space-y-4">
                 <div className="panel rounded-xl overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-                    <h2 className="text-sm font-semibold">画面全体（v0.1.5）</h2>
+                    <h2 className="text-sm font-semibold">画面全体</h2>
                   </div>
                   <ul className="divide-y divide-slate-200 dark:divide-slate-800">
                     {screenTargets.map((target) => {
@@ -1210,6 +1285,162 @@ export function DevicesView() {
                   </Button>
                 </section>
               </div>
+            </div>
+          )}
+
+          {tab === 'admin' && (
+            <div className="space-y-6">
+              <div className="flex justify-end">
+                <Button size="sm" variant="secondary" disabled={loadingAdminTab} onClick={() => void loadAdminOverview(selectedId)}>
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingAdminTab ? 'animate-spin' : ''}`} />
+                  最新状態を取得
+                </Button>
+              </div>
+
+              <section className="panel rounded-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">全 PC ジョブ一覧</h2>
+                  <span className="font-mono text-xs tabular-nums text-slate-500">{adminJobs.length} 件</span>
+                </div>
+                {loadingAdminTab ? (
+                  <SkeletonRows rows={3} />
+                ) : adminJobs.length === 0 ? (
+                  <EmptyState title="ジョブ履歴はありません" description="mcphub v0.1.6 の全 PC 横断ジョブがここに表示されます。" />
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
+                          <th className="px-5 py-2.5 font-medium">ジョブID / 種別</th>
+                          <th className="px-4 py-2.5 font-medium">PC</th>
+                          <th className="px-4 py-2.5 font-medium">依頼元</th>
+                          <th className="px-4 py-2.5 font-medium">状態</th>
+                          <th className="px-4 py-2.5 font-medium">更新日時</th>
+                          <th className="px-5 py-2.5 font-medium text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {adminJobs.map((j) => (
+                          <tr key={j.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="px-5 py-2.5">
+                              <div className="font-mono text-slate-900 dark:text-slate-100">{j.id}</div>
+                              <div className="text-slate-500">{j.kind}</div>
+                            </td>
+                            <td className="px-4 py-2.5"><EntityName id={j.device_id} /></td>
+                            <td className="px-4 py-2.5"><EntityName id={j.requester_id} /></td>
+                            <td className="px-4 py-2.5">
+                              <StatusText tone={j.state === 'succeeded' ? 'ok' : j.state === 'failed' || j.state === 'cancelled' ? 'error' : 'warn'}>
+                                {j.state}
+                              </StatusText>
+                            </td>
+                            <td className="px-4 py-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                              {formatDateTime(j.updated_at)}
+                            </td>
+                            <td className="px-5 py-2.5 text-right">
+                              {['queued', 'running', 'awaiting_approval'].includes(j.state) && (
+                                <Button size="sm" variant="secondary" onClick={() => void handleAdminCancelJob(j.id)}>
+                                  強制停止
+                                </Button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              <section className="panel rounded-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">全 PC 表札一覧</h2>
+                  <span className="font-mono text-xs tabular-nums text-slate-500">{adminSigns.length} 件</span>
+                </div>
+                {loadingAdminTab ? (
+                  <SkeletonRows rows={2} />
+                ) : adminSigns.length === 0 ? (
+                  <EmptyState title="設定中の表札はありません" description="各 PC の使用中/禁止表札がここに一覧表示されます。" />
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
+                          <th className="px-5 py-2.5 font-medium">PC</th>
+                          <th className="px-4 py-2.5 font-medium">状態</th>
+                          <th className="px-4 py-2.5 font-medium">理由</th>
+                          <th className="px-4 py-2.5 font-medium">設定者</th>
+                          <th className="px-5 py-2.5 font-medium text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {adminSigns.map((s) => (
+                          <tr key={s.device_id}>
+                            <td className="px-5 py-2.5"><EntityName id={s.device_id} /></td>
+                            <td className="px-4 py-2.5">
+                              <StatusText tone={s.state === 'forbidden' ? 'error' : s.state === 'in_use' ? 'warn' : 'ok'}>
+                                {s.state}{s.expired ? ' (期限切れ)' : ''}
+                              </StatusText>
+                            </td>
+                            <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{s.reason || '—'}</td>
+                            <td className="px-4 py-2.5"><EntityName id={s.set_by} /></td>
+                            <td className="px-5 py-2.5 text-right">
+                              <Button size="sm" variant="secondary" onClick={() => void handleAdminDeleteSign(s.device_id)}>
+                                解除
+                              </Button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              <section className="panel rounded-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">
+                    転送履歴（{selectedDevice ? <EntityName id={selectedDevice.id} fallback={selectedDevice.name} staticOnly /> : 'PC未選択'}）
+                  </h2>
+                  <span className="font-mono text-xs tabular-nums text-slate-500">{transfers.length} 件</span>
+                </div>
+                {loadingAdminTab ? (
+                  <SkeletonRows rows={2} />
+                ) : transfers.length === 0 ? (
+                  <EmptyState title="転送履歴はありません" description="選択中の PC で実行された file_push / file_pull の進捗履歴が表示されます。" />
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
+                          <th className="px-5 py-2.5 font-medium">種別 / ファイル</th>
+                          <th className="px-4 py-2.5 font-medium">依頼元</th>
+                          <th className="px-4 py-2.5 font-medium">パス</th>
+                          <th className="px-4 py-2.5 font-medium text-right">受信 / 合計</th>
+                          <th className="px-5 py-2.5 font-medium">日時</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {transfers.map((tr) => (
+                          <tr key={tr.job_id}>
+                            <td className="px-5 py-2.5">
+                              <div className="font-mono">{tr.kind}</div>
+                              <div className="text-slate-500">{tr.name || tr.file_id || tr.job_id}</div>
+                            </td>
+                            <td className="px-4 py-2.5"><EntityName id={tr.requester_id} /></td>
+                            <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-400 truncate max-w-[240px]">{tr.path}</td>
+                            <td className="px-4 py-2.5 font-mono tabular-nums text-right">
+                              {formatBytes(tr.received)} / {formatBytes(tr.size)}
+                            </td>
+                            <td className="px-5 py-2.5 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                              {formatDateTime(tr.created_at)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
             </div>
           )}
         </div>

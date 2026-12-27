@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Monitor, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
-import { mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
+import { formatDateTime, mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
   GRANT_PRESETS,
@@ -10,6 +10,7 @@ import {
   type GrantEffect,
   type PermissionName,
   type Principal,
+  type TokenInfo,
 } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
@@ -21,14 +22,24 @@ import {
   Field,
   inputClass,
   PageHeader,
+  SegmentedTabs,
   SkeletonRows,
   StatusText,
 } from '../components/ui';
 
+type KindFilter = 'all' | 'admin' | 'ai' | 'device';
+
+const KIND_LABELS: Record<'admin' | 'ai' | 'device', string> = {
+  admin: '管理者 (Admin)',
+  ai: 'AI',
+  device: 'PC (Device)',
+};
+
 export function PrincipalsView() {
-  const { client, refreshDirectory, pushToast, handleError } = useHub();
+  const { client, navigate, refreshDirectory, pushToast, handleError } = useHub();
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [selectedId, setSelectedId] = useState('');
+  const [kindFilter, setKindFilter] = useState<KindFilter>('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -40,10 +51,19 @@ export function PrincipalsView() {
   const [deleteTarget, setDeleteTarget] = useState<Principal | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // Token issuance
+  // Token issuance & list (v0.1.6)
   const [tokenLabel, setTokenLabel] = useState('');
   const [tokenTtl, setTokenTtl] = useState('');
   const [issuedSecret, setIssuedSecret] = useState<{ id: string; token: string } | null>(null);
+  const [principalTokens, setPrincipalTokens] = useState<TokenInfo[]>([]);
+  const [revokeTokenTarget, setRevokeTokenTarget] = useState<TokenInfo | null>(null);
+
+  // Notify & wake settings (v0.1.6)
+  const [notifyEmail, setNotifyEmail] = useState('');
+  const [notifyEnabled, setNotifyEnabled] = useState(false);
+  const [wakePolicy, setWakePolicy] = useState('');
+  const [wakeDetail, setWakeDetail] = useState('');
+  const [savingMeta, setSavingMeta] = useState(false);
 
   // Grants matrix & ETag state
   const [grants, setGrants] = useState<Grant[]>([]);
@@ -101,6 +121,16 @@ export function PrincipalsView() {
     }
   };
 
+  const loadPrincipalTokens = async (principalId: string) => {
+    if (!client || !principalId) return;
+    try {
+      const list = await client.listPrincipalTokens(principalId);
+      setPrincipalTokens(list);
+    } catch {
+      setPrincipalTokens([]);
+    }
+  };
+
   useEffect(() => {
     void loadPrincipals();
   }, [client]);
@@ -108,11 +138,42 @@ export function PrincipalsView() {
   useEffect(() => {
     setIssuedSecret(null);
     setGrantsConflict(null);
-    if (selectedId) void loadGrants(selectedId);
-  }, [selectedId]);
+    setPrincipalTokens([]);
+    setNotifyEmail('');
+    setNotifyEnabled(false);
+    setWakePolicy('');
+    setWakeDetail('');
+    if (selectedId) {
+      void loadGrants(selectedId);
+      void loadPrincipalTokens(selectedId);
+      if (client) {
+        void client
+          .getDirectory()
+          .then((dir) => {
+            const match = dir.find((d) => d.id === selectedId);
+            if (match) {
+              setWakePolicy(match.wake_policy ?? '');
+              setWakeDetail(match.wake_detail ?? '');
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
+  }, [selectedId, client]);
 
   const selected = principals.find((p) => p.id === selectedId);
-  const devices = principals.filter((p) => p.kind === 'device');
+  const admins = useMemo(() => principals.filter((p) => p.kind === 'admin'), [principals]);
+  const aiPrincipals = useMemo(() => principals.filter((p) => p.kind === 'ai'), [principals]);
+  const devices = useMemo(() => principals.filter((p) => p.kind === 'device'), [principals]);
+
+  const groupedSections = useMemo(() => {
+    const sections: Array<{ key: 'admin' | 'ai' | 'device'; label: string; items: Principal[] }> = [
+      { key: 'admin', label: KIND_LABELS.admin, items: admins },
+      { key: 'ai', label: KIND_LABELS.ai, items: aiPrincipals },
+      { key: 'device', label: KIND_LABELS.device, items: devices },
+    ];
+    return kindFilter === 'all' ? sections.filter((s) => s.items.length > 0) : sections.filter((s) => s.key === kindFilter);
+  }, [admins, aiPrincipals, devices, kindFilter]);
 
   const handleAddPrincipal = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -172,8 +233,55 @@ export function PrincipalsView() {
       setIssuedSecret(res);
       setTokenLabel('');
       pushToast({ tone: 'warning', title: 'トークンを発行しました（一度だけ表示されます）' });
+      void loadPrincipalTokens(selected.id);
     } catch (err) {
       handleError(err);
+    }
+  };
+
+  const handleConfirmRevokeToken = async () => {
+    if (!client || !revokeTokenTarget || !selected) return;
+    try {
+      await client.revokeToken(revokeTokenTarget.id);
+      setRevokeTokenTarget(null);
+      pushToast({ tone: 'info', title: 'トークンを失効させました' });
+      await loadPrincipalTokens(selected.id);
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleSaveNotify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !selected) return;
+    setSavingMeta(true);
+    try {
+      await client.setPrincipalNotify(selected.id, {
+        notify_email: notifyEmail.trim(),
+        notify_enabled: notifyEnabled,
+      });
+      pushToast({ tone: 'success', title: '通知メール設定を更新しました' });
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
+  const handleSaveWake = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !selected) return;
+    setSavingMeta(true);
+    try {
+      await client.setPrincipalWake(selected.id, {
+        wake_policy: wakePolicy.trim(),
+        wake_detail: wakeDetail.trim(),
+      });
+      pushToast({ tone: 'success', title: '起動・起き方設定を更新しました' });
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setSavingMeta(false);
     }
   };
 
@@ -277,7 +385,7 @@ export function PrincipalsView() {
     <div>
       <PageHeader
         title="主体・トークン・権限"
-        description="AI・PC 主体の管理・抹消、トークン発行、If-Match 排他制御付きの権限エディタと判定シミュレーター。"
+        description="Admin・AI・PC を種別ごとに整理して管理します。PC の画面操作・コマンド・ファイル操作は「PC・画面操作」へ統一しています。"
         actions={
           <Button variant="secondary" onClick={() => void loadPrincipals()} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -319,37 +427,66 @@ export function PrincipalsView() {
           </form>
 
           <div className="panel rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
               <h2 className="text-sm font-semibold">主体一覧 ({principals.length})</h2>
+              <SegmentedTabs
+                ariaLabel="主体種別フィルタ"
+                value={kindFilter}
+                onChange={setKindFilter}
+                options={[
+                  { value: 'all', label: 'すべて', count: principals.length },
+                  { value: 'admin', label: 'Admin', count: admins.length },
+                  { value: 'ai', label: 'AI', count: aiPrincipals.length },
+                  { value: 'device', label: 'PC', count: devices.length },
+                ]}
+              />
             </div>
             {loading ? (
               <SkeletonRows rows={4} />
+            ) : groupedSections.every((s) => s.items.length === 0) ? (
+              <p className="px-4 py-6 text-xs text-slate-500 dark:text-slate-400">
+                該当する主体はありません。
+              </p>
             ) : (
-              <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                {principals.map((p) => (
-                  <li key={p.id}>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedId(p.id)}
-                      className={`w-full text-left px-4 py-3 transition-colors ${
-                        p.id === selectedId
-                          ? 'bg-slate-100 dark:bg-slate-800'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-medium truncate text-slate-900 dark:text-slate-100">
-                          {p.name}
-                        </span>
-                        <StatusText tone={p.disabled ? 'error' : 'ok'}>
-                          {p.disabled ? '無効' : p.kind}
-                        </StatusText>
-                      </div>
-                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">{p.id}</p>
-                    </button>
-                  </li>
+              <div>
+                {groupedSections.map((section) => (
+                  <div key={section.key}>
+                    <div className="px-4 py-2 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                      <span className="text-[11px] font-semibold tracking-wide text-slate-600 dark:text-slate-400">
+                        {section.label}
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                        {section.items.length}
+                      </span>
+                    </div>
+                    <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {section.items.map((p) => (
+                        <li key={p.id}>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedId(p.id)}
+                            className={`w-full text-left px-4 py-3 transition-colors ${
+                              p.id === selectedId
+                                ? 'bg-slate-100 dark:bg-slate-800'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-medium truncate text-slate-900 dark:text-slate-100">
+                                {p.name}
+                              </span>
+                              <StatusText tone={p.disabled ? 'error' : 'ok'}>
+                                {p.disabled ? '無効' : '有効'}
+                              </StatusText>
+                            </div>
+                            <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate">{p.id}</p>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 ))}
-              </ul>
+              </div>
             )}
           </div>
         </section>
@@ -373,6 +510,16 @@ export function PrincipalsView() {
                 </div>
                 {selected.kind !== 'admin' && (
                   <div className="flex flex-wrap gap-2">
+                    {selected.kind === 'device' && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => navigate(`/devices?device=${encodeURIComponent(selected.id)}`)}
+                      >
+                        <Monitor className="w-3.5 h-3.5" />
+                        PC・画面操作へ
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant={selected.disabled ? 'primary' : 'secondary'}
@@ -423,8 +570,114 @@ export function PrincipalsView() {
                       <p className="text-xs font-mono text-slate-500 dark:text-slate-400">token_id: {issuedSecret.id}</p>
                     </div>
                   )}
+
+                  {principalTokens.length > 0 && (
+                    <div className="pt-3 border-t border-slate-200 dark:border-slate-800">
+                      <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">
+                        発行済みトークン（{principalTokens.length}件）
+                      </p>
+                      <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
+                              <th className="px-3 py-2 font-medium">ラベル / ID</th>
+                              <th className="px-3 py-2 font-medium">種別</th>
+                              <th className="px-3 py-2 font-medium">作成</th>
+                              <th className="px-3 py-2 font-medium">状態</th>
+                              <th className="px-3 py-2 font-medium text-right">操作</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                            {principalTokens.map((tok) => (
+                              <tr key={tok.id}>
+                                <td className="px-3 py-2">
+                                  <div className="font-medium text-slate-800 dark:text-slate-200">{tok.label || '—'}</div>
+                                  <div className="font-mono text-[11px] text-slate-500">{tok.id}</div>
+                                </td>
+                                <td className="px-3 py-2 font-mono text-slate-600 dark:text-slate-400">{tok.type}</td>
+                                <td className="px-3 py-2 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                                  {formatDateTime(tok.created_at)}
+                                </td>
+                                <td className="px-3 py-2">
+                                  <StatusText tone={tok.revoked ? 'error' : 'ok'}>
+                                    {tok.revoked ? '失効済' : '有効'}
+                                  </StatusText>
+                                </td>
+                                <td className="px-3 py-2 text-right">
+                                  {!tok.revoked && (
+                                    <Button size="sm" variant="ghost" onClick={() => setRevokeTokenTarget(tok)}>
+                                      失効
+                                    </Button>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
+
+              {/* v0.1.6 notify & wake settings */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <form onSubmit={(e) => void handleSaveNotify(e)} className="panel rounded-xl p-5 space-y-3">
+                  <h3 className="text-sm font-semibold">メール通知設定</h3>
+                  <Field label="通知先メールアドレス" htmlFor="notify-email">
+                    <input
+                      id="notify-email"
+                      type="email"
+                      value={notifyEmail}
+                      onChange={(e) => setNotifyEmail(e.target.value)}
+                      placeholder="owner@example.com"
+                      className={inputClass}
+                    />
+                  </Field>
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={notifyEnabled}
+                      onChange={(e) => setNotifyEnabled(e.target.checked)}
+                    />
+                    <span>呼び出し時のメール通知を有効にする</span>
+                  </label>
+                  <div className="flex justify-end">
+                    <Button type="submit" size="sm" variant="secondary" disabled={savingMeta}>
+                      通知設定を保存
+                    </Button>
+                  </div>
+                </form>
+
+                <form onSubmit={(e) => void handleSaveWake(e)} className="panel rounded-xl p-5 space-y-3">
+                  <h3 className="text-sm font-semibold">起き方（wake）設定</h3>
+                  <Field label="ポリシー" htmlFor="wake-policy">
+                    <input
+                      id="wake-policy"
+                      type="text"
+                      value={wakePolicy}
+                      onChange={(e) => setWakePolicy(e.target.value)}
+                      placeholder="poll / webhook / manual"
+                      className={`${inputClass} font-mono`}
+                    />
+                  </Field>
+                  <Field label="詳細メモ" htmlFor="wake-detail">
+                    <input
+                      id="wake-detail"
+                      type="text"
+                      value={wakeDetail}
+                      onChange={(e) => setWakeDetail(e.target.value)}
+                      placeholder="例: 15分間隔の定期バッチで起床"
+                      className={inputClass}
+                    />
+                  </Field>
+                  <div className="flex justify-end">
+                    <Button type="submit" size="sm" variant="secondary" disabled={savingMeta}>
+                      起き方設定を保存
+                    </Button>
+                  </div>
+                </form>
+              </div>
 
               <div className="panel rounded-xl p-5 space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -670,6 +923,16 @@ export function PrincipalsView() {
         busy={deleting}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDelete()}
+      />
+
+      <ConfirmModal
+        open={Boolean(revokeTokenTarget)}
+        title="トークンを失効させますか？"
+        description={`トークン (${revokeTokenTarget?.label || revokeTokenTarget?.id || ''}) を即時に無効化します。`}
+        confirmLabel="失効する"
+        danger
+        onCancel={() => setRevokeTokenTarget(null)}
+        onConfirm={() => void handleConfirmRevokeToken()}
       />
     </div>
   );

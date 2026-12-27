@@ -3,8 +3,14 @@ import assert from 'node:assert/strict';
 import {
   buildCreateCallPayload,
   buildWindowTextInputPayload,
+  classifyApiError,
   clientPixelToWindowPixel,
+  computeLockDecision,
+  detectFilePreviewKind,
+  fetchAllLatestAudit,
+  filterAuditByPrefixes,
   getMissingGlobalPermissions,
+  isApprovalPending,
   isCimdClientId,
   isSafeRedirectUrl,
   isScreenTarget,
@@ -263,3 +269,127 @@ test('v0.1.5 window text input validation and payloads match mcphub-agent', () =
     { capture_id: 'cap_1', action: 'text', text: 'hi' },
   );
 });
+
+test('isApprovalPending handles omitted state from live mcphub GET /api/admin/approvals', () => {
+  assert.equal(isApprovalPending({}), true);
+  assert.equal(isApprovalPending({ state: undefined }), true);
+  assert.equal(isApprovalPending({ state: '' }), true);
+  assert.equal(isApprovalPending({ state: 'pending' }), true);
+  assert.equal(isApprovalPending({ state: 'allowed' }), false);
+  assert.equal(isApprovalPending({ state: 'denied' }), false);
+  assert.equal(isApprovalPending({ state: 'expired' }), false);
+
+  const sample = [
+    { seq: 1, action: 'approval.request' },
+    { seq: 2, action: 'mail.send' },
+    { seq: 3, action: 'call.create' },
+    { seq: 4, action: 'device.sign' },
+    { seq: 5, action: 'approval.deny' },
+  ];
+  assert.deepEqual(
+    filterAuditByPrefixes(sample, ['approval.']).map((e) => e.seq),
+    [1, 5],
+  );
+  assert.deepEqual(
+    filterAuditByPrefixes(sample, ['call.', 'mail.', 'approval.']).map((e) => e.seq),
+    [1, 2, 3, 5],
+  );
+});
+
+test('fetchAllLatestAudit drains ascending pages and returns newest-first deduplicated items', async () => {
+  const pages: Record<number, { items: Array<{ seq: number }>; next_after: number }> = {
+    0: { items: [{ seq: 1 }, { seq: 2 }], next_after: 2 },
+    2: { items: [{ seq: 2 }, { seq: 3 }, { seq: 4 }], next_after: 4 },
+    4: { items: [], next_after: 4 },
+  };
+  const res = await fetchAllLatestAudit(async (after) => pages[after] ?? { items: [], next_after: after });
+  assert.deepEqual(
+    res.items.map((x) => x.seq),
+    [4, 3, 2, 1],
+  );
+  assert.equal(res.nextAfter, 4);
+  assert.equal(res.hitCap, false);
+  assert.equal(res.pagesLoaded, 3);
+
+  const capped = await fetchAllLatestAudit(
+    async (after) => ({ items: [{ seq: after + 1 }], next_after: after + 1 }),
+    { maxPages: 2 },
+  );
+  assert.equal(capped.hitCap, true);
+  assert.equal(capped.pagesLoaded, 2);
+  assert.deepEqual(capped.items.map((x) => x.seq), [2, 1]);
+});
+
+test('detectFilePreviewKind classifies images, PDFs, text, and binary files', () => {
+  assert.equal(detectFilePreviewKind('shot.png'), 'image');
+  assert.equal(detectFilePreviewKind('file', 'image/webp; charset=binary'), 'image');
+  assert.equal(detectFilePreviewKind('doc.pdf'), 'pdf');
+  assert.equal(detectFilePreviewKind('report.md'), 'text');
+  assert.equal(detectFilePreviewKind('data.csv'), 'text');
+  assert.equal(detectFilePreviewKind('raw', 'application/json'), 'text');
+  assert.equal(detectFilePreviewKind('archive.zip'), 'binary');
+});
+
+test('computeLockDecision enforces 2m idle, 30m active max, and 1m locked wipe', () => {
+  const base = {
+    lastActivityMs: 0,
+    lastAuthMs: 0,
+    lockedAtMs: null as number | null,
+    idleLockSec: 120,
+    maxSessionAuthSec: 1800,
+    lockedWipeSec: 60,
+  };
+  const active = computeLockDecision({ ...base, nowMs: 60_000 });
+  assert.equal(active.shouldLock, false);
+  assert.equal(active.idleLeftSec, 60);
+  assert.equal(active.maxAuthLeftSec, 1740);
+
+  const idleLock = computeLockDecision({ ...base, nowMs: 120_000 });
+  assert.equal(idleLock.shouldLock, true);
+  assert.equal(idleLock.reason, 'idle');
+  assert.equal(idleLock.shouldWipe, false);
+
+  const maxAgeLock = computeLockDecision({
+    ...base,
+    lastActivityMs: 1_790_000,
+    nowMs: 1_800_000,
+  });
+  assert.equal(maxAgeLock.shouldLock, true);
+  assert.equal(maxAgeLock.reason, 'max_age');
+
+  const grace = computeLockDecision({ ...base, lockedAtMs: 200_000, nowMs: 230_000 });
+  assert.equal(grace.shouldLock, true);
+  assert.equal(grace.shouldWipe, false);
+  assert.equal(grace.wipeLeftSec, 30);
+
+  const wipe = computeLockDecision({ ...base, lockedAtMs: 200_000, nowMs: 260_000 });
+  assert.equal(wipe.shouldWipe, true);
+  assert.equal(wipe.wipeLeftSec, 0);
+});
+
+test('classifyApiError distinguishes 401 signature_required vs unauthorized (hubctl parity)', () => {
+  const sig = classifyApiError({
+    status: 401,
+    code: 'signature_required',
+    message: 'signature invalid',
+  });
+  assert.equal(sig.title, 'Hub 側の署名拒否 (401)');
+  assert.match(sig.guidance, /チャレンジ期限切れ/);
+
+  const token = classifyApiError({
+    status: 401,
+    code: 'unauthorized',
+    message: 'token expired',
+  });
+  assert.equal(token.title, 'Hub 側のトークン拒否 (401)');
+  assert.match(token.guidance, /再ログイン/);
+
+  const forbidden = classifyApiError({
+    status: 403,
+    code: 'forbidden',
+    message: 'forbidden',
+  });
+  assert.match(forbidden.guidance, /mcphub v0\.1\.6/);
+});
+
+

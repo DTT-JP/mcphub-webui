@@ -107,7 +107,8 @@ export interface ApprovalItem {
   job_id?: string;
   permissions: string[];
   summary: string;
-  state: string;
+  /** Omitted by mcphub GET /api/admin/approvals (server always filters WHERE state='pending'). */
+  state?: string;
   device_id?: string;
   path?: string;
   file_id?: string;
@@ -370,3 +371,230 @@ export interface HubRouteState {
   path: string;
   search: string;
 }
+
+/* ---- mcphub v0.1.6 Admin & Resource Types ---- */
+
+export interface AdminOverview {
+  principals: number;
+  calls_active: number;
+  approvals_pending: number;
+  jobs_active: number;
+  ai_tasks_running: number;
+  files_latest: number;
+  uploads_pending: number;
+  mail_total: number;
+  board_threads: number;
+}
+
+export interface AdminMailItem {
+  seq: number;
+  id: string;
+  sender_id: string;
+  subject: string;
+  excerpt: string;
+  reply_to?: string;
+  urgency?: string;
+  recipients: string[];
+  created_at: string;
+}
+
+export interface AdminMailRecipientStatus {
+  principal_id: string;
+  read: boolean;
+  read_at?: string;
+}
+
+export interface AdminMailDetail {
+  seq: number;
+  id: string;
+  sender_id: string;
+  subject: string;
+  body: string;
+  reply_to?: string;
+  urgency?: string;
+  created_at: string;
+  recipients: AdminMailRecipientStatus[];
+  attachment_ids: string[];
+}
+
+export interface AdminFileItem extends SharedFileItem {
+  logical_id?: string;
+  version?: number;
+  is_latest?: boolean;
+}
+
+export interface FileVersionItem {
+  id: string;
+  owner_id: string;
+  name: string;
+  size: number;
+  sha256: string;
+  created_at: string;
+  logical_id: string;
+  version: number;
+  is_latest: boolean;
+}
+
+export interface UploadItem {
+  id: string;
+  owner_id: string;
+  name: string;
+  size: number;
+  part_size: number;
+  received_parts: number;
+  created_at: string;
+}
+
+export interface AdminJobItem {
+  id: string;
+  device_id: string;
+  requester_id: string;
+  kind: string;
+  state: string;
+  exit_code?: number;
+  truncated?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminSignItem {
+  device_id: string;
+  state: SignState | string;
+  reason?: string;
+  set_by: string;
+  expired: boolean;
+  expires_at?: string;
+}
+
+export interface AdminAiTaskItem {
+  id: string;
+  requester_id: string;
+  state: string;
+  model?: string;
+  created_at: string;
+}
+
+export interface DeviceTransferItem {
+  job_id: string;
+  kind: string;
+  requester_id: string;
+  path: string;
+  name?: string;
+  file_id?: string;
+  size: number;
+  sha256?: string;
+  received: number;
+  created_at: string;
+}
+
+export interface TokenInfo {
+  id: string;
+  principal_id: string;
+  type: string;
+  label?: string;
+  client_id?: string;
+  created_at: string;
+  revoked: boolean;
+  reauth_until?: string;
+  expires_at?: string;
+  revoked_at?: string;
+}
+
+export interface OAuthRequestItem {
+  id: string;
+  client_id: string;
+  client_name: string;
+  redirect_uri: string;
+  expires_at: string;
+}
+
+export interface OAuthClientInfo {
+  id: string;
+  name: string;
+  redirect_uris: string[];
+  principal_id?: string;
+  created_at: string;
+}
+
+export interface PendingPairingItem {
+  id: string;
+  name: string;
+  expires_at: string;
+}
+
+export interface BoardThreadItem {
+  seq: number;
+  id: string;
+  title: string;
+  creator_id: string;
+  pinned: boolean;
+  locked: boolean;
+  post_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BoardPostItem {
+  seq: number;
+  id: string;
+  author_id: string;
+  body: string;
+  reply_to?: string;
+  created_at: string;
+}
+
+export interface BoardThreadDetail {
+  thread: Omit<BoardThreadItem, 'post_count'>;
+  posts: BoardPostItem[];
+  next_after: number;
+}
+
+export interface AiModelInfo {
+  id: string;
+  name: string;
+  thinking: boolean;
+}
+
+export interface AiModelsResponse {
+  default_model: string;
+  fallback_models: string[];
+  items: AiModelInfo[];
+}
+
+export interface WhoamiInfo {
+  id: string;
+  name: string;
+  kind: PrincipalKind;
+  disabled: boolean;
+  wake_policy?: string;
+  wake_detail?: string;
+  board_id?: string;
+  last_seen_at?: string;
+}
+
+export interface DirectoryEntry {
+  id: string;
+  name: string;
+  kind: PrincipalKind;
+  disabled: boolean;
+  wake_policy?: string;
+  wake_detail?: string;
+  last_seen_at?: string;
+}
+
+export interface MailAndCallResult {
+  mail_id: string;
+  calls: Array<{ id: string; target_id: string; urgency: string; expires_at?: string }>;
+}
+
+export interface WriteTextFileResult {
+  id: string;
+  name: string;
+  size: number;
+  sha256: string;
+  logical_id: string;
+  version: number;
+  is_latest: boolean;
+  created_at: string;
+}
+
