@@ -53,6 +53,19 @@
     outline-offset: 2px;
   }
 
+  /* Long tokens (URLs, GUIDs, base64, hashes) must never widen a panel past the viewport (#6). */
+  pre {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,

@@ -12,6 +12,7 @@ import {
   type PermissionName,
 } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
+import { Markdown } from '../components/Markdown';
 import {
   Button,
   EmptyState,
@@ -132,7 +133,7 @@ export function BriefingView() {
         <div className="space-y-6">
           {briefing && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <section className="lg:col-span-5 panel rounded-xl p-5 space-y-3">
+              <section className="lg:col-span-5 panel rounded-xl p-5 space-y-3 min-w-0">
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">自分（オーナー）のブリーフィング</h2>
                 <dl className="text-xs space-y-1.5">
                   <div className="flex justify-between gap-3">
@@ -197,7 +198,7 @@ export function BriefingView() {
                 </div>
               </section>
 
-              <section className="lg:col-span-7 panel rounded-xl overflow-hidden">
+              <section className="lg:col-span-7 panel rounded-xl overflow-hidden min-w-0">
                 <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">AI が見るデバイス情報</h2>
                   <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{briefing.devices.length} 台</span>
@@ -337,7 +338,7 @@ export function BriefingView() {
           </section>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <section className="lg:col-span-4 panel rounded-xl overflow-hidden">
+            <section className="lg:col-span-4 panel rounded-xl overflow-hidden min-w-0">
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                   <BookOpen className="w-4 h-4 text-slate-400" />
@@ -373,22 +374,20 @@ export function BriefingView() {
               )}
             </section>
 
-            <section className="lg:col-span-8 panel rounded-xl p-5 space-y-3">
+            <section className="lg:col-span-8 panel rounded-xl p-5 space-y-3 min-w-0 max-w-full">
               {guideLoading ? (
                 <SkeletonRows rows={3} />
               ) : selectedGuide ? (
                 <>
-                  <div>
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2 min-w-0">
                       <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      {selectedGuide.title}
+                      <span className="break-words [overflow-wrap:anywhere] min-w-0">{selectedGuide.title}</span>
                     </h2>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{selectedGuide.summary}</p>
-                    <p className="mt-0.5 text-[11px] font-mono text-slate-400">id: {selectedGuide.id}</p>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 break-words [overflow-wrap:anywhere]">{selectedGuide.summary}</p>
+                    <p className="mt-0.5 text-[11px] font-mono text-slate-400 break-all">id: {selectedGuide.id}</p>
                   </div>
-                  <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 text-xs whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-mono">
-                    {selectedGuide.body}
-                  </pre>
+                  <Markdown source={selectedGuide.body} className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4" />
                 </>
               ) : (
                 <EmptyState

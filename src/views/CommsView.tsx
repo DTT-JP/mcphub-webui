@@ -943,7 +943,7 @@ export function CommsView() {
                     呼び出し作成の権限（call.create）が付与されていません
                   </p>
                   <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                    オーナー（admin）にも /api/v1/* の call.create / mail.use 権限が必要です。
+                    オーナー (Owner) の call.create / mail.use 権限が拒否または停止されていないか確認してください。
                   </p>
                 </div>
               </div>
@@ -964,7 +964,7 @@ export function CommsView() {
                       </option>
                     ))
                   ) : (
-                    <option value="owner">オーナー (owner)</option>
+                    <option value="owner">オーナー (Owner)</option>
                   )}
                 </select>
               </Field>
@@ -1170,7 +1170,7 @@ export function CommsView() {
                     メールの送受信権限（mail.use）が付与されていません
                   </p>
                   <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                    送信にはオーナー（admin）に mail.use / call.create 権限が必要です。
+                    送信にはオーナー (Owner) の mail.use / call.create 権限が必要です（拒否・停止がないか確認してください）。
                   </p>
                 </div>
               </div>
@@ -1908,7 +1908,7 @@ export function CommsView() {
                 )}
 
                 <form onSubmit={(e) => void handleReplyPost(e)} className="p-5 border-t border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/50 dark:bg-slate-900/30">
-                  <Field label="返信を投稿（管理者はロック中でも投稿可）" htmlFor="board-reply-body">
+                  <Field label="返信を投稿（オーナー (Owner) はロック中でも投稿可）" htmlFor="board-reply-body">
                     <textarea
                       id="board-reply-body"
                       rows={3}

@@ -368,3 +368,106 @@ test('concurrency limiter caps parallel signed requests', async (t) => {
   assert.ok(maxActive <= 2, `expected <= 2 concurrent requests, saw ${maxActive}`);
   assert.equal(maxActive, 2);
 });
+
+test('logout keepalive pre-signs a ticket and fires fetch with keepalive on pagehide (#3)', async (t) => {
+  let challengeN = 0;
+  const logoutCalls: Array<{ headers: Record<string, string>; keepalive?: boolean }> = [];
+  const mock = installMockFetch((url, init) => {
+    if (url.endsWith('/api/v1/auth/challenge')) {
+      challengeN += 1;
+      return jsonResponse({ challenge: `ch_logout_${challengeN}` });
+    }
+    if (url.endsWith('/api/v1/auth/logout')) {
+      logoutCalls.push({ headers: (init.headers ?? {}) as Record<string, string>, keepalive: init.keepalive });
+      return new Response(null, { status: 204 });
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const keys = await keysPromise;
+  const client = new McpHubApiClient({
+    hubUrl: 'https://hub.test',
+    clientId: 'cli_test',
+    keys,
+    token: 'tok_test',
+    cacheTtlMs: 0,
+    maxTries: 1,
+  });
+  assert.equal(client.logoutKeepalive(), false, 'no ticket before prepare');
+  await client.prepareLogoutKeepalive();
+  assert.equal(client.logoutKeepalive(), true);
+  assert.equal(client.logoutKeepalive(), false, 'the single-use ticket is consumed once');
+  assert.equal(logoutCalls.length, 1);
+  assert.equal(logoutCalls[0].keepalive, true);
+  assert.equal(logoutCalls[0].headers.Authorization, 'Bearer tok_test');
+  assert.equal(logoutCalls[0].headers['X-Challenge'], 'ch_logout_1');
+  assert.ok(logoutCalls[0].headers['X-Client-Signature']);
+});
+
+test('401 responses surface the re-login prompt via onUnauthorized, but not for logout (#3)', async (t) => {
+  let notices = 0;
+  const mock = installMockFetch((url) => {
+    if (url.endsWith('/api/v1/auth/challenge')) return jsonResponse({ challenge: 'c_401' });
+    if (url.endsWith('/api/v1/auth/logout')) {
+      return jsonResponse({ code: 'unauthorized', message: 'token expired' }, 401);
+    }
+    return jsonResponse({ code: 'unauthorized', message: 'token expired' }, 401);
+  });
+  t.after(() => mock.restore());
+
+  const keys = await keysPromise;
+  const client = new McpHubApiClient({
+    hubUrl: 'https://hub.test',
+    clientId: 'cli_test',
+    keys,
+    token: 'tok_test',
+    cacheTtlMs: 0,
+    maxTries: 1,
+    onUnauthorized: () => {
+      notices += 1;
+    },
+  });
+
+  await assert.rejects(() => client.getWhoami(), (err: unknown) => err instanceof HubApiError && err.payload.status === 401);
+  assert.equal(notices, 1);
+  // Throttled: a second 401 within 5 seconds does not pop the prompt again.
+  await assert.rejects(() => client.listClients());
+  assert.equal(notices, 1);
+  // Logout/reauth must never trigger the session-expired prompt themselves.
+  await assert.rejects(() => client.logout());
+  assert.equal(notices, 1);
+});
+
+test('client pairing registers an alphanumeric XXXX-XXXX code and polls approval (#17)', async (t) => {
+  const mock = installMockFetch((url, init) => {
+    if (url.endsWith('/api/v1/pairing') && (init.method ?? '').toUpperCase() === 'POST') {
+      return jsonResponse({ id: 'pair_1', code: 'ABCD-2345', poll_secret: 'secret_poll' }, 201);
+    }
+    if (url.endsWith('/api/v1/pairing/pair_1')) {
+      if ((init.headers as Record<string, string>)?.['X-Poll-Secret'] === 'secret_poll') {
+        return jsonResponse({ status: 'approved', client_id: 'cli_new' });
+      }
+      return jsonResponse({ code: 'not_found', message: 'no' }, 404);
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const keys = await keysPromise;
+  const { startClientPairing, pollClientPairing } = await import('./api');
+  const started = await startClientPairing({ hubUrl: 'https://hub.test', name: 'Web Console', keys });
+  assert.equal(started.code, 'ABCD-2345');
+  assert.equal(started.poll_secret, 'secret_poll');
+  const post = mock.calls.find((c) => c.url.endsWith('/api/v1/pairing') && c.method.toUpperCase() === 'POST');
+  assert.ok(post);
+  const sent = JSON.parse(post!.body) as Record<string, string>;
+  assert.equal(sent.kind, 'client');
+  assert.equal(sent.name, 'Web Console');
+  assert.ok(sent.client_key && sent.user_key);
+  assert.ok(post!.headers['x-client-signature'] && post!.headers['x-user-signature']);
+
+  const polled = await pollClientPairing({ hubUrl: 'https://hub.test', pairingId: started.id, pollSecret: started.poll_secret });
+  assert.equal(polled.status, 'approved');
+  assert.equal(polled.client_id, 'cli_new');
+});

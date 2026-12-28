@@ -131,6 +131,10 @@ export interface HubClientAdapter {
   // Session & auth
   reauth(): Promise<{ valid_until: string }>;
   logout(): Promise<void>;
+  /** Best-effort pagehide logout (McpHubApiClient only): pre-signs a logout request in advance. */
+  prepareLogoutKeepalive?(): Promise<void>;
+  /** Fire-and-forget keepalive logout with the pre-signed ticket. Returns false when no ticket is ready. */
+  logoutKeepalive?(): boolean;
   getWhoami(): Promise<WhoamiInfo>;
   getDirectory(): Promise<DirectoryEntry[]>;
 
@@ -144,7 +148,7 @@ export interface HubClientAdapter {
   getAdminApproval(id: string): Promise<ApprovalItem>;
   getAdminActivity(id: string): Promise<ActivityItem>;
   getAdminScreenLog(id: string): Promise<ScreenLogItem>;
-  getAdminJob(id: string): Promise<AdminJobItem>;
+  getAdminJob(id: string, opts?: { skipCache?: boolean }): Promise<AdminJobItem>;
   getAdminFile(id: string): Promise<AdminFileItem>;
   getAdminPrincipal(id: string): Promise<Principal>;
   getAdminAiTask(id: string): Promise<AdminAiTaskItem>;
@@ -192,7 +196,7 @@ export interface HubClientAdapter {
   sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
   setWindowState(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
   createCommandJob(deviceId: string, params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number; wait_sec?: number; summary?: string; reason?: string }): Promise<JobStatus>;
-  getJob(jobId: string, after?: number): Promise<JobStatus>;
+  getJob(jobId: string, after?: number, opts?: { skipCache?: boolean }): Promise<JobStatus>;
   cancelJob(jobId: string): Promise<void>;
   listDeviceFiles(deviceId: string, path: string): Promise<DeviceFileEntry[]>;
   readDeviceFile(deviceId: string, path: string): Promise<{ content: string; etag?: string; sha256?: string; size?: number }>;
@@ -341,36 +345,6 @@ async function fetchJson<T>(url: string, init: RequestInit): Promise<{ data: T; 
   return { data: (await res.text()) as T, headers: res.headers };
 }
 
-export async function bootstrapClient(params: {
-  hubUrl: string;
-  code: string;
-  name: string;
-  keys: UnlockedKeyMaterial;
-}): Promise<{ client_id: string }> {
-  const uri = '/api/v1/auth/bootstrap';
-  const body = JSON.stringify({
-    code: params.code.trim(),
-    name: params.name.trim(),
-    client_key: params.keys.clientPublicKey,
-    user_key: params.keys.userPublicKey,
-  });
-  const [clientSig, userSig] = await Promise.all([
-    signMcphubRequest(params.keys.clientPrivateKey, 'client', REGISTER_CHALLENGE, 'POST', uri, body),
-    signMcphubRequest(params.keys.userPrivateKey, 'user', REGISTER_CHALLENGE, 'POST', uri, body),
-  ]);
-  const { data } = await fetchJson<{ client_id: string }>(`${params.hubUrl}${uri}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Challenge': REGISTER_CHALLENGE,
-      'X-Client-Signature': clientSig,
-      'X-User-Signature': userSig,
-    },
-    body,
-  });
-  return data;
-}
-
 export async function startClientPairing(params: {
   hubUrl: string;
   name: string;
@@ -404,9 +378,9 @@ export async function pollClientPairing(params: {
   hubUrl: string;
   pairingId: string;
   pollSecret: string;
-}): Promise<{ state?: string; client_id?: string }> {
+}): Promise<{ status?: string; state?: string; client_id?: string }> {
   const uri = `/api/v1/pairing/${encodeURIComponent(params.pairingId)}`;
-  const { data } = await fetchJson<{ state?: string; client_id?: string }>(`${params.hubUrl}${uri}`, {
+  const { data } = await fetchJson<{ status?: string; state?: string; client_id?: string }>(`${params.hubUrl}${uri}`, {
     method: 'GET',
     headers: { 'X-Poll-Secret': params.pollSecret },
   });
@@ -454,6 +428,7 @@ export class McpHubApiClient implements HubClientAdapter {
   private readonly keys: UnlockedKeyMaterial;
   private readonly token: string;
   private readonly onReauthRequired?: () => Promise<boolean>;
+  private readonly onUnauthorized?: (err: HubApiError) => void;
   private readonly grantsEtagCache = new Map<string, string>();
 
   // ---- Phase 1 perf plumbing ----
@@ -472,6 +447,8 @@ export class McpHubApiClient implements HubClientAdapter {
   private challengePrefetch: Promise<void> | null = null;
   private liveScreenshotUnsupported = false;
   private reauthDeadlineMs: number | null = null;
+  private logoutTicket: { challenge: string; clientSig: string; at: number } | null = null;
+  private lastUnauthorizedNoticeAt = 0;
 
   constructor(opts: {
     hubUrl: string;
@@ -479,6 +456,8 @@ export class McpHubApiClient implements HubClientAdapter {
     keys: UnlockedKeyMaterial;
     token: string;
     onReauthRequired?: () => Promise<boolean>;
+    /** Called once (throttled) when the Hub rejects the session with 401 (unauthorized etc.). */
+    onUnauthorized?: (err: HubApiError) => void;
     /** Short in-memory GET cache TTL (default 20s, 0 disables). */
     cacheTtlMs?: number;
     /** Max concurrent signed requests (default 4). */
@@ -493,6 +472,7 @@ export class McpHubApiClient implements HubClientAdapter {
     this.keys = opts.keys;
     this.token = opts.token;
     this.onReauthRequired = opts.onReauthRequired;
+    this.onUnauthorized = opts.onUnauthorized;
     this.cacheTtlMs = opts.cacheTtlMs ?? 20_000;
     this.maxConcurrent = Math.max(1, opts.maxConcurrent ?? 4);
     this.retryBaseMs = opts.retryBaseMs ?? 350;
@@ -510,6 +490,19 @@ export class McpHubApiClient implements HubClientAdapter {
 
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+  }
+
+  /** Shows the re-login prompt at most once every 5 seconds for 401 responses (#3). */
+  private notifyUnauthorized(err: HubApiError): void {
+    if (!this.onUnauthorized) return;
+    const now = Date.now();
+    if (now - this.lastUnauthorizedNoticeAt < 5000) return;
+    this.lastUnauthorizedNoticeAt = now;
+    try {
+      this.onUnauthorized(err);
+    } catch {
+      // listener errors must never break requests
+    }
   }
 
   private backoffMs(attempt: number): number {
@@ -684,6 +677,8 @@ export class McpHubApiClient implements HubClientAdapter {
       headers?: Record<string, string>;
       needUserSig?: boolean;
       skipAutoReauth?: boolean;
+      /** Do not trigger the session-expired re-login prompt on 401 (used by auth calls). */
+      skipAuthPrompt?: boolean;
       /** Skip GET cache / in-flight dedupe (e.g. SSE or fresh reads). */
       skipCache?: boolean;
       signal?: AbortSignal;
@@ -753,6 +748,9 @@ export class McpHubApiClient implements HubClientAdapter {
             const ok = await this.onReauthRequired();
             if (ok) continue;
           }
+          if (err instanceof HubApiError && err.payload.status === 401 && !opts?.skipAuthPrompt) {
+            this.notifyUnauthorized(err);
+          }
           if (attempt < this.maxTries && isRetryableApiError(err) && !opts?.signal?.aborted) {
             await this.sleep(this.backoffMs(attempt));
             attempt += 1;
@@ -779,7 +777,7 @@ export class McpHubApiClient implements HubClientAdapter {
 
   private async signedFetchBlob(
     uri: string,
-    opts?: { skipAutoReauth?: boolean; signal?: AbortSignal; dedupe?: boolean },
+    opts?: { skipAutoReauth?: boolean; skipAuthPrompt?: boolean; signal?: AbortSignal; dedupe?: boolean },
   ): Promise<{ blob: Blob; contentType: string }> {
     const key = `BLOB ${uri}`;
     if (opts?.dedupe !== false) {
@@ -837,6 +835,9 @@ export class McpHubApiClient implements HubClientAdapter {
             const ok = await this.onReauthRequired();
             if (ok) continue;
           }
+          if (err instanceof HubApiError && err.payload.status === 401 && !opts?.skipAuthPrompt) {
+            this.notifyUnauthorized(err);
+          }
           if (attempt < this.maxTries && isRetryableApiError(err) && !opts?.signal?.aborted) {
             await this.sleep(this.backoffMs(attempt));
             attempt += 1;
@@ -862,6 +863,7 @@ export class McpHubApiClient implements HubClientAdapter {
     const { data } = await this.request<{ valid_until: string }>('POST', '/api/v1/auth/reauth', {
       needUserSig: true,
       skipAutoReauth: true,
+      skipAuthPrompt: true,
       skipCache: true,
     });
     if (data?.valid_until) this.noteReauthValidUntil(data.valid_until);
@@ -869,7 +871,44 @@ export class McpHubApiClient implements HubClientAdapter {
   }
 
   async logout(): Promise<void> {
-    await this.request<void>('POST', '/api/v1/auth/logout', { needUserSig: false, skipAutoReauth: true });
+    await this.request<void>('POST', '/api/v1/auth/logout', {
+      needUserSig: false,
+      skipAutoReauth: true,
+      skipAuthPrompt: true,
+    });
+  }
+
+  /**
+   * Best-effort logout on pagehide (#3): a Hub logout needs a one-time challenge signed with
+   * the client key, which cannot be awaited while the page is unloading. Pre-sign a ticket
+   * while the page is alive and refresh it before the challenge TTL runs out.
+   */
+  async prepareLogoutKeepalive(): Promise<void> {
+    if (this.logoutTicket && Date.now() - this.logoutTicket.at < 30_000) return;
+    const challenge = await this.acquireChallenge();
+    const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'POST', '/api/v1/auth/logout', '');
+    this.logoutTicket = { challenge, clientSig, at: Date.now() };
+  }
+
+  logoutKeepalive(): boolean {
+    if (!this.logoutTicket) return false;
+    const { challenge, clientSig } = this.logoutTicket;
+    // Single-use challenge: clear it so a normal logout later uses a fresh one.
+    this.logoutTicket = null;
+    try {
+      void fetch(`${this.hubUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        keepalive: true,
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          'X-Challenge': challenge,
+          'X-Client-Signature': clientSig,
+        },
+      }).catch(() => undefined);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async listClients(): Promise<ClientInfo[]> {
@@ -1126,9 +1165,11 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async getJob(jobId: string, after = 0): Promise<JobStatus> {
+  async getJob(jobId: string, after = 0, opts?: { skipCache?: boolean }): Promise<JobStatus> {
     const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<JobStatus>('GET', `/api/v1/jobs/${encodeURIComponent(jobId)}${q}`);
+    const { data } = await this.request<JobStatus>('GET', `/api/v1/jobs/${encodeURIComponent(jobId)}${q}`, {
+      skipCache: opts?.skipCache,
+    });
     return data;
   }
 
@@ -1933,8 +1974,10 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async getAdminJob(id: string): Promise<AdminJobItem> {
-    const { data } = await this.request<AdminJobItem>('GET', `/api/admin/jobs/${encodeURIComponent(id)}`);
+  async getAdminJob(id: string, opts?: { skipCache?: boolean }): Promise<AdminJobItem> {
+    const { data } = await this.request<AdminJobItem>('GET', `/api/admin/jobs/${encodeURIComponent(id)}`, {
+      skipCache: opts?.skipCache,
+    });
     return data;
   }
 
@@ -2024,7 +2067,11 @@ export class McpHubApiClient implements HubClientAdapter {
         }
       }
     }
-    if (!res.ok) throw await parseError(res);
+    if (!res.ok) {
+      const streamErr = await parseError(res);
+      if (streamErr.payload.status === 401) this.notifyUnauthorized(streamErr);
+      throw streamErr;
+    }
     params.onConnected?.();
     const reader = res.body?.getReader();
     if (!reader) return;

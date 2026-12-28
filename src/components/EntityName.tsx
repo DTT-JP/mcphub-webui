@@ -5,7 +5,7 @@ import { useHub } from '../context/HubContext';
 import { buildRouteUrl } from '../lib/route';
 
 const KIND_LABELS: Record<string, string> = {
-  admin: 'オーナー',
+  admin: 'オーナー (Owner)',
   human: '人間',
   ai: 'AI',
   device: 'PC',

@@ -10,7 +10,6 @@ import type {
   UnlockedKeyMaterial,
 } from '../types/mcphub';
 import {
-  bootstrapClient,
   HubApiError,
   loginWithKeys,
   McpHubApiClient,
@@ -105,12 +104,6 @@ interface HubContextValue {
 
   // Auth operations
   unlockAndLogin: (profileId: string, passphrase: string) => Promise<void>;
-  registerBootstrap: (params: {
-    hubUrl: string;
-    name: string;
-    code: string;
-    passphrase: string;
-  }) => Promise<KeyProfile>;
   beginPairing: (params: {
     hubUrl: string;
     name: string;
@@ -121,8 +114,13 @@ interface HubContextValue {
     pairingId: string;
     pollSecret: string;
     draft: KeyProfile;
+    /** Passphrase used to encrypt the saved profile; when present, approval logs in automatically. */
+    passphrase?: string;
   }) => Promise<{ completed: boolean; profile?: KeyProfile }>;
   enterSandbox: () => void;
+  /** True after a 401 from the Hub; UI shows the re-login prompt (#3). */
+  sessionExpired: boolean;
+  acknowledgeSessionExpired: () => void;
   lockScreen: (reason?: LockReason) => void;
   unlockScreen: (passphrase?: string) => Promise<void>;
   lockSession: (opts?: { callLogout?: boolean; silent?: boolean; reasonText?: string }) => Promise<void>;
@@ -209,6 +207,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const [entityIndex, setEntityIndex] = useState<Map<string, EntityInfo>>(() => new Map());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingReauth, setPendingReauth] = useState<PendingReauthState>({ open: false });
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [sseStatus, setSseStatus] = useState<SseStatus>('disconnected');
 
   const sseListenersRef = useRef<Set<(ev: AdminStreamEvent) => void>>(new Set());
@@ -452,7 +451,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         const principals = allPrincipals.length > 0 ? allPrincipals : await c.listPrincipals();
         const owner = principals.find((p) => p.kind === 'admin');
         if (!owner) {
-          pushToast({ tone: 'error', title: 'オーナー主体（admin）が見つかりません' });
+          pushToast({ tone: 'error', title: 'オーナー (Owner) 主体が見つかりません' });
           return false;
         }
         const current = await c.getGrants(owner.id);
@@ -781,6 +780,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setReauthValidUntil(null);
       reauthValidUntilRef.current = null;
       setPendingReauth({ open: false });
+      setSessionExpired(false);
       reauthResolverRef.current?.(false);
       reauthResolverRef.current = null;
       silentReauthPromiseRef.current = null;
@@ -905,9 +905,11 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         keys,
         token,
         onReauthRequired: () => runSilentHubReauth(),
+        onUnauthorized: () => setSessionExpired(true),
       });
       setActiveProfile(profile);
       setClient(api);
+      setSessionExpired(false);
       setSessionExpiresAt(expiresAt);
       const initialReauthUntil = new Date(now + 5 * 60_000).toISOString();
       reauthValidUntilRef.current = initialReauthUntil;
@@ -935,38 +937,6 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     [attachLiveClient, profiles, pushToast],
   );
 
-  const registerBootstrap = useCallback(
-    async (params: { hubUrl: string; name: string; code: string; passphrase: string }) => {
-      const normalized = normalizeHubUrl(params.hubUrl);
-      if (!normalized.ok) throw new Error(normalized.error);
-      if (!params.name.trim()) throw new Error('クライアント名を入力してください。');
-      if (!params.code.trim()) throw new Error('ブートストラップコードを入力してください。');
-      if (params.passphrase.length < 8) throw new Error('パスフレーズは8文字以上で設定してください。');
-
-      const keys = await generateKeyPairMaterial();
-      const { client_id } = await bootstrapClient({
-        hubUrl: normalized.url,
-        code: params.code,
-        name: params.name,
-        keys,
-      });
-      const profile = await encryptKeyProfile({
-        hubUrl: normalized.url,
-        clientId: client_id,
-        name: params.name.trim(),
-        passphrase: params.passphrase,
-        keys,
-      });
-      await saveKeyProfile(profile);
-      await refreshProfiles();
-      const login = await loginWithKeys({ hubUrl: profile.hubUrl, clientId: profile.clientId, keys });
-      attachLiveClient(profile, keys, login.token, login.expires_at);
-      pushToast({ tone: 'success', title: '初回クライアントを登録しました', detail: profile.clientId });
-      return profile;
-    },
-    [attachLiveClient, pushToast, refreshProfiles],
-  );
-
   const beginPairing = useCallback(async (params: { hubUrl: string; name: string; passphrase: string }) => {
     const normalized = normalizeHubUrl(params.hubUrl);
     if (!normalized.ok) throw new Error(normalized.error);
@@ -986,7 +956,13 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const checkPairing = useCallback(
-    async (params: { hubUrl: string; pairingId: string; pollSecret: string; draft: KeyProfile }) => {
+    async (params: {
+      hubUrl: string;
+      pairingId: string;
+      pollSecret: string;
+      draft: KeyProfile;
+      passphrase?: string;
+    }) => {
       const res = await pollClientPairing({
         hubUrl: params.hubUrl,
         pairingId: params.pairingId,
@@ -996,12 +972,27 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
         const saved: KeyProfile = { ...params.draft, clientId: res.client_id };
         await saveKeyProfile(saved);
         await refreshProfiles();
-        pushToast({ tone: 'success', title: 'ペアリングが承認されました', detail: `パスフレーズでロック解除してください。` });
+        if (params.passphrase) {
+          try {
+            const keys = await decryptKeyProfile(saved, params.passphrase);
+            const login = await loginWithKeys({ hubUrl: saved.hubUrl, clientId: saved.clientId, keys });
+            attachLiveClient(saved, keys, login.token, login.expires_at);
+            pushToast({ tone: 'success', title: '登録が承認され、ログインしました', detail: `${saved.name} · ${saved.hubUrl}` });
+          } catch (err) {
+            pushToast({
+              tone: 'warning',
+              title: '登録は承認されましたが自動ログインできませんでした',
+              detail: err instanceof Error ? err.message : 'ロック解除からログインしてください。',
+            });
+          }
+        } else {
+          pushToast({ tone: 'success', title: 'ペアリングが承認されました', detail: 'パスフレーズでロック解除してください。' });
+        }
         return { completed: true, profile: saved };
       }
       return { completed: false };
     },
-    [pushToast, refreshProfiles],
+    [attachLiveClient, pushToast, refreshProfiles],
   );
 
   const enterSandbox = useCallback(() => {
@@ -1017,6 +1008,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     setLockedWipeLeftSec(lockedWipeSec);
     setActiveProfile(null);
     setClient(sandbox);
+    setSessionExpired(false);
     setSessionExpiresAt(new Date(now + 12 * 3600_000).toISOString());
     const sandboxReauthUntil = new Date(now + 5 * 60_000).toISOString();
     reauthValidUntilRef.current = sandboxReauthUntil;
@@ -1024,17 +1016,57 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     finishAuthRedirect();
     pushToast({
       tone: 'info',
-      title: 'ローカル体験モードで開きました',
+      title: 'サンドボックスモードで開きました',
       detail: '実 Hub には接続していないプレビュー状態（サンプルデータ）です。',
     });
   }, [autoLockSec, finishAuthRedirect, lockedWipeSec, maxSessionAuthSec, pushToast]);
+
+  // Sandbox is hidden from the entry screen; reachable only via an explicit ?sandbox=1 URL (#17).
+  const sandboxAutoOpenedRef = useRef(false);
+  useEffect(() => {
+    if (client || sandboxAutoOpenedRef.current) return;
+    const params = new URLSearchParams(route.search);
+    if (params.get('sandbox') === '1') {
+      sandboxAutoOpenedRef.current = true;
+      enterSandbox();
+    }
+  }, [client, route.search, enterSandbox]);
+
+  // Pagehide best-effort logout (#3): pre-sign a logout ticket while alive, fire keepalive on unload.
+  useEffect(() => {
+    if (!client || client.isSandbox) return;
+    const api = client as HubClientAdapter & {
+      prepareLogoutKeepalive?: () => Promise<void>;
+      logoutKeepalive?: () => boolean;
+    };
+    let stopped = false;
+    const prepare = () => {
+      if (stopped) return;
+      void api.prepareLogoutKeepalive?.().catch(() => undefined);
+    };
+    prepare();
+    const timer = window.setInterval(prepare, 20_000);
+    const onPageHide = (ev: PageTransitionEvent) => {
+      // bfcache keeps the page alive and restorable — keep the session there.
+      if (ev.persisted) return;
+      api.logoutKeepalive?.();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [client]);
+
+  const acknowledgeSessionExpired = useCallback(() => setSessionExpired(false), []);
 
   const removeProfile = useCallback(
     async (id: string) => {
       await deleteKeyProfile(id);
       if (getLastProfileId() === id) setLastProfileId(null);
       if (activeProfileRef.current?.id === id) {
-        await lockSession({ callLogout: false, silent: true });
+        await lockSession({ callLogout: true, silent: true });
       }
       await refreshProfiles();
       pushToast({ tone: 'info', title: '鍵プロファイルを削除しました' });
@@ -1106,10 +1138,11 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       maxAuthLeftSec,
       lockedWipeLeftSec,
       unlockAndLogin,
-      registerBootstrap,
       beginPairing,
       checkPairing,
       enterSandbox,
+      sessionExpired,
+      acknowledgeSessionExpired,
       lockScreen,
       unlockScreen,
       lockSession,
@@ -1164,10 +1197,11 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       maxAuthLeftSec,
       lockedWipeLeftSec,
       unlockAndLogin,
-      registerBootstrap,
       beginPairing,
       checkPairing,
       enterSandbox,
+      sessionExpired,
+      acknowledgeSessionExpired,
       lockScreen,
       unlockScreen,
       lockSession,

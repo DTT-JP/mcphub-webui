@@ -98,7 +98,7 @@ export const GRANT_PRESETS: readonly GrantPreset[] = [
   },
   { id: 'files', label: 'ファイル一式', description: '読取・書込・削除', permissions: ['file.read', 'file.write', 'file.delete'] },
   { id: 'mail', label: 'メール', description: 'Hubメール送受信', permissions: ['mail.use'] },
-  { id: 'all', label: '全権限（11種）', description: 'オーナー向け全権限', permissions: ALL_PERMISSIONS },
+  { id: 'all', label: '全権限（11種）', description: 'オーナー (Owner) 向け全権限', permissions: ALL_PERMISSIONS },
 ] as const;
 
 export type StopScope = 'all' | 'principal' | 'device' | 'permission';
@@ -124,6 +124,10 @@ export interface ApprovalItem {
   payload_summary?: string;
   /** Structured detail of window_input / command payload (v0.2.1). */
   action_detail?: unknown;
+  /** v0.2.1 window target metadata (mcphub #33) for readable labels (#22). */
+  window_id?: string;
+  window_title?: string;
+  app?: string;
   job_id?: string;
   permissions: string[];
   summary: string;
@@ -772,6 +776,10 @@ export interface AdminJobItem {
   cwd?: string;
   timeout_sec?: number;
   elevated?: boolean;
+  /** Window target metadata returned by adminGetJob / listAdminJobs (mcphub #33, #22). */
+  window_id?: string;
+  window_title?: string;
+  app?: string;
 }
 
 export interface AdminSignItem {
@@ -1006,6 +1014,8 @@ export interface ScreenLogItem {
   device_name?: string;
   window_id: string;
   window_title?: string;
+  /** Application/process name paired with window_title in the unified label (#22). */
+  app?: string;
   capture_id: string;
   action: string;
   /** v0.2.1 structured input detail (coordinates, keys, text, window info ...). */

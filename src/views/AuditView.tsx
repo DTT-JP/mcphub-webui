@@ -480,7 +480,7 @@ export function AuditView() {
 
             <div className="space-y-1.5">
               <p className="text-xs font-medium text-slate-600 dark:text-slate-400">詳細</p>
-              <pre className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-all">
+              <pre className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-all [overflow-wrap:anywhere] overflow-x-auto max-w-full">
                 {selected.detail || '（詳細なし）'}
               </pre>
             </div>

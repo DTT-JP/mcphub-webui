@@ -6,6 +6,7 @@ import { getRouteParam, withRouteParams } from '../lib/route';
 import type { Cursor, DeviceInfo, Principal, ScreenLogItem } from '../types/mcphub';
 import { ActionDetailBlock } from '../components/ActionDetailBlock';
 import { EntityName } from '../components/EntityName';
+import { WindowLabel } from '../components/WindowLabel';
 import { RefLink } from '../components/RefLink';
 import {
   Button,
@@ -464,6 +465,7 @@ export function ScreenLogsView() {
                             actionDetail={log.action_detail}
                             windowTitle={log.window_title}
                             windowId={log.window_id}
+                            app={log.app}
                             className="mt-1.5 p-2"
                           />
                         )}
@@ -475,8 +477,8 @@ export function ScreenLogsView() {
                         <div>
                           <EntityName id={log.device_id} fallback={log.device_name} />
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 break-words">
-                          {log.window_title || (log.window_id ? `ウィンドウID ${log.window_id}` : '—')}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 break-words max-w-full min-w-0">
+                          <WindowLabel windowId={log.window_id} windowTitle={log.window_title} app={log.app} />
                         </div>
                       </td>
                       <td className="px-4 py-3 text-xs whitespace-nowrap">
@@ -540,12 +542,20 @@ export function ScreenLogsView() {
                     PC: <EntityName id={previewLog.device_id} fallback={previewLog.device_name} />
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{previewLog.window_title || previewLog.window_id || '—'}</span>
+                  <span className="min-w-0 break-words">
+                    <WindowLabel windowId={previewLog.window_id} windowTitle={previewLog.window_title} app={previewLog.app} showCopy />
+                  </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">{formatDateTime(previewLog.at)}</span>
                 </p>
                 {previewLog.action_detail != null && (
-                  <ActionDetailBlock actionDetail={previewLog.action_detail} className="mt-2" />
+                  <ActionDetailBlock
+                    actionDetail={previewLog.action_detail}
+                    windowTitle={previewLog.window_title}
+                    windowId={previewLog.window_id}
+                    app={previewLog.app}
+                    className="mt-2"
+                  />
                 )}
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   ログ詳細:{' '}

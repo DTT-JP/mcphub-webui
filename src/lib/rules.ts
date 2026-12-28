@@ -300,6 +300,55 @@ export function isScreenTarget(windowId: string): boolean {
   return /^monitor:\d{1,3}$/.test(windowId);
 }
 
+/**
+ * Mirrors DTT-JP/mcphub internal/hub/refs.go formatWindowLabel (#22).
+ * Unified window label: `タイトル（アプリ名） #ID`, falling back to `ウィンドウID <id>`.
+ * Screen targets use their human labels (`主モニタ全体` / `全モニタ` / `モニタ N`).
+ */
+export function formatWindowLabel(
+  windowId?: string | null,
+  windowTitle?: string | null,
+  app?: string | null,
+): string {
+  const id = (windowId ?? '').trim();
+  if (id === 'screen') return '主モニタ全体';
+  if (id === 'screen:all') return '全モニタ';
+  if (id.startsWith('monitor:') && id.length > 'monitor:'.length) return `モニタ ${id.slice('monitor:'.length)}`;
+  const title = (windowTitle ?? '').trim();
+  const appName = (app ?? '').trim();
+  if (title) {
+    if (appName) return `${title}（${appName}） #${id}`;
+    return `${title} #${id}`;
+  }
+  if (!id) return '';
+  return `ウィンドウID ${id}`;
+}
+
+/** Decodes mcphub JobStatus.output chunks (base64 data) into combined text for display (#9). */
+export function decodeJobOutputChunks(
+  chunks: readonly { stream?: string; data?: string }[] | null | undefined,
+): string {
+  if (!chunks || chunks.length === 0) return '';
+  const decodeBase64 = (raw: string): Uint8Array => {
+    try {
+      const bin = atob(raw);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    } catch {
+      return new Uint8Array();
+    }
+  };
+  const decoder = new TextDecoder();
+  return chunks
+    .map((c) => {
+      const bytes = decodeBase64(c.data ?? '');
+      const text = decoder.decode(bytes, { stream: true });
+      return text;
+    })
+    .join('');
+}
+
 export function normalizeSha256IfMatch(raw?: string): string | undefined {
   if (!raw) return undefined;
   const cleaned = raw.trim().replace(/^"+|"+$/g, '').toLowerCase();
@@ -402,8 +451,8 @@ export function mergeGlobalAllowGrants(existing: Grant[], toAdd: readonly Permis
  * 1) Disabled / emergency stop / forbidden sign (AI only, non device.view) -> deny
  * 2) Matching grants (device, case-insensitive path prefix, expiry): deepest wins; ties: deny > approve > allow
  *    file.delete falls back to file.write when unmatched (AI becomes approve), and denies if child write is denied
- * 3) admin has NO entry in defaults — explicit grants are required for /api/v1/* endpoints
- * 4) Default table fallback (human: device.view/call.create/mail.use; ai: mail.use; admin: none)
+ * 3) Owner (admin) defaults to every permission (mcphub D-2 forced initial grants + authz defaults)
+ * 4) Default table fallback (human: device.view/call.create/mail.use; ai: mail.use; admin: all 11 permissions)
  */
 export function simulatePermission(input: {
   principalKind: PrincipalKind;
@@ -461,8 +510,8 @@ export function simulatePermission(input: {
   }
   if (input.principalKind === 'admin') {
     return {
-      decision: 'deny',
-      reason: 'mcphub v0.2.0 では持ち主（admin）にも /api/v1/* の初期権限がありません。明示的な許可付与が必要です。',
+      decision: 'allow',
+      reason: 'オーナー (Owner) は全権限が初期許可されています（明示的な拒否・停止が優先）。',
     };
   }
   return { decision: 'deny', reason: '一致する付与がなく、初期値で拒否されます。' };
@@ -557,7 +606,7 @@ export function classifyApiError(err: ApiErrorPayload): {
     case 'forbidden':
       return {
         title: '権限が不足しています',
-        guidance: 'mcphub v0.2.0 でもオーナー（admin）に /api/v1/* の明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
+        guidance: 'オーナー (Owner) は初期許可ですが、明示的な拒否や緊急停止がないか主体・権限画面で確認してください。',
         tone: 'error',
       };
     case 'permission_stopped':
@@ -575,7 +624,7 @@ export function classifyApiError(err: ApiErrorPayload): {
     case 'locked':
       return {
         title: 'このスレッドはロックされています',
-        guidance: '管理者は投稿できますが、AI などは投稿できません。掲示板でロックを解除できます。',
+        guidance: 'オーナー (Owner) は投稿できますが、AI などは投稿できません。掲示板でロックを解除できます。',
         tone: 'warning',
       };
     case 'PAIRING_INVALID_CODE':
@@ -1029,11 +1078,10 @@ function keysLabel(value: unknown, rec?: Record<string, unknown> | null): string
 function windowSuffix(rec: Record<string, unknown> | null): string {
   if (!rec) return '';
   const title = typeof rec.window_title === 'string' ? rec.window_title.trim() : '';
+  const app = typeof rec.app === 'string' ? rec.app.trim() : '';
   const id = typeof rec.window_id === 'string' ? rec.window_id.trim() : '';
   if (!title && !id) return '';
-  if (title && id) return ` · ウィンドウ「${truncateForSummary(title, 28)}」(${id})`;
-  if (title) return ` · ウィンドウ「${truncateForSummary(title, 28)}」`;
-  return ` · ウィンドウID ${id}`;
+  return ` · ${formatWindowLabel(id, title ? truncateForSummary(title, 28) : '', app)}`;
 }
 
 function formatSingleActionRecord(rec: Record<string, unknown>, opts: Required<InputActionSummaryOptions>): string {

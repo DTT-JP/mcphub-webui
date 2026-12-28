@@ -35,7 +35,7 @@ import {
 type KindFilter = 'all' | 'admin' | 'ai' | 'device';
 
 const KIND_LABELS: Record<'admin' | 'ai' | 'device', string> = {
-  admin: '管理者 (Admin)',
+  admin: 'オーナー (Owner)',
   ai: 'AI',
   device: 'PC (Device)',
 };
@@ -915,7 +915,7 @@ export function PrincipalsView() {
                       </button>
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      パスが深い指定が優先され、同じ深さでは「拒否 &gt; 承認必須 &gt; 許可」。mcphub v0.1.5 ではオーナー（admin）にも /api/v1/* の初期権限がないため、明示的な許可付与が必要です。
+                      パスが深い指定が優先され、同じ深さでは「拒否 &gt; 承認必須 &gt; 許可」。オーナー (Owner) は全権限が初期許可されますが、明示的な拒否・停止が優先されます。
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -950,7 +950,7 @@ export function PrincipalsView() {
                       onClick={() => handleApplyPreset(preset.id)}
                       title={preset.description}
                     >
-                      {preset.id === 'all' ? '全権限を追加（オーナー向け）' : preset.label}
+                      {preset.id === 'all' ? '全権限を追加（オーナー (Owner) 向け）' : preset.label}
                     </Button>
                   ))}
                   {selected.kind !== 'admin' && (
@@ -1023,7 +1023,7 @@ export function PrincipalsView() {
                 {grants.length === 0 ? (
                   <p className="text-sm text-slate-500 dark:text-slate-400 py-4">
                     {selected.kind === 'admin'
-                      ? '個別の権限ルールがありません。mcphub v0.1.5 では /api/v1/*（PC一覧・共有ファイル等）がすべて拒否されます。「全権限を追加（オーナー向け）」から保存してください。'
+                      ? '個別の権限ルールがありません。オーナー (Owner) は全権限が初期許可されます（明示的な拒否・停止が優先）。'
                       : '個別の権限ルールはありません（既定値ルールが適用されます）。'}
                   </p>
                 ) : (
