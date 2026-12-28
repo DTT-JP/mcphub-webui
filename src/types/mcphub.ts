@@ -103,17 +103,24 @@ export interface StopEntry {
 
 export interface ApprovalItem {
   id: string;
+  cursor?: Cursor;
   requester_id: string;
   job_id?: string;
   permissions: string[];
   summary: string;
-  /** Omitted by mcphub GET /api/admin/approvals (server always filters WHERE state='pending'). */
+  /** v0.2.0 returns state (pending/allowed/denied/expired). Older Hubs omitted it for pending-only lists. */
   state?: string;
   device_id?: string;
   path?: string;
   file_id?: string;
   expires_at?: string;
   valid_until?: string;
+  /** v0.2.0 approval metadata */
+  reason?: string;
+  risk?: 'low' | 'medium' | 'high' | 'critical' | string;
+  decided_by?: string;
+  decided_at?: string;
+  decision_reason?: string;
 }
 
 export interface OAuthRequestDetail {
@@ -121,6 +128,15 @@ export interface OAuthRequestDetail {
   client_id: string;
   redirect_uri: string;
   expires_at: string;
+}
+
+/**
+ * Response from POST /api/admin/oauth/requests/{id} in mcphub v0.1.6+.
+ * Hub internal/hub/oauth.go returns {"redirect_uri": "...", "principal_id": "..."}.
+ */
+export interface OAuthDecisionResult {
+  redirect_uri: string;
+  principal_id?: string;
 }
 
 export interface SettingBound {
@@ -271,9 +287,12 @@ export type WindowInputMode = 'text' | 'paste' | 'type_keys';
 
 export interface CallItem {
   seq: number;
+  cursor?: Cursor;
   id: string;
   creator_id?: string;
+  creator_name?: string;
   target_id: string;
+  target_name?: string;
   kind?: CallKind | string;
   urgency: Urgency | string;
   state: CallState;
@@ -285,22 +304,103 @@ export interface CallItem {
   updated_at: string;
 }
 
+export interface CreatedCall {
+  id: string;
+  target_id: string;
+  urgency: string;
+  requested_urgency?: string;
+  downgraded_reason?: string;
+  expires_at?: string;
+}
+
+export interface CreateCallResult {
+  id: string;
+  call_id?: string;
+  urgency?: string;
+  expires_at?: string;
+  requested_urgency?: string;
+  downgraded_reason?: string;
+}
+
+export type MailRefType =
+  | 'file'
+  | 'device'
+  | 'call'
+  | 'mail'
+  | 'board'
+  | 'job'
+  | 'approval'
+  | 'principal'
+  | 'other';
+
+export const MAIL_REF_TYPES: readonly MailRefType[] = [
+  'file',
+  'device',
+  'call',
+  'mail',
+  'board',
+  'job',
+  'approval',
+  'principal',
+  'other',
+] as const;
+
+export interface MailRef {
+  type: MailRefType | string;
+  id: string;
+  label?: string;
+}
+
+export type MailPriority = 'info' | 'normal' | 'urgent';
+export const MAIL_PRIORITIES: readonly MailPriority[] = ['info', 'normal', 'urgent'] as const;
+
+export type MailStatusTag = '' | 'started' | 'progress' | 'blocked' | 'done';
+export const MAIL_STATUS_TAGS: readonly MailStatusTag[] = ['', 'started', 'progress', 'blocked', 'done'] as const;
+
+export interface MailAttachmentInfo {
+  id: string;
+  name: string;
+  size: number;
+  version?: number;
+}
+
 export interface MailItem {
   seq: number;
+  cursor?: Cursor;
   id: string;
   sender_id: string;
+  sender_name?: string;
+  from_id?: string;
   subject: string;
   body: string;
   reply_to?: string;
   urgency?: string;
+  thread_id?: string;
+  priority?: MailPriority | string;
+  status_tag?: MailStatusTag | string;
+  refs?: MailRef[];
+  sent_at?: string;
   attachment_ids?: string[];
+  attachments?: MailAttachmentInfo[];
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  to_names?: Record<string, string>;
+  cc_names?: Record<string, string>;
+  bcc_names?: Record<string, string>;
+  is_bcc?: boolean;
   created_at: string;
   read_at?: string;
 }
 
+export type ThinkingLevel = '' | 'minimal' | 'low' | 'medium' | 'high';
+export const THINKING_LEVELS: readonly Exclude<ThinkingLevel, ''>[] = ['minimal', 'low', 'medium', 'high'] as const;
+
 export interface AiTaskItem {
+  id?: string;
+  cursor?: Cursor;
   task_id: string;
-  state: 'queued' | 'running' | 'succeeded' | 'failed' | string;
+  state: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | string;
   prompt?: string;
   model?: string;
   result?: string;
@@ -308,9 +408,87 @@ export interface AiTaskItem {
   created_at?: string;
 }
 
-export interface PaginatedResponse<T> {
+/** mcphub v0.1.8+ list envelopes return opaque `cur_...` strings for next_after/next_before. */
+export type Cursor = string | number;
+
+export interface ListEnvelope<T> {
   items: T[];
-  next_after: number;
+  order?: 'asc' | 'desc' | string;
+  has_more?: boolean;
+  next_before?: Cursor;
+  next_after?: Cursor;
+}
+
+export type PaginatedResponse<T> = ListEnvelope<T>;
+
+export interface ListQueryParams {
+  order?: 'asc' | 'desc';
+  limit?: number;
+  before?: Cursor;
+  after?: Cursor;
+  q?: string;
+  since?: string;
+  until?: string;
+}
+
+export interface ApprovalListParams extends ListQueryParams {
+  status?: 'pending' | 'allowed' | 'denied' | 'expired' | 'all';
+  state?: string;
+  from?: string;
+  risk?: string;
+}
+
+export interface CallListParams extends ListQueryParams {
+  status?: string;
+  unread_only?: boolean;
+  from?: string;
+  to?: string;
+}
+
+export interface MailListParams extends ListQueryParams {
+  box?: 'inbox' | 'sent' | 'all';
+  thread_id?: string;
+  unread_only?: boolean;
+  from?: string;
+  to?: string;
+  ai_to_ai?: boolean;
+}
+
+export interface AuditListParams extends ListQueryParams {
+  actor?: string;
+  action?: string;
+  target?: string;
+  result?: 'allow' | 'deny' | 'all' | string;
+  allowed?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface BoardListParams extends ListQueryParams {
+  pinned?: boolean;
+  author?: string;
+}
+
+export interface FileListParams extends ListQueryParams {
+  include_history?: boolean;
+  owner?: string;
+  tag?: string;
+}
+
+export interface JobListParams extends ListQueryParams {
+  device_id?: string;
+  status?: string;
+}
+
+export interface AdminAiTaskListParams extends ListQueryParams {
+  principal?: string;
+  status?: string;
+  model?: string;
+}
+
+export interface AiTaskListParams extends ListQueryParams {
+  status?: string;
+  model?: string;
 }
 
 export interface ApiErrorPayload {
@@ -388,34 +566,119 @@ export interface AdminOverview {
 
 export interface AdminMailItem {
   seq: number;
+  cursor?: Cursor;
   id: string;
   sender_id: string;
+  sender_name?: string;
+  from_id?: string;
   subject: string;
   excerpt: string;
   reply_to?: string;
   urgency?: string;
+  thread_id?: string;
+  priority?: MailPriority | string;
+  status_tag?: MailStatusTag | string;
+  refs?: MailRef[];
+  sent_at?: string;
+  attachment_ids?: string[];
+  attachments?: MailAttachmentInfo[];
   recipients: string[];
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  to_names?: Record<string, string>;
+  cc_names?: Record<string, string>;
+  bcc_names?: Record<string, string>;
+  is_bcc?: boolean;
   created_at: string;
 }
 
 export interface AdminMailRecipientStatus {
   principal_id: string;
+  role?: 'to' | 'cc' | 'bcc' | string;
+  name?: string;
   read: boolean;
   read_at?: string;
 }
 
 export interface AdminMailDetail {
   seq: number;
+  cursor?: Cursor;
   id: string;
   sender_id: string;
+  sender_name?: string;
+  from_id?: string;
   subject: string;
   body: string;
   reply_to?: string;
   urgency?: string;
+  thread_id?: string;
+  priority?: MailPriority | string;
+  status_tag?: MailStatusTag | string;
+  refs?: MailRef[];
+  sent_at?: string;
   created_at: string;
   recipients: AdminMailRecipientStatus[];
+  read_status?: AdminMailRecipientStatus[];
+  my_read_at?: string;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  to_names?: Record<string, string>;
+  cc_names?: Record<string, string>;
+  bcc_names?: Record<string, string>;
+  is_bcc?: boolean;
   attachment_ids: string[];
+  attachments?: MailAttachmentInfo[];
 }
+
+export interface MailNotificationSummary {
+  to: boolean;
+  cc: boolean;
+  bcc: boolean;
+  notified_ids: string[];
+  call_ids: string[];
+}
+
+export interface SendMailResult {
+  id: string;
+  mail_id?: string;
+  thread_id?: string;
+  from_id?: string;
+  sent_at?: string;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  attachment_ids?: string[];
+  refs?: MailRef[];
+  calls: CreatedCall[];
+  notification?: MailNotificationSummary;
+}
+
+export interface SendMailParams {
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body: string;
+  attachment_ids?: string[];
+  reply_to?: string;
+  urgency?: string;
+  priority?: MailPriority | string;
+  thread_id?: string;
+  status_tag?: MailStatusTag | string;
+  notify_to?: boolean;
+  notify_cc?: boolean;
+  notify_bcc?: boolean;
+  refs?: MailRef[];
+  create_call?: boolean;
+  not_before?: string;
+  expires_at?: string;
+  detail_ref?: string;
+}
+
+// /api/v1/mail-and-call does NOT accept `create_call` (calls are always created for notify targets).
+export type SendMailAndCallParams = Omit<SendMailParams, 'create_call'>;
 
 export interface AdminFileItem extends SharedFileItem {
   logical_id?: string;
@@ -446,6 +709,7 @@ export interface UploadItem {
 }
 
 export interface AdminJobItem {
+  cursor?: Cursor;
   id: string;
   device_id: string;
   requester_id: string;
@@ -467,6 +731,7 @@ export interface AdminSignItem {
 }
 
 export interface AdminAiTaskItem {
+  cursor?: Cursor;
   id: string;
   requester_id: string;
   state: string;
@@ -524,6 +789,7 @@ export interface PendingPairingItem {
 
 export interface BoardThreadItem {
   seq: number;
+  cursor?: Cursor;
   id: string;
   title: string;
   creator_id: string;
@@ -577,14 +843,234 @@ export interface DirectoryEntry {
   name: string;
   kind: PrincipalKind;
   disabled: boolean;
+  online?: boolean;
+  mail_enabled?: boolean;
   wake_policy?: string;
   wake_detail?: string;
-  last_seen_at?: string;
+  last_seen_at?: string | null;
 }
 
-export interface MailAndCallResult {
-  mail_id: string;
-  calls: Array<{ id: string; target_id: string; urgency: string; expires_at?: string }>;
+export type MailAndCallResult = SendMailResult;
+
+/* ---- mcphub v0.1.8 / v0.2.0 Monitoring, Briefing, Screen Logs & Access ---- */
+
+export type ActivityKind = 'mail' | 'call' | 'board' | 'file' | 'cmd' | 'input' | 'approval' | 'stop';
+
+export const ACTIVITY_KINDS: readonly ActivityKind[] = [
+  'mail',
+  'call',
+  'board',
+  'file',
+  'cmd',
+  'input',
+  'approval',
+  'stop',
+] as const;
+
+export const ACTIVITY_KIND_LABELS: Record<ActivityKind, string> = {
+  mail: 'メール',
+  call: '呼び出し',
+  board: '掲示板',
+  file: 'ファイル',
+  cmd: 'コマンド',
+  input: '画面入力',
+  approval: '承認',
+  stop: '緊急停止',
+};
+
+export interface ActivityItem {
+  id: string;
+  cursor?: Cursor;
+  kind: ActivityKind | string;
+  at: string;
+  actor_id: string;
+  actor_name?: string;
+  actor_kind?: string;
+  target_id: string;
+  target_name?: string;
+  target_kind?: string;
+  ai_to_ai: boolean;
+  flagged: boolean;
+  flag_reason?: string;
+  summary: string;
+  ref_type?: string;
+  ref_id?: string;
+  reviewed: boolean;
+  review_status?: 'ok' | 'note' | string;
+  review_note?: string;
+  reviewed_by?: string;
+  reviewed_at?: string;
+}
+
+export interface ActivityListParams extends ListQueryParams {
+  kind?: string;
+  only_ai_to_ai?: boolean;
+  flagged?: boolean;
+  actor?: string;
+  target?: string;
+}
+
+export interface ActivityReviewResult {
+  id: string;
+  reviewed: boolean;
+  review_status: 'ok' | 'note' | string;
+  review_note: string;
+  reviewed_by: string;
+  reviewed_at: string;
+}
+
+export interface AdminBadges {
+  pending_approvals: number;
+  pending_pairings: number;
+  pending_oauth: number;
+  unread_calls: number;
+  flagged_activity: number;
+  active_stops: number;
+}
+
+export interface ScreenLogItem {
+  seq: number;
+  cursor?: Cursor;
+  id: string;
+  at: string;
+  actor_id: string;
+  actor_kind: string;
+  device_id: string;
+  window_id: string;
+  capture_id: string;
+  action: string;
+  has_image: boolean;
+  size: number;
+  mime?: string;
+  width?: number;
+  height?: number;
+  image_url?: string;
+}
+
+export interface ScreenLogListParams extends ListQueryParams {
+  device_id?: string;
+  actor_id?: string;
+  has_image?: boolean;
+}
+
+export interface BriefingDevice {
+  id: string;
+  name: string;
+  online: boolean;
+  stopped: boolean;
+  sign: string;
+  os: string;
+  display: string;
+  capabilities: string[];
+}
+
+export interface BriefingStop {
+  scope: string;
+  target?: string;
+  reason?: string;
+}
+
+export interface BriefingPermissionsSummary {
+  allow: string[];
+  approve: string[];
+  deny: string[];
+}
+
+export interface BriefingResponse {
+  me: {
+    id: string;
+    name: string;
+    kind: PrincipalKind;
+    board_id?: string;
+  };
+  unread_calls: number;
+  unread_mail: number;
+  devices: BriefingDevice[];
+  active_stops: BriefingStop[];
+  permissions_summary: BriefingPermissionsSummary;
+}
+
+export interface AccessCheckRequest {
+  permission: PermissionName | string;
+  device_id?: string;
+  path?: string;
+}
+
+export interface AccessCheckResult {
+  decision: 'allow' | 'require_approval' | 'deny' | 'stopped' | string;
+  allowed_now: boolean;
+  needs_approval: boolean;
+  stopped: boolean;
+  reason: string;
+}
+
+export interface GuideSummary {
+  id: string;
+  title: string;
+  summary: string;
+}
+
+export interface GuideDetail extends GuideSummary {
+  body: string;
+}
+
+export interface ClipboardJobResponse {
+  text?: string;
+  job_id?: string;
+  state?: string;
+  approval_id?: string;
+}
+
+export interface UIElementRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface UIElement {
+  id: string;
+  role: string;
+  name?: string;
+  value?: string;
+  enabled: boolean;
+  focused?: boolean;
+  bounds?: UIElementRect;
+  bounds_norm?: UIElementRect;
+  center?: { x: number; y: number };
+  children?: UIElement[];
+}
+
+export type WindowElementsResponse = UIElement[] | { job_id?: string; state?: string; approval_id?: string };
+
+export type DeviceOS = '' | 'windows' | 'macos' | 'linux' | 'android' | 'ios';
+export const DEVICE_OS_OPTIONS: readonly DeviceOS[] = ['', 'windows', 'macos', 'linux', 'android', 'ios'] as const;
+
+export type DeviceDisplay = '' | 'desktop' | 'x11' | 'wayland' | 'mobile' | 'headless';
+export const DEVICE_DISPLAY_OPTIONS: readonly DeviceDisplay[] = ['', 'desktop', 'x11', 'wayland', 'mobile', 'headless'] as const;
+
+export interface DeviceCapabilities {
+  os: DeviceOS | string;
+  display: DeviceDisplay | string;
+  capabilities: string[];
+}
+
+export interface BoardRotateParams {
+  notify_mail?: boolean;
+  notify_call?: boolean;
+  subject?: string;
+  body?: string;
+  message?: string;
+  urgency?: Urgency | string;
+}
+
+export interface BoardRotateResult {
+  principal_id: string;
+  board_id: string;
+  mail_id?: string;
+  call_id?: string;
+  notified_mail: boolean;
+  notified_call: boolean;
 }
 
 export interface WriteTextFileResult {

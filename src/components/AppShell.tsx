@@ -1,10 +1,13 @@
 import { useState } from 'react';
 import {
   Activity,
+  BookOpen,
   Bot,
   CheckSquare,
+  Eye,
   FileText,
   FolderOpen,
+  Image,
   KeyRound,
   Lock,
   Mail,
@@ -43,6 +46,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     maxAuthLeftSec,
     pendingApprovalsCount,
     activeStopsCount,
+    badges,
     lockScreen,
     lockSession,
     triggerReauthModal,
@@ -51,8 +55,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const nextLockLeftSec = Math.min(idleLockLeftSec, maxAuthLeftSec);
 
+  const pendingClientAuthCount = (badges?.pending_pairings ?? 0) + (badges?.pending_oauth ?? 0);
   const navItems: NavItem[] = [
     { path: '/', label: '概要', icon: Activity, group: '運用' },
+    {
+      path: '/activity',
+      label: '見守りタイムライン',
+      icon: Eye,
+      group: '運用',
+      badge: badges && badges.flagged_activity > 0 ? badges.flagged_activity : undefined,
+      badgeTone: 'error',
+    },
     {
       path: '/approvals',
       label: '承認待ち',
@@ -70,11 +83,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       badgeTone: 'error',
     },
     { path: '/devices', label: 'PC・画面操作', icon: Monitor, group: 'リソース' },
+    { path: '/screen-logs', label: '画面操作ログ', icon: Image, group: 'リソース' },
     { path: '/files', label: '共有ファイル', icon: FolderOpen, group: 'リソース' },
-    { path: '/comms', label: '呼び出し・メール', icon: Mail, group: 'リソース' },
+    {
+      path: '/comms',
+      label: '呼び出し・メール',
+      icon: Mail,
+      group: 'リソース',
+      badge: badges && badges.unread_calls > 0 ? badges.unread_calls : undefined,
+      badgeTone: 'warn',
+    },
     { path: '/ai', label: 'AI タスク', icon: Bot, group: 'リソース' },
+    { path: '/briefing', label: 'ブリーフィング・ガイド', icon: BookOpen, group: 'リソース' },
     { path: '/principals', label: '主体・権限', icon: Shield, group: '管理' },
-    { path: '/clients', label: 'クライアント管理', icon: Smartphone, group: '管理' },
+    {
+      path: '/clients',
+      label: 'クライアント管理',
+      icon: Smartphone,
+      group: '管理',
+      badge: pendingClientAuthCount > 0 ? pendingClientAuthCount : undefined,
+      badgeTone: 'warn',
+    },
     { path: '/settings', label: '設定値', icon: Settings, group: '管理' },
     { path: '/audit', label: '監査ログ', icon: FileText, group: '管理' },
     { path: '/keys', label: '鍵・接続設定', icon: KeyRound, group: 'ローカル' },

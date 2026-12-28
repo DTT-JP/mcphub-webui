@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink, ShieldCheck } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatDateTime, isCimdClientId, isSafeRedirectUrl } from '../lib/rules';
+import { formatDateTime, getOAuthRedirectUri, isCimdClientId, isSafeRedirectUrl } from '../lib/rules';
 import type { OAuthRequestDetail } from '../types/mcphub';
 import { Button, ErrorNotice, PageHeader, SkeletonRows } from './ui';
 
@@ -15,6 +15,7 @@ export function OAuthConsentView() {
   const [error, setError] = useState<string | null>(null);
   const [deciding, setDeciding] = useState(false);
   const [redirectResult, setRedirectResult] = useState<string | null>(null);
+  const [grantedPrincipalId, setGrantedPrincipalId] = useState<string | null>(null);
 
   const load = async () => {
     if (!client || !requestId) {
@@ -42,16 +43,20 @@ export function OAuthConsentView() {
     setDeciding(true);
     try {
       const res = await client.decideOAuth(requestId, decision);
-      if (!isSafeRedirectUrl(res.redirect_url)) {
+      // mcphub v0.1.6+ returns {"redirect_uri": "...", "principal_id": "..."}.
+      // The old code read `redirect_url`, which was undefined and tripped the scheme guard.
+      const redirectUri = getOAuthRedirectUri(res);
+      if (!redirectUri || !isSafeRedirectUrl(redirectUri)) {
         throw new Error('返却されたリダイレクト先 URL のスキームが安全ではないため遷移を中止しました。');
       }
-      setRedirectResult(res.redirect_url);
+      setRedirectResult(redirectUri);
+      setGrantedPrincipalId(res.principal_id ?? null);
       pushToast({
         tone: decision === 'allow' ? 'success' : 'info',
         title: decision === 'allow' ? 'OAuth 接続を許可しました' : 'OAuth 接続を拒否しました',
       });
       if (!client.isSandbox) {
-        window.location.assign(res.redirect_url);
+        window.location.assign(redirectUri);
       }
     } catch (err) {
       handleError(err, 'OAuth 判定の送信に失敗しました');
@@ -132,6 +137,11 @@ export function OAuthConsentView() {
               <p className="text-xs font-mono break-all text-green-800 dark:text-green-300">
                 {redirectResult}
               </p>
+              {grantedPrincipalId && (
+                <p className="text-xs font-mono text-green-800 dark:text-green-300">
+                  紐付け主体 (principal_id): {grantedPrincipalId}
+                </p>
+              )}
               <div className="flex flex-wrap gap-2 pt-2">
                 <Button size="sm" variant="secondary" onClick={() => navigate('/')}>
                   概要に戻る

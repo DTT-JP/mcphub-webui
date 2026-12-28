@@ -32,6 +32,7 @@ export function OverviewView() {
     ownerGrants,
     ownerGrantsLoaded,
     grantOwnerPermissions,
+    badges,
     pushToast,
     handleError,
   } = useHub();
@@ -59,7 +60,7 @@ export function OverviewView() {
         client.listDevices().catch(() => [] as DeviceInfo[]),
         client.listAdminCalls(0).catch(() => client.listCalls(0).catch(() => ({ items: [] as CallItem[], next_after: 0 }))),
         client.listMail(0).catch(() => ({ items: [] as MailItem[], next_after: 0 })),
-        fetchAllLatestAudit((after) => client.listAudit(after)).catch(() => ({
+        fetchAllLatestAudit((after) => client.listAudit({ order: 'asc', limit: 200, after })).catch(() => ({
           items: [] as AuditEntry[],
           nextAfter: 0,
           pagesLoaded: 0,
@@ -263,6 +264,21 @@ export function OverviewView() {
                 </button>
               </>
             )}
+            <button
+              type="button"
+              onClick={() => navigate('/activity')}
+              className={`hover:text-slate-900 dark:hover:text-slate-100 ${
+                badges && badges.flagged_activity > 0 ? 'text-red-700 dark:text-red-400 font-medium' : ''
+              }`}
+            >
+              見守り要注意 <span className="font-mono font-semibold tabular-nums">{badges?.flagged_activity ?? 0}</span>
+            </button>
+            <button type="button" onClick={() => navigate('/screen-logs')} className="hover:text-slate-900 dark:hover:text-slate-100">
+              画面操作ログ
+            </button>
+            <button type="button" onClick={() => navigate('/briefing')} className="hover:text-slate-900 dark:hover:text-slate-100">
+              ブリーフィング・ガイド
+            </button>
           </div>
           {pendingPairings.length > 0 && (
             <button

@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Monitor, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
+import { AlertTriangle, Monitor, Plus, RefreshCw, RotateCw, Save, Trash2 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
 import { formatDateTime, mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
   GRANT_PRESETS,
+  type AccessCheckResult,
+  type BoardRotateResult,
   type Grant,
   type GrantEffect,
   type PermissionName,
   type Principal,
   type TokenInfo,
+  type Urgency,
 } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
@@ -25,6 +28,7 @@ import {
   SegmentedTabs,
   SkeletonRows,
   StatusText,
+  textareaClass,
 } from '../components/ui';
 
 type KindFilter = 'all' | 'admin' | 'ai' | 'device';
@@ -64,6 +68,20 @@ export function PrincipalsView() {
   const [wakePolicy, setWakePolicy] = useState('');
   const [wakeDetail, setWakeDetail] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
+
+  // v0.2.0 rename, individual board_id rotation & Hub-side access pre-check
+  const [renameName, setRenameName] = useState('');
+  const [renaming, setRenaming] = useState(false);
+  const [rotateMail, setRotateMail] = useState(false);
+  const [rotateCall, setRotateCall] = useState(false);
+  const [rotateSubject, setRotateSubject] = useState('');
+  const [rotateBody, setRotateBody] = useState('');
+  const [rotateMessage, setRotateMessage] = useState('');
+  const [rotateUrgency, setRotateUrgency] = useState<Urgency>('normal');
+  const [rotating, setRotating] = useState(false);
+  const [rotateResult, setRotateResult] = useState<BoardRotateResult | null>(null);
+  const [serverCheck, setServerCheck] = useState<AccessCheckResult | null>(null);
+  const [checkingServer, setCheckingServer] = useState(false);
 
   // Grants matrix & ETag state
   const [grants, setGrants] = useState<Grant[]>([]);
@@ -134,6 +152,13 @@ export function PrincipalsView() {
   useEffect(() => {
     void loadPrincipals();
   }, [client]);
+
+  useEffect(() => {
+    const target = principals.find((p) => p.id === selectedId);
+    setRenameName(target?.name ?? '');
+    setRotateResult(null);
+    setServerCheck(null);
+  }, [selectedId]);
 
   useEffect(() => {
     setIssuedSecret(null);
@@ -282,6 +307,65 @@ export function PrincipalsView() {
       handleError(err);
     } finally {
       setSavingMeta(false);
+    }
+  };
+
+  const handleRenamePrincipal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !selected || !renameName.trim()) return;
+    setRenaming(true);
+    try {
+      await client.renamePrincipal(selected.id, renameName.trim());
+      pushToast({ tone: 'success', title: '主体名を変更しました', detail: renameName.trim() });
+      await loadPrincipals();
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const handleRotateBoard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !selected) return;
+    setRotating(true);
+    try {
+      const res = await client.rotateBoardId(selected.id, {
+        notify_mail: rotateMail,
+        notify_call: rotateCall,
+        subject: rotateSubject.trim() || undefined,
+        body: rotateBody.trim() || undefined,
+        message: rotateMessage.trim() || undefined,
+        urgency: rotateUrgency,
+      });
+      setRotateResult(res);
+      pushToast({
+        tone: 'success',
+        title: '個別ボードIDを再発行しました',
+        detail: res.notified_mail || res.notified_call ? '通知も送信しました' : '新しい board_id は下に表示しています',
+      });
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setRotating(false);
+    }
+  };
+
+  const handleServerAccessCheck = async () => {
+    if (!client || !selected) return;
+    setCheckingServer(true);
+    setServerCheck(null);
+    try {
+      const res = await client.checkAccess({
+        permission: simPerm,
+        device_id: simDevice || undefined,
+        path: simPath.trim() || undefined,
+      });
+      setServerCheck(res);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setCheckingServer(false);
     }
   };
 
@@ -500,13 +584,32 @@ export function PrincipalsView() {
           ) : (
             <>
               <div className="panel rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-                <div>
+                <div className="min-w-0 space-y-2">
                   <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
                     <EntityName id={selected.id} fallback={selected.name} />
                   </h2>
                   <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
                     {selected.kind} · {selected.disabled ? '無効化中' : '有効'} · IDは表示名をクリックで確認
                   </p>
+                  <form onSubmit={(e) => void handleRenamePrincipal(e)} className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      aria-label="主体名を変更"
+                      value={renameName}
+                      onChange={(e) => setRenameName(e.target.value)}
+                      maxLength={100}
+                      placeholder="新しい名前"
+                      className={`${inputClass} max-w-[220px] min-h-[36px] py-1 text-xs`}
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="secondary"
+                      disabled={renaming || !renameName.trim() || renameName.trim() === selected.name}
+                    >
+                      {renaming ? '変更中...' : '名前を変更'}
+                    </Button>
+                  </form>
                 </div>
                 {selected.kind !== 'admin' && (
                   <div className="flex flex-wrap gap-2">
@@ -678,6 +781,82 @@ export function PrincipalsView() {
                   </div>
                 </form>
               </div>
+
+              {selected.kind !== 'device' && (
+                <form onSubmit={(e) => void handleRotateBoard(e)} className="panel rounded-xl p-5 space-y-3">
+                  <div>
+                    <h3 className="text-sm font-semibold flex items-center gap-2">
+                      <RotateCw className="w-4 h-4 text-slate-400" />
+                      個別ボードIDの再発行（/board/{'{board_id}'}）
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      古い公開ボードURLを無効にして新しい board_id を発行します。任意で通知メールと呼び出しを同時送信できます（新しい board_id は監査ログや activity には記録されません）。
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-4 text-xs text-slate-700 dark:text-slate-300">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={rotateMail} onChange={(e) => setRotateMail(e.target.checked)} />
+                      <span>通知メールを送る (notify_mail)</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={rotateCall} onChange={(e) => setRotateCall(e.target.checked)} />
+                      <span>呼び出しを作成 (notify_call)</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5">
+                      <span>緊急度</span>
+                      <select
+                        aria-label="再発行通知の緊急度"
+                        value={rotateUrgency}
+                        onChange={(e) => setRotateUrgency(e.target.value as Urgency)}
+                        className="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
+                      >
+                        {(['low', 'normal', 'high', 'urgent'] as const).map((u) => (
+                          <option key={u} value={u}>{u}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  {(rotateMail || rotateCall) && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <Field label="件名（任意・既定あり）" htmlFor="rotate-subject">
+                        <input id="rotate-subject" type="text" value={rotateSubject} onChange={(e) => setRotateSubject(e.target.value)} placeholder="個別ボードIDが再発行されました" className={inputClass} />
+                      </Field>
+                      <Field label="メッセージ（任意）" htmlFor="rotate-message">
+                        <input id="rotate-message" type="text" value={rotateMessage} onChange={(e) => setRotateMessage(e.target.value)} placeholder="本文の末尾に追記されます" className={inputClass} />
+                      </Field>
+                      {rotateMail && (
+                        <div className="md:col-span-2">
+                          <Field label="本文（任意・空なら新 board_id 入り既定文）" htmlFor="rotate-body">
+                            <textarea id="rotate-body" rows={2} value={rotateBody} onChange={(e) => setRotateBody(e.target.value)} className={textareaClass} />
+                          </Field>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    {rotateResult ? (
+                      <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs space-y-1 min-w-0 flex-1">
+                        <p className="text-emerald-900 dark:text-emerald-200 font-medium">再発行しました</p>
+                        <p className="font-mono break-all text-emerald-900 dark:text-emerald-200">
+                          board_id: {rotateResult.board_id}
+                        </p>
+                        <p className="font-mono text-emerald-800 dark:text-emerald-300">
+                          mail_id: {rotateResult.mail_id || '—'} · call_id: {rotateResult.call_id || '—'}
+                        </p>
+                        <CopyButton value={rotateResult.board_id} label="board_id をコピー" />
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        実行すると新しい board_id が表示されます。
+                      </span>
+                    )}
+                    <Button type="submit" size="sm" variant="secondary" disabled={rotating}>
+                      <RotateCw className="w-3.5 h-3.5" />
+                      {rotating ? '再発行中...' : 'board_id を再発行'}
+                    </Button>
+                  </div>
+                </form>
+              )}
 
               <div className="panel rounded-xl p-5 space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -895,7 +1074,7 @@ export function PrincipalsView() {
                   </div>
                   {simResult && (
                     <p className="text-xs text-slate-600 dark:text-slate-400">
-                      結果:{' '}
+                      ローカル推定: {' '}
                       <StatusText tone={simResult.decision === 'allow' ? 'ok' : simResult.decision === 'approve' ? 'warn' : 'error'}>
                         {simResult.decision === 'allow' ? '許可' : simResult.decision === 'approve' ? '承認必須' : '拒否'}
                       </StatusText>
@@ -903,6 +1082,28 @@ export function PrincipalsView() {
                       {simResult.reason}
                     </p>
                   )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button size="sm" variant="secondary" disabled={checkingServer} onClick={() => void handleServerAccessCheck()}>
+                      {checkingServer ? '問い合わせ中...' : 'Hub に事前判定を問い合わせ (access/check)'}
+                    </Button>
+                    {serverCheck && (
+                      <span className="text-xs text-slate-600 dark:text-slate-400">
+                        Hub 判定: {' '}
+                        <StatusText
+                          tone={
+                            serverCheck.decision === 'allow'
+                              ? 'ok'
+                              : serverCheck.decision === 'stopped'
+                                ? 'error'
+                                : 'warn'
+                          }
+                        >
+                          {serverCheck.decision}
+                        </StatusText>{' '}
+                        · {serverCheck.reason}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             </>

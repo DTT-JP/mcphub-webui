@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { RefreshCw, Send, StopCircle } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { formatBytes, formatDateTime } from '../lib/rules';
-import type { AdminAiTaskItem, AiModelsResponse, AiTaskItem, SharedFileItem } from '../types/mcphub';
+import { THINKING_LEVELS, type AdminAiTaskItem, type AiModelsResponse, type AiTaskItem, type SharedFileItem, type ThinkingLevel } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
 import { Button, EmptyState, Field, inputClass, PageHeader, SkeletonRows, StatusText, textareaClass } from '../components/ui';
 
@@ -10,7 +10,11 @@ export function AiTasksView() {
   const { client, pushToast, handleError } = useHub();
   const [prompt, setPrompt] = useState('');
   const [model, setModel] = useState('');
+  const [purpose, setPurpose] = useState('');
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | ''>('');
+  const [thinkingBudget, setThinkingBudget] = useState('');
   const [modelsInfo, setModelsInfo] = useState<AiModelsResponse | null>(null);
+  const [ownTasks, setOwnTasks] = useState<AiTaskItem[]>([]);
   const [fileIds, setFileIds] = useState<string[]>([]);
   const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
   const [tasks, setTasks] = useState<AiTaskItem[]>([]);
@@ -22,17 +26,19 @@ export function AiTasksView() {
     if (!client) return;
     setLoadingAdmin(true);
     try {
-      const [files, models, allTasks] = await Promise.all([
+      const [files, models, allTasks, mine] = await Promise.all([
         client.listAdminFiles(0).catch(async () => {
           const leg = await client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 }));
           return leg.items;
         }),
         client.listAiModels().catch(() => null),
-        client.listAdminAiTasks().catch(() => [] as AdminAiTaskItem[]),
+        client.listAdminAiTasks({ limit: 100 }).catch(() => [] as AdminAiTaskItem[]),
+        client.listAiTasks({ limit: 50, order: 'desc' }).catch(() => null),
       ]);
       setSharedFiles(files);
       setModelsInfo(models);
       setAdminTasks(allTasks);
+      if (mine) setOwnTasks(mine.items);
     } finally {
       setLoadingAdmin(false);
     }
@@ -47,10 +53,19 @@ export function AiTasksView() {
     if (!client || !prompt.trim()) return;
     setSubmitting(true);
     try {
+      const parsedBudget = thinkingBudget.trim() === '' ? undefined : Number(thinkingBudget);
+      if (parsedBudget !== undefined && (!Number.isFinite(parsedBudget) || parsedBudget < 0 || parsedBudget > 65536)) {
+        pushToast({ tone: 'warning', title: 'thinking_budget は 0〜65536 の整数で入力してください' });
+        setSubmitting(false);
+        return;
+      }
       const { task_id, model: chosenModel } = await client.createAiTask({
         prompt: prompt.trim(),
         model: model.trim() || undefined,
         file_ids: fileIds.length > 0 ? fileIds : undefined,
+        purpose: purpose.trim() || undefined,
+        thinking_level: thinkingLevel || undefined,
+        thinking_budget: parsedBudget !== undefined ? Math.round(parsedBudget) : undefined,
       });
       const initial = await client.getAiTask(task_id).catch(() => ({
         task_id,
@@ -59,7 +74,11 @@ export function AiTasksView() {
         model: chosenModel,
       }));
       setTasks((prev) => [initial, ...prev]);
+      setOwnTasks((prev) => [initial, ...prev.filter((x) => x.task_id !== initial.task_id)]);
       setPrompt('');
+      setPurpose('');
+      setThinkingLevel('');
+      setThinkingBudget('');
       setFileIds([]);
       pushToast({ tone: 'success', title: 'AI タスクを投入しました', detail: task_id });
       void loadMeta();
@@ -116,6 +135,50 @@ export function AiTasksView() {
             required
           />
         </Field>
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+          <div className="md:col-span-6">
+            <Field label="目的・用途 (purpose・任意・最大200文字)" htmlFor="ai-purpose">
+              <input
+                id="ai-purpose"
+                type="text"
+                value={purpose}
+                maxLength={200}
+                onChange={(e) => setPurpose(e.target.value)}
+                placeholder="例: 監査ログの異常検知サマリー"
+                className={inputClass}
+              />
+            </Field>
+          </div>
+          <div className="md:col-span-3">
+            <Field label="思考レベル (thinking_level)" htmlFor="ai-thinking-level">
+              <select
+                id="ai-thinking-level"
+                value={thinkingLevel}
+                onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel | '')}
+                className={`${inputClass} font-mono text-xs`}
+              >
+                <option value="">モデル既定</option>
+                {THINKING_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>{lvl}</option>
+                ))}
+              </select>
+            </Field>
+          </div>
+          <div className="md:col-span-3">
+            <Field label="思考予算 (thinking_budget・0〜65536)" htmlFor="ai-thinking-budget">
+              <input
+                id="ai-thinking-budget"
+                type="number"
+                min={0}
+                max={65536}
+                value={thinkingBudget}
+                onChange={(e) => setThinkingBudget(e.target.value)}
+                placeholder="空欄 = 指定なし"
+                className={`${inputClass} font-mono text-xs`}
+              />
+            </Field>
+          </div>
+        </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <Field
             label="モデル（任意）"
@@ -181,6 +244,34 @@ export function AiTasksView() {
           </Button>
         </div>
       </form>
+
+      {tasks.length === 0 && ownTasks.length > 0 && (
+        <div className="space-y-4 mb-6">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            自分の AI タスク履歴（/api/v1/ai/tasks）
+          </h2>
+          {ownTasks.slice(0, 10).map((t) => (
+            <article key={t.task_id} className="panel rounded-xl p-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                <span>{t.task_id}</span>
+                <div className="flex items-center gap-2">
+                  <StatusText tone={t.state === 'succeeded' ? 'ok' : t.state === 'failed' ? 'error' : 'warn'}>
+                    {t.state}
+                  </StatusText>
+                  {t.model && <span>{t.model}</span>}
+                  <Button size="sm" variant="secondary" onClick={() => void refreshTask(t.task_id)}>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    結果更新
+                  </Button>
+                </div>
+              </div>
+              <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 text-xs whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-sans">
+                {t.result || t.error || '処理中です。「結果更新」で最新状態を取得できます。'}
+              </pre>
+            </article>
+          ))}
+        </div>
+      )}
 
       {tasks.length > 0 && (
         <div className="space-y-4 mb-6">

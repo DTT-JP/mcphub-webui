@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AdminBadges,
   Grant,
   HubRouteState,
   KeyProfile,
@@ -132,9 +133,10 @@ interface HubContextValue {
   importBackupJson: (jsonText: string) => Promise<KeyProfile>;
   changePassphrase: (profileId: string, currentPassphrase: string, newPassphrase: string) => Promise<void>;
 
-  // Live overview counters
+  // Live overview counters & v0.1.8 sidebar badges
   pendingApprovalsCount: number;
   activeStopsCount: number;
+  badges: AdminBadges | null;
   refreshBadges: () => Promise<void>;
 
   // Entity directory & owner permissions (v0.1.5 admin has no default grants)
@@ -192,6 +194,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
 
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const [activeStopsCount, setActiveStopsCount] = useState(0);
+  const [badges, setBadges] = useState<AdminBadges | null>(null);
   const [allPrincipals, setAllPrincipals] = useState<Principal[]>([]);
   const [ownerGrants, setOwnerGrants] = useState<Grant[]>([]);
   const [ownerGrantsLoaded, setOwnerGrantsLoaded] = useState(false);
@@ -326,7 +329,16 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     const c = clientRef.current;
     if (!c) return;
     try {
-      const [approvals, stops] = await Promise.all([c.listApprovals(), c.listStops()]);
+      const b = await c.getBadges();
+      setBadges(b);
+      setPendingApprovalsCount(b.pending_approvals);
+      setActiveStopsCount(b.active_stops);
+      return;
+    } catch {
+      // Older Hubs (< v0.1.8) do not expose /api/admin/badges; fall back below.
+    }
+    try {
+      const [approvals, stops] = await Promise.all([c.listApprovals({ status: 'pending' }), c.listStops()]);
       setPendingApprovalsCount(approvals.filter((a) => isApprovalPending(a)).length);
       setActiveStopsCount(stops.length);
     } catch {
@@ -433,6 +445,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     if (!client) {
       setPendingApprovalsCount(0);
       setActiveStopsCount(0);
+      setBadges(null);
       setAllPrincipals([]);
       setOwnerGrants([]);
       setOwnerGrantsLoaded(false);
@@ -885,6 +898,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       changePassphrase,
       pendingApprovalsCount,
       activeStopsCount,
+      badges,
       refreshBadges,
       allPrincipals,
       ownerPrincipal,
@@ -940,6 +954,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       changePassphrase,
       pendingApprovalsCount,
       activeStopsCount,
+      badges,
       refreshBadges,
       allPrincipals,
       ownerPrincipal,
