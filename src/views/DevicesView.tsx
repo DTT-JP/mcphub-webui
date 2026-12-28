@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import {
   ArrowUp,
   Camera,
@@ -97,7 +98,7 @@ export function DevicesView() {
     navigate,
     allPrincipals,
     refreshDirectory,
-    subscribeEvents,
+    sseStatus,
     pushToast,
     handleError,
   } = useHub();
@@ -230,13 +231,13 @@ export function DevicesView() {
   const [jobOutputError, setJobOutputError] = useState<string | null>(null);
   const [jobReloadTick, setJobReloadTick] = useState(0);
 
-  const loadAdminOverview = async (devId = selectedId) => {
+  const loadAdminOverview = async (devId = selectedId, opts?: { skipCache?: boolean }) => {
     if (!client) return;
     setLoadingAdminTab(true);
     try {
       const [jobs, signs, tr] = await Promise.all([
-        client.listAdminJobs().catch(() => [] as AdminJobItem[]),
-        client.listAdminSigns().catch(() => [] as AdminSignItem[]),
+        client.listAdminJobs(undefined, opts).catch(() => [] as AdminJobItem[]),
+        client.listAdminSigns(opts).catch(() => [] as AdminSignItem[]),
         devId ? client.getDeviceTransfers(devId).catch(() => [] as DeviceTransferItem[]) : Promise.resolve([]),
       ]);
       setAdminJobs(jobs);
@@ -258,7 +259,7 @@ export function DevicesView() {
     try {
       await client.adminCancelJob(jobId);
       pushToast({ tone: 'info', title: 'ジョブを強制停止しました', detail: jobId });
-      await loadAdminOverview(selectedId);
+      await loadAdminOverview(selectedId, { skipCache: true });
     } catch (err) {
       handleError(err);
     }
@@ -269,20 +270,21 @@ export function DevicesView() {
     try {
       await client.adminDeleteSign(deviceId);
       pushToast({ tone: 'info', title: '表札を解除しました' });
-      await loadAdminOverview(selectedId);
-      await loadDevices();
+      await loadAdminOverview(selectedId, { skipCache: true });
+      await loadDevices({ skipCache: true });
     } catch (err) {
       handleError(err);
     }
   };
 
-  const loadDevices = async (_opts?: { silent?: boolean }) => {
+  const loadDevices = async (opts?: { silent?: boolean; skipCache?: boolean }) => {
     if (!client) return;
     // stale-while-revalidate: keep the current PC list rendered while refreshing.
     if (devices.length === 0) setLoading(true);
     setError(null);
+    const cacheOpts = opts?.skipCache ? { skipCache: true } : undefined;
     try {
-      const list = await client.listDevices();
+      const list = await client.listDevices(cacheOpts);
       setDevices(list);
       // v0.2.1 /api/v1/devices already carries os/display/capabilities/sign;
       // only fall back to GET /api/v1/briefing on older Hubs that lack them.
@@ -296,7 +298,7 @@ export function DevicesView() {
         }
         setCapabilitiesByDevice((prev) => ({ ...prev, ...nextCaps }));
       } else {
-        const briefing = await client.getBriefing().catch(() => null);
+        const briefing = await client.getBriefing(cacheOpts).catch(() => null);
         if (briefing) {
           const nextCaps: Record<string, DeviceCapabilities> = {};
           for (const bd of briefing.devices) {
@@ -381,7 +383,7 @@ export function DevicesView() {
         } catch (err) {
           if (cancelled) return;
           if (isUnsupportedApiError(err)) {
-            const jobs = await client.listAdminJobs({ limit: 200 });
+            const jobs = await client.listAdminJobs({ limit: 200 }, { skipCache: true });
             if (cancelled) return;
             job = jobs.find((j) => j.id === jobParam) ?? null;
             if (!job) setLinkedJobError('指定されたジョブが見つかりませんでした。');
@@ -425,14 +427,16 @@ export function DevicesView() {
   const jobDetailExitCode = jobOutputMeta?.exit_code ?? linkedJob?.exit_code;
 
   // While the job detail is still running, refresh its state/output automatically.
+  // #19: stopped while the shared SSE stream is connected (a `job` event drives the refresh).
   useEffect(() => {
     if (!jobParam || !jobDetailState) return;
+    if (sseStatus === 'connected') return;
     if (!['awaiting_approval', 'queued', 'running'].includes(jobDetailState)) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') setJobReloadTick((v) => v + 1);
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [jobParam, jobDetailState]);
+  }, [jobParam, jobDetailState, sseStatus]);
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
   const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
@@ -497,7 +501,7 @@ export function DevicesView() {
       };
     }
     void client
-      .getSign(selectedId)
+      .getSign(selectedId, { skipCache: true })
       .then((sign) => {
         if (cancelled) return;
         setCurrentSign(sign);
@@ -591,10 +595,12 @@ export function DevicesView() {
   };
 
   // ---- Auto-poll running jobs (1.5s -> 3s, paused when tab hidden, stops when complete) ----
+  // #19: stopped while the shared SSE stream is connected (a `job` event drives the refresh).
   const activeJobRef = useRef<JobStatus | null>(null);
   activeJobRef.current = activeJob;
   useEffect(() => {
     if (!client || !activeJob) return;
+    if (sseStatus === 'connected') return;
     if (!['awaiting_approval', 'queued', 'running'].includes(activeJob.state)) return;
     let cancelled = false;
     let timer: number | null = null;
@@ -604,15 +610,12 @@ export function DevicesView() {
     };
     const tick = async () => {
       if (cancelled) return;
-      if (document.visibilityState === 'hidden') {
-        // auto-pause while tab is hidden
-        schedule(1000);
-        return;
-      }
+      timer = null;
+      if (document.visibilityState === 'hidden') return; // paused while hidden; resume on visibilitychange
       const cur = activeJobRef.current;
       if (!cur) return;
       try {
-        const res = await client.getJob(cur.job_id, cur.next_after);
+        const res = await client.getJob(cur.job_id, cur.next_after, { skipCache: true });
         if (cancelled) return;
         const appended = (res.output ?? []).map((o) => base64ToText(o.data)).join('');
         if (appended) setJobOutputText((prev) => prev + appended);
@@ -627,33 +630,74 @@ export function DevicesView() {
       }
     };
     schedule(1500);
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && !cancelled && timer === null) void tick();
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
       if (timer !== null) window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, activeJob?.job_id, activeJob?.state]);
+  }, [client, activeJob?.job_id, activeJob?.state, sseStatus]);
 
-  // SSE `job` events trigger an immediate refresh of the active job
-  useEffect(() => {
-    return subscribeEvents((ev) => {
-      if (ev.event !== 'job') return;
-      const cur = activeJobRef.current;
-      if (!cur || !client) return;
-      const data = ev.data as { job_id?: string; id?: string } | null;
-      const id = data?.job_id || data?.id;
-      if (id && id !== cur.job_id) return;
-      if (!['awaiting_approval', 'queued', 'running'].includes(cur.state)) return;
-      void client
-        .getJob(cur.job_id, cur.next_after)
-        .then((res) => {
-          const appended = (res.output ?? []).map((o) => base64ToText(o.data)).join('');
-          if (appended) setJobOutputText((prev) => prev + appended);
-          setActiveJob(res);
-        })
-        .catch(() => undefined);
-    });
-  }, [subscribeEvents, client]);
+  // #19: partial refresh per domain event (job / sign / transfer / approval / pairing / principal).
+  useLiveEvents({
+    events: ['job', 'sign', 'transfer', 'approval', 'pairing', 'principal'],
+    debounceMs: 300,
+    reload: (reason, ev) => {
+      if (!client) return;
+      if (reason === 'event' && ev) {
+        if (ev.event === 'job') {
+          const cur = activeJobRef.current;
+          const data = ev.data as { job_id?: string; id?: string } | null;
+          const id = data?.job_id || data?.id;
+          if (cur && (!id || id === cur.job_id) && ['awaiting_approval', 'queued', 'running'].includes(cur.state)) {
+            void client
+              .getJob(cur.job_id, cur.next_after, { skipCache: true })
+              .then((res) => {
+                const appended = (res.output ?? []).map((o) => base64ToText(o.data)).join('');
+                if (appended) setJobOutputText((prev) => prev + appended);
+                setActiveJob(res);
+              })
+              .catch(() => undefined);
+          }
+          if (jobParam && (!id || id === jobParam)) setJobReloadTick((v) => v + 1);
+          if (tab === 'admin') void loadAdminOverview(selectedId, { skipCache: true });
+          return;
+        }
+        if (ev.event === 'sign') {
+          void loadDevices({ silent: true, skipCache: true });
+          if (selectedId) {
+            void client
+              .getSign(selectedId, { skipCache: true })
+              .then((sign) => {
+                setCurrentSign(sign);
+                setSignState(sign.state);
+                setSignReason(sign.reason ?? '');
+              })
+              .catch(() => undefined);
+          }
+          if (tab === 'admin') void loadAdminOverview(selectedId, { skipCache: true });
+          return;
+        }
+        if (ev.event === 'transfer' || ev.event === 'approval') {
+          if (tab === 'admin') void loadAdminOverview(selectedId, { skipCache: true });
+          if (jobParam) setJobReloadTick((v) => v + 1);
+          return;
+        }
+        if (ev.event === 'pairing' || ev.event === 'principal') {
+          void loadDevices({ silent: true, skipCache: true });
+          return;
+        }
+      }
+      // reconnect / visibility catch-up: refetch the latest devices page and open panels.
+      void loadDevices({ silent: true, skipCache: true });
+      if (tab === 'admin') void loadAdminOverview(selectedId, { skipCache: true });
+      if (jobParam) setJobReloadTick((v) => v + 1);
+    },
+  });
 
   // Clear the displayed capture / live frame whenever the capture target changes so the
   // previous device/window's screenshot never stays visible (e.g. while the new target is
@@ -1259,7 +1303,7 @@ export function DevicesView() {
   const handleRefreshJob = async () => {
     if (!client || !activeJob) return;
     try {
-      const res = await client.getJob(activeJob.job_id, activeJob.next_after);
+      const res = await client.getJob(activeJob.job_id, activeJob.next_after, { skipCache: true });
       setActiveJob(res);
       const appended = (res.output ?? []).map((o) => base64ToText(o.data)).join('');
       if (appended) setJobOutputText((prev) => prev + appended);
@@ -1378,7 +1422,7 @@ export function DevicesView() {
             <Button variant="secondary" onClick={() => navigate('/principals')}>
               主体・権限で管理
             </Button>
-            <Button variant="secondary" onClick={() => void loadDevices()} disabled={loading}>
+            <Button variant="secondary" onClick={() => void loadDevices({ skipCache: true })} disabled={loading}>
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
               更新
             </Button>
@@ -1388,7 +1432,7 @@ export function DevicesView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void loadDevices()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void loadDevices({ skipCache: true })} />
         </div>
       )}
 
@@ -2516,7 +2560,7 @@ export function DevicesView() {
           {tab === 'admin' && (
             <div className="space-y-6">
               <div className="flex justify-end">
-                <Button size="sm" variant="secondary" disabled={loadingAdminTab} onClick={() => void loadAdminOverview(selectedId)}>
+                <Button size="sm" variant="secondary" disabled={loadingAdminTab} onClick={() => void loadAdminOverview(selectedId, { skipCache: true })}>
                   <RefreshCw className={`w-3.5 h-3.5 ${loadingAdminTab ? 'animate-spin' : ''}`} />
                   最新状態を取得
                 </Button>

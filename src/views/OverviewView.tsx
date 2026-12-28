@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, OctagonAlert, RefreshCw } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import {
   formatDateTime,
   formatRelativeTime,
@@ -51,7 +52,7 @@ export function OverviewView() {
   const [stoppingAll, setStoppingAll] = useState(false);
 
   // stale-while-revalidate: keep previous data rendered while refreshing.
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!dataRef.current) setLoading(true);
     else setRefreshing(true);
@@ -59,7 +60,7 @@ export function OverviewView() {
     try {
       let dash: AdminDashboard | null = null;
       try {
-        dash = await client.getDashboard();
+        dash = await client.getDashboard(opts);
       } catch (err) {
         // Only fall back to v0.2.0 individual calls on genuine 404/unsupported errors.
         if (!isUnsupportedApiError(err)) throw err;
@@ -87,29 +88,29 @@ export function OverviewView() {
         });
       } else {
         // v0.2.0 fallback: 1-page recent audit only (no full history drain, no unused listMail call).
-        const callsPromise = client.listAdminCalls({ order: 'desc', limit: 50 }).catch((err) => {
-          if (isUnsupportedApiError(err)) return client.listCalls({ order: 'desc', limit: 50 });
+        const callsPromise = client.listAdminCalls({ order: 'desc', limit: 50 }, opts).catch((err) => {
+          if (isUnsupportedApiError(err)) return client.listCalls({ order: 'desc', limit: 50 }, opts);
           throw err;
         });
         const [ap, st, dv, cl, au, ov, pp] = await Promise.all([
-          client.listApprovals(),
-          client.listStops(),
-          client.listDevices().catch((err) => {
+          client.listApprovals(undefined, opts),
+          client.listStops(opts),
+          client.listDevices(opts).catch((err) => {
             if (isUnsupportedApiError(err)) return [] as DeviceInfo[];
             throw err;
           }),
           callsPromise,
           client
-            .listAudit({ order: 'desc', limit: 20 })
+            .listAudit({ order: 'desc', limit: 20 }, opts)
             .catch((err) => {
               if (isUnsupportedApiError(err)) return { items: [] as AuditEntry[] };
               throw err;
             }),
-          client.getAdminOverview().catch((err) => {
+          client.getAdminOverview(opts).catch((err) => {
             if (isUnsupportedApiError(err)) return null;
             throw err;
           }),
-          client.listPendingPairings().catch((err) => {
+          client.listPendingPairings(opts).catch((err) => {
             if (isUnsupportedApiError(err)) return [] as PendingPairingItem[];
             throw err;
           }),
@@ -140,6 +141,29 @@ export function OverviewView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
+  // #19: refresh the dashboard on any domain change (debounced, skipCache).
+  useLiveEvents({
+    events: [
+      'approval',
+      'stop',
+      'sign',
+      'pairing',
+      'principal',
+      'mail',
+      'call',
+      'file',
+      'ai_task',
+      'job',
+      'transfer',
+      'activity',
+      'audit',
+    ],
+    debounceMs: 600,
+    reload: () => {
+      void load({ skipCache: true });
+    },
+  });
+
   const registeredDevicePrincipals = useMemo(
     () => allPrincipals.filter((p) => p.kind === 'device'),
     [allPrincipals],
@@ -162,7 +186,7 @@ export function OverviewView() {
     try {
       await client.addStop({ scope: 'all', reason: '概要画面からの緊急停止' });
       pushToast({ tone: 'warning', title: '全体の緊急停止を有効化しました' });
-      await load();
+      await load({ skipCache: true });
       void refreshBadges();
     } catch (err) {
       handleError(err);
@@ -178,7 +202,7 @@ export function OverviewView() {
         description="承認待ち・緊急停止・エージェントPC・呼び出し・監査ログの現在状態をひと目で確認できます。各カードから対象画面へ直接移動できます。"
         actions={
           <>
-            <Button variant="secondary" onClick={() => void load()} disabled={loading || refreshing}>
+            <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading || refreshing}>
               <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
               更新
             </Button>
@@ -192,7 +216,7 @@ export function OverviewView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="概要の取得に失敗しました" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="概要の取得に失敗しました" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 

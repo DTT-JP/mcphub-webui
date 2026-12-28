@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { BookOpen, CheckCircle2, RefreshCw, ShieldQuestion } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
+import { parseDomainSsePayload } from '../lib/sse';
 import { formatDateTime } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
@@ -33,6 +35,8 @@ export function BriefingView() {
   const [guideLoading, setGuideLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const selectedGuideRef = useRef<GuideDetail | null>(null);
+  selectedGuideRef.current = selectedGuide;
 
   const [checkPerm, setCheckPerm] = useState<PermissionName>('device.view');
   const [checkDevice, setCheckDevice] = useState('');
@@ -40,20 +44,20 @@ export function BriefingView() {
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<AccessCheckResult | null>(null);
 
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
-    setLoading(true);
+    if (!opts?.skipCache) setLoading(true);
     setError(null);
     try {
       const [br, gl, dv] = await Promise.all([
-        client.getBriefing(),
-        client.listGuides().catch(() => [] as GuideSummary[]),
-        client.listDevices().catch(() => [] as DeviceInfo[]),
+        client.getBriefing(opts),
+        client.listGuides(opts).catch(() => [] as GuideSummary[]),
+        client.listDevices(opts).catch(() => [] as DeviceInfo[]),
       ]);
       setBriefing(br);
       setGuides(gl);
       setDevices(dv);
-      if (gl.length > 0 && !selectedGuide) {
+      if (gl.length > 0 && !selectedGuideRef.current) {
         void openGuide(gl[0].id);
       }
     } catch (err) {
@@ -63,11 +67,11 @@ export function BriefingView() {
     }
   };
 
-  const openGuide = async (id: string) => {
+  const openGuide = async (id: string, opts?: { skipCache?: boolean }) => {
     if (!client) return;
     setGuideLoading(true);
     try {
-      const detail = await client.getGuide(id);
+      const detail = await client.getGuide(id, opts);
       setSelectedGuide(detail);
     } catch (err) {
       handleError(err, 'ガイドの取得に失敗しました');
@@ -80,6 +84,29 @@ export function BriefingView() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // #19: live updates for guide proposals/decisions and briefing inputs (skipCache).
+  useLiveEvents({
+    events: ['guide', 'principal', 'stop', 'sign', 'pairing', 'call', 'mail'],
+    debounceMs: 600,
+    reload: (reason, ev) => {
+      if (!client) return;
+      if (reason === 'event' && ev?.event === 'guide') {
+        const payload = parseDomainSsePayload(ev.data);
+        if (payload?.id) {
+          void client
+            .listGuides({ skipCache: true })
+            .then((gl) => {
+              setGuides(gl);
+              if (selectedGuideRef.current?.id === payload.id) void openGuide(payload.id, { skipCache: true });
+            })
+            .catch(() => undefined);
+          return;
+        }
+      }
+      void load({ skipCache: true });
+    },
+  });
 
   const handleCheckAccess = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,7 +139,7 @@ export function BriefingView() {
         title="ブリーフィング・ガイド"
         description="AI 向けの現状要約（/api/v1/briefing）・トークン節約型ガイド（/api/v1/guides）・権限の事前判定（/api/v1/access/check）をオーナー視点で確認できます。"
         actions={
-          <Button variant="secondary" onClick={() => void load()} disabled={loading}>
+          <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             更新
           </Button>
@@ -121,7 +148,7 @@ export function BriefingView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 

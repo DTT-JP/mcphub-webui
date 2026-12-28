@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { OctagonAlert, RefreshCw } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import { formatDateTime } from '../lib/rules';
 import { getRouteParam } from '../lib/route';
 import { ALL_PERMISSIONS, type StopEntry, type StopScope } from '../types/mcphub';
@@ -37,13 +38,13 @@ export function StopsView() {
   const principals = allPrincipals;
 
   // stale-while-revalidate: only stops are refetched; principals come from the cached directory.
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!stopsRef.current) setLoading(true);
     else setRefreshing(true);
     setError(null);
     try {
-      const st = await client.listStops();
+      const st = await client.listStops(opts);
       setStops(st);
       void refreshBadges();
     } catch (err) {
@@ -58,6 +59,14 @@ export function StopsView() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // #19: partial refresh of the stops list only when a `stop` event arrives.
+  useLiveEvents({
+    events: ['stop', 'badges'],
+    reload: () => {
+      void load({ skipCache: true });
+    },
+  });
 
   useEffect(() => {
     if (!focusStopId) return;
@@ -139,7 +148,7 @@ export function StopsView() {
         title="緊急停止（キルスイッチ）"
         description="全体・AI主体別・PC別・権限別に即時停止します。解除には本人鍵の署名が必要です。"
         actions={
-          <Button variant="secondary" onClick={() => void load()} disabled={loading || refreshing}>
+          <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading || refreshing}>
             <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             更新
           </Button>
@@ -224,7 +233,7 @@ export function StopsView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 

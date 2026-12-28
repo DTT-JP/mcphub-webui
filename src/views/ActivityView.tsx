@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCheck, Flag, RefreshCw, StickyNote } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import { formatDateTime, formatRelativeTime, isUnsupportedApiError } from '../lib/rules';
 import { getRouteParam, withRouteParams } from '../lib/route';
 import {
@@ -87,7 +88,7 @@ export function ActivityView() {
   });
 
   // stale-while-revalidate: keep previous rows on filter change / refresh.
-  const load = async (mode: 'initial' | 'silent' = 'silent') => {
+  const load = async (mode: 'initial' | 'silent' = 'silent', opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!itemsRef.current || mode === 'initial') {
       if (!itemsRef.current) setLoading(true);
@@ -96,7 +97,7 @@ export function ActivityView() {
     }
     setError(null);
     try {
-      const res = await client.listActivity(buildParams());
+      const res = await client.listActivity(buildParams(), opts);
       setItems(res.items);
       setHasMore(Boolean(res.has_more));
       setNextBefore(res.next_before);
@@ -145,24 +146,16 @@ export function ActivityView() {
     if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }, [focusId, items]);
 
-  // Live updates: refresh on new activity SSE events (debounced)
-  useEffect(() => {
-    let timer: number | null = null;
-    const unsubscribe = subscribeEvents((ev) => {
-      if (ev.event !== 'activity' && ev.event !== 'audit') return;
-      if (timer !== null) return;
-      timer = window.setTimeout(() => {
-        timer = null;
-        void load('silent');
-        void refreshBadges();
-      }, 1500);
-    });
-    return () => {
-      unsubscribe();
-      if (timer !== null) window.clearTimeout(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subscribeEvents, kind, debouncedQuery, flaggedOnly, aiToAiOnly]);
+  // Live updates (#19): refresh on new activity SSE events (debounced, skipCache).
+  // useLiveEvents also pauses while hidden and catches up on visibility / reconnect.
+  useLiveEvents({
+    events: ['activity', 'audit'],
+    debounceMs: 1500,
+    reload: () => {
+      void load('silent', { skipCache: true });
+      void refreshBadges();
+    },
+  });
 
   const loadMore = async () => {
     if (!client || loadingMore) return;
@@ -235,7 +228,7 @@ export function ActivityView() {
         title="見守りタイムライン"
         description="メール・呼び出し・掲示板・ファイル・コマンド・画面入力・承認・緊急停止を時系列にまとめた見守りログです。要注意の操作や AI 同士のやり取りを確認済みにできます。"
         actions={
-          <Button variant="secondary" onClick={() => void load('silent')} disabled={loading || refreshing}>
+          <Button variant="secondary" onClick={() => void load('silent', { skipCache: true })} disabled={loading || refreshing}>
             <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             更新
           </Button>
@@ -300,7 +293,7 @@ export function ActivityView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load('silent')} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load('silent', { skipCache: true })} />
         </div>
       )}
 

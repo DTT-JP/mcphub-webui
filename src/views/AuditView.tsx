@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Radio, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import {
   describeAuditAction,
   encodeCursorSeq,
@@ -85,13 +86,13 @@ export function AuditView() {
   });
 
   // Load a single descending page (200) with server-side filters; stale-while-revalidate.
-  const loadPage = async () => {
+  const loadPage = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!entriesRef.current) setLoading(true);
     else setRefreshing(true);
     setError(null);
     try {
-      const res = await client.listAudit(buildFilters());
+      const res = await client.listAudit(buildFilters(), opts);
       setEntries(res.items);
       const last = res.items[res.items.length - 1];
       const more = res.has_more ?? (res.items.length >= PAGE_LIMIT);
@@ -123,6 +124,17 @@ export function AuditView() {
         }
       });
   }, [client]);
+
+  // #19: on stream reconnect or returning from a hidden tab, refetch the latest audit page (skipCache).
+  // Live `audit` rows themselves are prepended immediately by the subscription below.
+  useLiveEvents({
+    events: [],
+    debounceMs: 200,
+    reload: (reason) => {
+      if (reason === 'event') return;
+      void loadPage({ skipCache: true });
+    },
+  });
 
   // Auto-connected shared SSE (HubContext handles reconnect backoff) -> prepend live audit entries.
   useEffect(() => {
@@ -195,7 +207,7 @@ export function AuditView() {
         title="監査ログ"
         description="誰が・いつ・何をしたかを記録した履歴です。新しい順に200件ずつ表示し、検索や絞り込みはサーバー側で行います。新着ログは自動で反映されます。"
         actions={
-          <Button variant="secondary" onClick={() => void loadPage()} disabled={loading || refreshing}>
+          <Button variant="secondary" onClick={() => void loadPage({ skipCache: true })} disabled={loading || refreshing}>
             <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             最新を再読込
           </Button>

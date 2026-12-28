@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Save } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import { validateSettingPatch } from '../lib/rules';
 import type { SettingsMap } from '../types/mcphub';
 import { Button, ErrorNotice, inputClass, PageHeader, SkeletonRows } from '../components/ui';
@@ -14,20 +15,23 @@ export function SettingsView() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean; silent?: boolean }) => {
     if (!client) return;
-    setLoading(true);
+    if (!opts?.silent) setLoading(true);
     setError(null);
     try {
-      const data = await client.getSettings();
+      const data = await client.getSettings(opts);
       setSettings(data);
-      const nextDraft: Record<string, string> = {};
-      for (const [k, b] of Object.entries(data)) {
-        nextDraft[k] = String(b.value);
+      // Keep unsaved edits when a live `settings` event arrives; otherwise sync the draft.
+      if (dirtyRef.current === 0) {
+        const nextDraft: Record<string, string> = {};
+        for (const [k, b] of Object.entries(data)) {
+          nextDraft[k] = String(b.value);
+        }
+        setDraft(nextDraft);
       }
-      setDraft(nextDraft);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '設定値の取得に失敗しました。');
+      if (!opts?.silent) setError(err instanceof Error ? err.message : '設定値の取得に失敗しました。');
     } finally {
       setLoading(false);
     }
@@ -35,11 +39,22 @@ export function SettingsView() {
 
   useEffect(() => {
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
   const { patch, errors } = useMemo(() => validateSettingPatch(settings, draft), [settings, draft]);
   const dirtyCount = Object.keys(patch).length;
   const hasErrors = Object.keys(errors).length > 0;
+  const dirtyRef = useRef(0);
+  dirtyRef.current = dirtyCount;
+
+  // #19: live update on the `settings` domain event (skipCache).
+  useLiveEvents({
+    events: ['settings'],
+    reload: () => {
+      void load({ skipCache: true, silent: true });
+    },
+  });
 
   const keys = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -86,7 +101,7 @@ export function SettingsView() {
         description="Hub の再起動なしで変更できる上限・タイムアウト設定です。変更したキーのみ本人鍵署名付きで送信します。"
         actions={
           <>
-            <Button variant="secondary" onClick={() => void load()} disabled={loading}>
+            <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading}>
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
               再読込
             </Button>
@@ -120,7 +135,7 @@ export function SettingsView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 

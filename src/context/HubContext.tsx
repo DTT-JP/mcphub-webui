@@ -49,6 +49,11 @@ import {
   type LockReason,
 } from '../lib/rules';
 import { SandboxHubClient } from '../lib/sandbox';
+import {
+  SSE_RECONNECT_EVENT,
+  invalidatePrefixesForEvent,
+  shouldRefreshBadgesForEvent,
+} from '../lib/sse';
 
 export interface EntityInfo {
   id: string;
@@ -214,6 +219,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const sseStatusRef = useRef<SseStatus>('disconnected');
   const sseReconnectRef = useRef<(() => void) | null>(null);
   const badgesThrottleRef = useRef<number | null>(null);
+  /** Last audit seq received on the stream; sent as Last-Event-ID on reconnect (audit only). */
+  const lastAuditSeqRef = useRef<number | undefined>(undefined);
+  /** True once the current stream effect has connected at least once. */
+  const hadConnectedRef = useRef(false);
   const directoryInflightRef = useRef<Promise<void> | null>(null);
   const directoryFetchedAtRef = useRef<number>(0);
   const reauthValidUntilRef = useRef<string | null>(null);
@@ -393,10 +402,11 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     if (!force && Date.now() - directoryFetchedAtRef.current < DIRECTORY_TTL_MS) return;
     if (directoryInflightRef.current) return directoryInflightRef.current;
     const task = (async () => {
+      const cacheOpts = force ? { skipCache: true } : undefined;
       const [principalsRes, clientsRes, filesRes] = await Promise.allSettled([
-        c.listPrincipals(),
-        c.listClients(),
-        c.listSharedFiles(0),
+        c.listPrincipals(cacheOpts),
+        c.listClients(cacheOpts),
+        c.listSharedFiles(0, cacheOpts),
       ]);
       const nextMap = new Map<string, EntityInfo>();
       let owner: Principal | undefined;
@@ -516,11 +526,15 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
 
   // Shared single SSE stream for the whole app (replaces 30s badge polling).
   // Auto-reconnects with exponential backoff and refreshes badges on events.
+  // On reconnect: sends Last-Event-ID (audit seq only) and broadcasts a synthetic `reconnect`
+  // event so each screen refetches its latest page (#19).
   useEffect(() => {
     if (!client || isLocked) {
       setSseStatus('disconnected');
       return;
     }
+    hadConnectedRef.current = false;
+    lastAuditSeqRef.current = undefined;
     let disposed = false;
     let controller: AbortController | null = null;
     let reconnectTimer: number | null = null;
@@ -544,30 +558,49 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       const myConnId = ++connId;
       const myController = new AbortController();
       controller = myController;
-      setSseStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+      const reconnecting = hadConnectedRef.current;
+      setSseStatus(attempt === 0 && !reconnecting ? 'connecting' : 'reconnecting');
       void client
         .streamAdminEvents({
           signal: myController.signal,
+          // Last-Event-ID refers to the audit seq only (non-audit events carry no SSE id).
+          lastEventId: reconnecting ? lastAuditSeqRef.current : undefined,
           onConnected: () => {
             if (disposed || myConnId !== connId) return;
             attempt = 0;
             setSseStatus('connected');
+            const wasReconnect = hadConnectedRef.current;
+            hadConnectedRef.current = true;
             // Catch up badges once the stream is live again.
             scheduleBadges();
+            if (wasReconnect) {
+              sseListenersRef.current.forEach((listener) => {
+                try {
+                  listener({ event: SSE_RECONNECT_EVENT, data: null });
+                } catch {
+                  // listener errors must never break the stream
+                }
+              });
+            }
           },
           onAnyEvent: (ev) => {
             if (disposed || myConnId !== connId) return;
+            // Invalidate cached list GETs for the affected resource so partial refetches stay fresh (#4).
+            if (ev.event !== 'badges' && ev.event !== SSE_RECONNECT_EVENT) {
+              const c = clientRef.current;
+              if (c) {
+                for (const prefix of invalidatePrefixesForEvent(ev.event)) c.invalidate(prefix);
+              }
+              if (ev.event === 'audit') {
+                const data = ev.data as { seq?: number } | null;
+                if (data && typeof data.seq === 'number') lastAuditSeqRef.current = data.seq;
+              }
+            }
             if (ev.event === 'badges' && ev.data && typeof ev.data === 'object') {
               applyBadges(ev.data as Partial<AdminBadges>);
-            } else if (
-              ev.event === 'activity' ||
-              ev.event === 'screen_log' ||
-              ev.event === 'job' ||
-              ev.event === 'mail' ||
-              ev.event === 'call' ||
-              ev.event === 'board' ||
-              ev.event === 'approval'
-            ) {
+            } else if (shouldRefreshBadgesForEvent(ev.event)) {
+              // Covers the 14 typed domain events (mail/call/board/file/approval/stop/sign/
+              // pairing/principal/settings/ai_task/guide/session/transfer) plus activity/screen_log/job.
               scheduleBadges();
             } else if (ev.event === 'audit') {
               // v0.2.0 emits every event (including non-badge ones) as audit; keep counts fresh.
@@ -630,13 +663,34 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     };
   }, [client, isLocked, applyBadges, refreshBadges]);
 
-  // 60s polling fallback ONLY while SSE is disconnected and the tab is visible.
+  // 60s polling fallback ONLY while SSE is disconnected and the tab is visible (#19).
+  // Stopped entirely while the stream is connected or the tab is hidden.
   useEffect(() => {
     if (!client || isLocked || sseStatus === 'connected') return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refreshBadges();
-    }, 60_000);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const start = () => {
+      if (timer === null) timer = window.setInterval(() => void refreshBadges(), 60_000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        start();
+        void refreshBadges();
+      } else {
+        stop();
+      }
+    };
+    onVis();
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      stop();
+    };
   }, [client, isLocked, sseStatus, refreshBadges]);
 
   // Proactive reauth: refresh 30s before reauthValidUntil while unlocked & tab visible,

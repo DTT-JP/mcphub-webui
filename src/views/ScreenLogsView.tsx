@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import { ChevronLeft, ChevronRight, Eye, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { formatBytes, formatDateTime, formatInputActionSummary, formatRelativeTime, isUnsupportedApiError } from '../lib/rules';
@@ -132,13 +133,13 @@ export function ScreenLogsView() {
     before,
   });
 
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!itemsRef.current) setLoading(true);
     else setRefreshing(true);
     setError(null);
     try {
-      const res = await client.listScreenLogs(buildParams());
+      const res = await client.listScreenLogs(buildParams(), opts);
       setItems(res.items);
       setHasMore(Boolean(res.has_more));
       setNextBefore(res.next_before);
@@ -163,25 +164,14 @@ export function ScreenLogsView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, deviceId, actorId, imageFilter]);
 
-  // Live: refresh on screen_log SSE events (debounced)
-  useEffect(() => {
-    let timer: number | null = null;
-    return (() => {
-      const unsub = subscribeEvents((ev) => {
-        if (ev.event !== 'screen_log' && ev.event !== 'audit') return;
-        if (timer !== null) return;
-        timer = window.setTimeout(() => {
-          timer = null;
-          void load();
-        }, 1500);
-      });
-      return () => {
-        unsub();
-        if (timer !== null) window.clearTimeout(timer);
-      };
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subscribeEvents, deviceId, actorId, imageFilter]);
+  // Live (#19): refresh on screen_log SSE events (debounced, skipCache; paused while hidden).
+  useLiveEvents({
+    events: ['screen_log', 'audit'],
+    debounceMs: 1500,
+    reload: () => {
+      void load({ skipCache: true });
+    },
+  });
 
   const loadMore = async () => {
     if (!client || loadingMore || !nextBefore) return;
@@ -353,7 +343,7 @@ export function ScreenLogsView() {
         title="画面操作ログ"
         description="PC で行ったスクリーンショット撮影やクリック・キー入力などの画面操作履歴です。画像付きのログはその場で拡大表示できます。"
         actions={
-          <Button variant="secondary" onClick={() => void load()} disabled={loading || refreshing}>
+          <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading || refreshing}>
             <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             更新
           </Button>
@@ -414,7 +404,7 @@ export function ScreenLogsView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 
