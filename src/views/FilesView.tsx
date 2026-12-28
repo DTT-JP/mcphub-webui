@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Eye, FilePlus2, RefreshCw, ShieldAlert, Trash2, Upload } from 'lucide-react';
+import { Download, Eye, FilePlus2, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
 import { sha256Hex } from '../lib/crypto';
-import { formatBytes, formatDateTime, getMissingGlobalPermissions, isUnsupportedApiError } from '../lib/rules';
+import { formatBytes, formatDateTime, isUnsupportedApiError } from '../lib/rules';
 import { getRouteParam, withRouteParams } from '../lib/route';
-import type { AdminFileItem, PermissionName, SharedFileItem, UploadItem } from '../types/mcphub';
+import type { AdminFileItem, SharedFileItem, UploadItem } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
 import { FilePreviewModal } from '../components/FilePreviewModal';
@@ -21,17 +21,12 @@ import {
   textareaClass,
 } from '../components/ui';
 
-const SHARED_FILE_WRITE_PERMS: readonly PermissionName[] = ['file.write'];
-
 export function FilesView() {
   const {
     client,
     route,
     navigate,
     ownerPrincipal,
-    ownerGrants,
-    ownerGrantsLoaded,
-    grantOwnerPermissions,
     refreshDirectory,
     pushToast,
     handleError,
@@ -43,7 +38,6 @@ export function FilesView() {
   const [error, setError] = useState<string | null>(null);
   const [forbidden, setForbidden] = useState(false);
   const [v016Fallback, setV016Fallback] = useState(false);
-  const [granting, setGranting] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<SharedFileItem | null>(null);
   const [deleteUploadTarget, setDeleteUploadTarget] = useState<UploadItem | null>(null);
   const [previewTarget, setPreviewTarget] = useState<SharedFileItem | null>(null);
@@ -65,11 +59,6 @@ export function FilesView() {
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const missingWritePerms = useMemo(
-    () => (ownerGrantsLoaded ? getMissingGlobalPermissions(ownerGrants, SHARED_FILE_WRITE_PERMS) : []),
-    [ownerGrants, ownerGrantsLoaded],
-  );
 
   const nonOwnerCount = useMemo(
     () => (ownerPrincipal ? items.filter((item) => item.owner_id !== ownerPrincipal.id).length : 0),
@@ -180,16 +169,6 @@ export function FilesView() {
     setPreviewTarget(null);
     if (getRouteParam(route.search, 'file')) {
       navigate(withRouteParams('/files', route.search, { file: undefined }), { replace: true });
-    }
-  };
-
-  const handleGrantFilePerms = async () => {
-    setGranting(true);
-    try {
-      const ok = await grantOwnerPermissions(['file.read', 'file.write', 'file.delete']);
-      if (ok) await load();
-    } finally {
-      setGranting(false);
     }
   };
 
@@ -356,28 +335,9 @@ export function FilesView() {
         }
       />
 
-      {(forbidden || (v016Fallback && missingWritePerms.length > 0)) && (
-        <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
-            <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
-                共有ファイルの追加・編集には全体権限（file.*）が必要です
-              </p>
-              <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                mcphub v0.1.6 では閲覧・ダウンロード・削除は管理 API で直接可能ですが、アップロード・テキスト編集には明示的な file.write 付与が必要です。
-              </p>
-            </div>
-          </div>
-          <Button
-            size="sm"
-            variant="primary"
-            className="shrink-0"
-            disabled={granting}
-            onClick={() => void handleGrantFilePerms()}
-          >
-            {granting ? '付与中...' : 'file.* 権限を付与'}
-          </Button>
+      {forbidden && (
+        <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+          共有ファイルの追加・編集権限（file.write）が拒否されています。オーナー (Owner) は初期許可ですが、明示的な拒否・緊急停止がないか主体・権限画面で確認してください。
         </div>
       )}
 

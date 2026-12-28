@@ -415,7 +415,7 @@ export function ClientsView() {
           {loading ? (
             <SkeletonRows rows={3} />
           ) : sessions.length === 0 ? (
-            <EmptyState title="有効なログインセッションはありません" description="現在ログイン中の管理者セッションがここに表示されます。" />
+            <EmptyState title="有効なログインセッションはありません" description="現在ログイン中のオーナー (Owner) セッションがここに表示されます。" />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">

@@ -9,6 +9,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { LockOverlay } from './components/LockOverlay';
 import { OAuthConsentView } from './components/OAuthConsentView';
 import { ReauthModal } from './components/ReauthModal';
+import { SessionExpiredModal } from './components/SessionExpiredModal';
 import { ToastHost } from './components/ToastHost';
 import { OverviewView } from './views/OverviewView';
 import { ActivityView } from './views/ActivityView';
@@ -99,6 +100,7 @@ export default function App() {
     <HubProvider>
       <RouterContent />
       <ReauthModal />
+      <SessionExpiredModal />
       <ToastHost />
     </HubProvider>
   );

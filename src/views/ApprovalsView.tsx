@@ -10,6 +10,7 @@ import {
 import { getRouteParam } from '../lib/route';
 import type { ApprovalItem, AuditEntry, Cursor } from '../types/mcphub';
 import { ActionDetailBlock } from '../components/ActionDetailBlock';
+import { WindowLabel } from '../components/WindowLabel';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
 import { RefLink } from '../components/RefLink';
@@ -406,6 +407,9 @@ export function ApprovalsView() {
                         command={item.command}
                         payloadSummary={item.payload_summary}
                         actionDetail={item.action_detail}
+                        windowTitle={item.window_title}
+                        windowId={item.window_id}
+                        app={item.app}
                         cwd={item.path && /^[A-Za-z]:[\\/]/.test(item.path) && item.permissions.some((p) => p.startsWith('cmd.')) ? item.path : undefined}
                       />
 
@@ -419,6 +423,15 @@ export function ApprovalsView() {
                             <span>
                               実行 PC:{' '}
                               <RefLink type="device" id={item.device_id} label={item.device_name} showTypeBadge={false} showCopy={false} />
+                            </span>
+                          </>
+                        )}
+                        {(item.window_title || item.window_id) && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="min-w-0">
+                              対象ウィンドウ:{' '}
+                              <WindowLabel windowId={item.window_id} windowTitle={item.window_title} app={item.app} showCopy />
                             </span>
                           </>
                         )}

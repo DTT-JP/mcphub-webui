@@ -451,7 +451,7 @@ export function FilePreviewModal({
                   サイズが大きいため先頭 {formatBytes(MAX_TEXT_PREVIEW_BYTES)} のみ表示しています。
                 </p>
               )}
-              <pre className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-xs font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words leading-relaxed overflow-x-auto">
+              <pre className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-xs font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed overflow-x-auto max-w-full">
                 {effectiveState.textContent}
               </pre>
             </div>

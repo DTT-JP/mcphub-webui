@@ -302,7 +302,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {isSandbox && (
           <div className="bg-amber-50 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-900/50 px-4 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
             <span>
-              ローカル体験モードで表示中（実 Hub へは接続していません）。操作結果はブラウザ内メモリのみに反映されます。
+              サンドボックスモードで表示中（実 Hub へは接続していません）。操作結果はブラウザ内メモリのみに反映されます。
             </span>
             <button
               type="button"

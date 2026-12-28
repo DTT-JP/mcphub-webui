@@ -245,9 +245,13 @@ export class SandboxHubClient implements HubClientAdapter {
       device_id: 'dev_win01',
       device_name: 'workstation-win11',
       payload_summary: '左クリック (540, 320) → キー送信: Ctrl+C',
+      window_id: 'hwnd_1042',
+      window_title: 'mcphub - Visual Studio Code',
+      app: 'Code',
       action_detail: {
         window_id: 'hwnd_1042',
         window_title: 'mcphub - Visual Studio Code',
+        app: 'Code',
         actions: [
           { action: 'click', button: 'left', at: { x: 540, y: 320 } },
           { action: 'keys', keys: ['Ctrl', 'C'] },
@@ -373,7 +377,22 @@ export class SandboxHubClient implements HubClientAdapter {
       created_at: agoIso(160),
     },
   ];
-  private jobs = new Map<string, JobStatus>();
+  private jobs = new Map<string, JobStatus>([
+    [
+      'job_4418',
+      {
+        job_id: 'job_4418',
+        state: 'succeeded',
+        exit_code: 0,
+        output: [
+          { seq: 1, stream: 'stdout', data: btoa('[sandbox] capture saved to C:/workspace/out/screen-1.png\n') },
+          { seq: 2, stream: 'stdout', data: btoa('exit code 0\n') },
+        ],
+        next_after: 2,
+      },
+    ],
+    ['job_4421', { job_id: 'job_4421', state: 'awaiting_approval', output: [], next_after: 0 }],
+  ]);
   private aiTasks = new Map<string, AiTaskItem>();
   private audit: AuditEntry[] = [
     { seq: 101, at: agoIso(48), actor_id: 'owner_01', action: 'auth.login', target: 'cli_desktop01', allowed: true, detail: 'ECDSA P-256 dual-signature' },
@@ -504,9 +523,13 @@ export class SandboxHubClient implements HubClientAdapter {
       kind: 'input',
       state: 'awaiting_approval',
       payload_summary: '左クリック (540, 320) → キー送信: Ctrl+C',
+      window_id: 'hwnd_1042',
+      window_title: 'mcphub - Visual Studio Code',
+      app: 'Code',
       action_detail: {
         window_id: 'hwnd_1042',
         window_title: 'mcphub - Visual Studio Code',
+        app: 'Code',
         actions: [
           { action: 'click', button: 'left', at: { x: 540, y: 320 } },
           { action: 'keys', keys: ['Ctrl', 'C'] },
@@ -515,7 +538,7 @@ export class SandboxHubClient implements HubClientAdapter {
       created_at: agoIso(5),
       updated_at: agoIso(5),
     },
-    { id: 'job_4418', device_id: 'dev_win01', device_name: 'workstation-win11', requester_id: 'owner_01', requester_name: 'owner', kind: 'screenshot', state: 'succeeded', exit_code: 0, payload_summary: 'スクリーンショット撮影（hwnd_1042）', created_at: agoIso(48), updated_at: agoIso(47) },
+    { id: 'job_4418', device_id: 'dev_win01', device_name: 'workstation-win11', requester_id: 'owner_01', requester_name: 'owner', kind: 'screenshot', state: 'succeeded', exit_code: 0, command: 'mcphub screenshot --save C:/workspace/out/screen-1.png', cwd: 'C:/workspace', elevated: false, window_id: 'hwnd_1042', window_title: 'mcphub - Visual Studio Code', app: 'Code', payload_summary: 'スクリーンショット撮影（mcphub - Visual Studio Code）', created_at: agoIso(48), updated_at: agoIso(47) },
   ];
   private adminAiTasksList: AdminAiTaskItem[] = [
     { id: 'ai_run01', requester_id: 'ai_claude01', requester_name: 'oauth:Claude Desktop 8f2a19c0', state: 'running', model: 'gemini-2.5-flash', created_at: agoIso(2) },
@@ -1547,7 +1570,7 @@ export class SandboxHubClient implements HubClientAdapter {
       throw new HubApiError({ status: 404, code: 'not_found', message: '見つかりません' });
     }
     if (target.kind === 'admin') {
-      throw new HubApiError({ status: 403, code: 'forbidden', message: '管理者は削除できません' });
+      throw new HubApiError({ status: 403, code: 'forbidden', message: 'オーナー (Owner) は削除できません' });
     }
     this.principals = this.principals.filter((p) => p.id !== id);
     this.grantsByPrincipal.delete(id);
@@ -2464,7 +2487,7 @@ export class SandboxHubClient implements HubClientAdapter {
         allowed_now: false,
         needs_approval: true,
         stopped: false,
-        reason: 'この操作はオーナーの承認が必要です',
+        reason: 'この操作はオーナー (Owner) の承認が必要です',
       };
     }
     return { decision: 'allow', allowed_now: true, needs_approval: false, stopped: false, reason: '現在この操作は許可されています' };

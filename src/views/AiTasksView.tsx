@@ -408,7 +408,7 @@ export function AiTasksView() {
                   </Button>
                 </div>
               </div>
-              <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 text-xs whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-sans">
+              <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-3 text-xs whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-sans break-words [overflow-wrap:anywhere] overflow-x-auto max-w-full">
                 {t.result || t.error || '処理中です。実行中は自動で更新されます。'}
               </pre>
             </article>
@@ -447,7 +447,7 @@ export function AiTasksView() {
               {t.prompt && (
                 <p className="text-xs text-slate-500 dark:text-slate-400">入力: {t.prompt}</p>
               )}
-              <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 text-sm whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-sans">
+              <pre className="rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 text-sm whitespace-pre-wrap leading-relaxed text-slate-800 dark:text-slate-200 font-sans break-words [overflow-wrap:anywhere] overflow-x-auto max-w-full">
                 {t.result || t.error || '処理中です。実行中は自動で更新されます。'}
               </pre>
             </article>

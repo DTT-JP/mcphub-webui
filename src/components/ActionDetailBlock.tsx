@@ -1,4 +1,4 @@
-import { formatInputActionSummary } from '../lib/rules';
+import { formatInputActionSummary, formatWindowLabel } from '../lib/rules';
 
 export interface ActionDetailBlockProps {
   /** Exact command line text awaiting approval / executed. */
@@ -13,6 +13,8 @@ export interface ActionDetailBlockProps {
   elevated?: boolean | null;
   windowTitle?: string | null;
   windowId?: string | null;
+  /** Application/process name paired with the title (#22). */
+  app?: string | null;
   className?: string;
 }
 
@@ -31,6 +33,7 @@ export function ActionDetailBlock({
   elevated,
   windowTitle,
   windowId,
+  app,
   className = '',
 }: ActionDetailBlockProps) {
   const rec =
@@ -60,15 +63,18 @@ export function ActionDetailBlock({
     (typeof rec?.window_title === 'string' ? rec.window_title.trim() : '') ||
     (typeof rec?.title === 'string' ? rec.title.trim() : '');
   const winId = (windowId ?? '').trim() || (typeof rec?.window_id === 'string' ? rec.window_id.trim() : '');
+  const winApp =
+    (app ?? '').trim() ||
+    (typeof rec?.app === 'string' ? rec.app.trim() : '') ||
+    (typeof rec?.process === 'string' ? rec.process.trim() : '');
 
   const inputSummary = fullCommand
     ? ''
     : (payloadSummary ?? '').trim() || formatInputActionSummary(actionDetail);
 
   const meta: string[] = [];
-  if (winTitle || winId) {
-    meta.push(`ウィンドウ: ${winTitle ? `「${winTitle}」` : ''}${winId ? ` (${winId})` : ''}`.trim());
-  }
+  const winLabel = formatWindowLabel(winId, winTitle, winApp);
+  if (winLabel) meta.push(winLabel.startsWith('ウィンドウID ') ? winLabel : `ウィンドウ: ${winLabel}`);
   if (cwdVal) meta.push(`作業ディレクトリ: ${cwdVal}`);
   if (shellVal) meta.push(`シェル: ${shellVal}`);
   if (timeoutVal !== undefined) meta.push(`タイムアウト: ${timeoutVal}秒`);

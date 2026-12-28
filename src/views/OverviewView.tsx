@@ -1,16 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, OctagonAlert, RefreshCw, ShieldAlert } from 'lucide-react';
+import { ArrowRight, OctagonAlert, RefreshCw } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import {
   formatDateTime,
   formatRelativeTime,
-  getMissingGlobalPermissions,
   isApprovalPending,
   isAuditNoise,
   isUnsupportedApiError,
 } from '../lib/rules';
 import {
-  ALL_PERMISSIONS,
   type AdminDashboard,
   type AdminOverview,
   type ApprovalItem,
@@ -40,9 +38,6 @@ export function OverviewView() {
     navigate,
     refreshBadges,
     allPrincipals,
-    ownerGrants,
-    ownerGrantsLoaded,
-    grantOwnerPermissions,
     badges,
     pushToast,
     handleError,
@@ -54,7 +49,6 @@ export function OverviewView() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [stoppingAll, setStoppingAll] = useState(false);
-  const [grantingAll, setGrantingAll] = useState(false);
 
   // stale-while-revalidate: keep previous data rendered while refreshing.
   const load = async () => {
@@ -146,11 +140,6 @@ export function OverviewView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
-  const missingOwnerPerms = useMemo(
-    () => (ownerGrantsLoaded ? getMissingGlobalPermissions(ownerGrants, ALL_PERMISSIONS) : []),
-    [ownerGrants, ownerGrantsLoaded],
-  );
-
   const registeredDevicePrincipals = useMemo(
     () => allPrincipals.filter((p) => p.kind === 'device'),
     [allPrincipals],
@@ -166,16 +155,6 @@ export function OverviewView() {
   const audit = data?.recentAudit ?? [];
   const adminOverview = data?.overview ?? null;
   const initialLoading = loading && !data;
-
-  const handleGrantAllOwner = async () => {
-    setGrantingAll(true);
-    try {
-      const ok = await grantOwnerPermissions(ALL_PERMISSIONS);
-      if (ok) await load();
-    } finally {
-      setGrantingAll(false);
-    }
-  };
 
   const emergencyStopAll = async () => {
     if (!client) return;
@@ -210,35 +189,6 @@ export function OverviewView() {
           </>
         }
       />
-
-      {missingOwnerPerms.length > 0 && (
-        <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
-            <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
-                オーナー（admin）に未付与の権限があります（{missingOwnerPerms.length}件）
-              </p>
-              <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                オーナーにも PC 表示や共有ファイル操作の許可が必要です。
-                {hiddenDeviceCount > 0 ? ` 現在 ${hiddenDeviceCount} 台の登録済み PC が権限不足で非表示になっています。` : ''}
-              </p>
-              <p className="mt-1 text-[11px] font-mono text-amber-700 dark:text-amber-400 break-words">
-                不足: {missingOwnerPerms.join(', ')}
-              </p>
-            </div>
-          </div>
-          <Button
-            size="sm"
-            variant="primary"
-            className="shrink-0"
-            disabled={grantingAll}
-            onClick={() => void handleGrantAllOwner()}
-          >
-            {grantingAll ? '付与中...' : 'オーナーに全権限を付与'}
-          </Button>
-        </div>
-      )}
 
       {error && (
         <div className="mb-6">
@@ -285,7 +235,7 @@ export function OverviewView() {
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             {hiddenDeviceCount > 0
-              ? `登録 ${registeredDevicePrincipals.length} 台（${hiddenDeviceCount} 台権限不足）`
+              ? `登録 ${registeredDevicePrincipals.length} 台（${devices.length} 台表示）`
               : hasExplicitOnlineStatus
                 ? `${onlineCount} 台オンライン`
                 : `${devices.length} 台表示可能`}
@@ -433,27 +383,15 @@ export function OverviewView() {
           {initialLoading ? (
             <SkeletonRows rows={3} />
           ) : devices.length === 0 ? (
-            hiddenDeviceCount > 0 ? (
-              <EmptyState
-                title={`PC ${hiddenDeviceCount} 台は権限不足で非表示です`}
-                description="主体一覧には PC が登録されていますが、オーナーに device.view 権限が付与されていないため一覧に出ていません。"
-                action={
-                  <Button size="sm" variant="primary" disabled={grantingAll} onClick={() => void handleGrantAllOwner()}>
-                    {grantingAll ? '付与中...' : 'オーナーに全権限を付与'}
-                  </Button>
-                }
-              />
-            ) : (
-              <EmptyState
-                title="登録された PC がありません"
-                description="主体・権限画面から device 主体を作成し、Windows エージェントを接続してください。"
-                action={
-                  <Button size="sm" variant="secondary" onClick={() => navigate('/principals')}>
-                    主体を作成
-                  </Button>
-                }
-              />
-            )
+            <EmptyState
+              title="登録された PC がありません"
+              description="主体・権限画面から device 主体を作成し、Windows エージェントを接続してください。"
+              action={
+                <Button size="sm" variant="secondary" onClick={() => navigate('/principals')}>
+                  主体を作成
+                </Button>
+              }
+            />
           ) : (
             <ul className="divide-y divide-slate-200 dark:divide-slate-800">
               {devices.map((d) => {

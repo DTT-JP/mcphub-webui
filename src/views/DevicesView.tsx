@@ -10,18 +10,20 @@ import {
   Play,
   RefreshCw,
   Save,
-  ShieldAlert,
   Square,
 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { HubApiError } from '../lib/api';
 import { base64ToText } from '../lib/crypto';
 import {
   buildWindowTextInputPayload,
   clientPixelToWindowPixel,
+  decodeJobOutputChunks,
   formatBytes,
   formatDateTime,
   formatInputActionSummary,
   formatRelativeTime,
+  formatWindowLabel,
   isScreenTarget,
   isUnsupportedApiError,
   isValidWindowsPath,
@@ -32,7 +34,6 @@ import {
 } from '../lib/rules';
 import { getRouteParam, resolveDeepLinkedWindow, withRouteParams } from '../lib/route';
 import {
-  ALL_PERMISSIONS,
   DEVICE_DISPLAY_OPTIONS,
   DEVICE_OS_OPTIONS,
   type AdminJobItem,
@@ -54,6 +55,7 @@ import {
 } from '../types/mcphub';
 import { ActionDetailBlock } from '../components/ActionDetailBlock';
 import { EntityName } from '../components/EntityName';
+import { WindowLabel } from '../components/WindowLabel';
 import { RefLink } from '../components/RefLink';
 import {
   Button,
@@ -95,7 +97,6 @@ export function DevicesView() {
     navigate,
     allPrincipals,
     refreshDirectory,
-    grantOwnerPermissions,
     subscribeEvents,
     pushToast,
     handleError,
@@ -105,7 +106,6 @@ export function DevicesView() {
   const [tab, setTab] = useState<DeviceTab>('screen');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [granting, setGranting] = useState(false);
 
   // Sign form & fetched live sign
   const [currentSign, setCurrentSign] = useState<DeviceSign | null>(null);
@@ -223,6 +223,12 @@ export function DevicesView() {
   const [linkedJob, setLinkedJob] = useState<AdminJobItem | null>(null);
   const [linkedJobLoading, setLinkedJobLoading] = useState(false);
   const [linkedJobError, setLinkedJobError] = useState<string | null>(null);
+  // Job detail output / state (#9)
+  const [jobOutput, setJobOutput] = useState('');
+  const [jobOutputMeta, setJobOutputMeta] = useState<{ state?: string; exit_code?: number; truncated?: boolean } | null>(null);
+  const [jobOutputLoading, setJobOutputLoading] = useState(false);
+  const [jobOutputError, setJobOutputError] = useState<string | null>(null);
+  const [jobReloadTick, setJobReloadTick] = useState(0);
 
   const loadAdminOverview = async (devId = selectedId) => {
     if (!client) return;
@@ -351,44 +357,82 @@ export function DevicesView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId]);
 
-  // Deep link: ?job=<id> -> load single admin job (v0.2.1) or find in list (v0.2.0)
+  // Deep link: ?job=<id> -> load job metadata (admin GET) + output (GET /api/v1/jobs/{id}) for the detail panel (#9/#10)
   const jobParam = getRouteParam(route.search, 'job');
   useEffect(() => {
     if (!jobParam || !client) {
       setLinkedJob(null);
       setLinkedJobError(null);
+      setJobOutput('');
+      setJobOutputMeta(null);
+      setJobOutputError(null);
       return;
     }
     let cancelled = false;
     setLinkedJobLoading(true);
     setLinkedJobError(null);
+    setJobOutputLoading(true);
+    setJobOutputError(null);
     void (async () => {
       try {
-        const job = await client.getAdminJob(jobParam);
-        if (!cancelled) setLinkedJob(job);
-      } catch (err) {
-        if (cancelled) return;
-        if (isUnsupportedApiError(err)) {
-          try {
+        let job: AdminJobItem | null = null;
+        try {
+          job = await client.getAdminJob(jobParam, { skipCache: true });
+        } catch (err) {
+          if (cancelled) return;
+          if (isUnsupportedApiError(err)) {
             const jobs = await client.listAdminJobs({ limit: 200 });
             if (cancelled) return;
-            const hit = jobs.find((j) => j.id === jobParam) ?? null;
-            setLinkedJob(hit);
-            if (!hit) setLinkedJobError('指定されたジョブが見つかりませんでした。');
-          } catch (e2) {
-            if (!cancelled) setLinkedJobError(e2 instanceof Error ? e2.message : 'ジョブの取得に失敗しました。');
+            job = jobs.find((j) => j.id === jobParam) ?? null;
+            if (!job) setLinkedJobError('指定されたジョブが見つかりませんでした。');
+          } else {
+            setLinkedJobError(err instanceof Error ? err.message : 'ジョブの取得に失敗しました。');
           }
-        } else {
-          setLinkedJobError(err instanceof Error ? err.message : 'ジョブの取得に失敗しました。');
         }
+        if (!cancelled && job) setLinkedJob(job);
+      } catch (e2) {
+        if (!cancelled) setLinkedJobError(e2 instanceof Error ? e2.message : 'ジョブの取得に失敗しました。');
       } finally {
         if (!cancelled) setLinkedJobLoading(false);
+      }
+
+      try {
+        const out = await client.getJob(jobParam, 0, { skipCache: true });
+        if (cancelled) return;
+        setJobOutput(decodeJobOutputChunks(out.output));
+        setJobOutputMeta({ state: out.state, exit_code: out.exit_code, truncated: out.truncated });
+      } catch (err) {
+        if (cancelled) return;
+        setJobOutput('');
+        setJobOutputMeta(null);
+        if (isUnsupportedApiError(err)) {
+          setJobOutputError('この Hub ではジョブ出力を取得できません。');
+        } else if (err instanceof HubApiError && err.payload.status === 404) {
+          setJobOutputError('出力はまだありません（Hub にジョブ出力が残っていない可能性があります）。');
+        } else {
+          setJobOutputError(err instanceof Error ? err.message : 'ジョブ出力の取得に失敗しました。');
+        }
+      } finally {
+        if (!cancelled) setJobOutputLoading(false);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [jobParam, client]);
+  }, [jobParam, client, jobReloadTick]);
+
+  const jobDetailState = jobOutputMeta?.state ?? linkedJob?.state;
+  const jobDetailExitCode = jobOutputMeta?.exit_code ?? linkedJob?.exit_code;
+
+  // While the job detail is still running, refresh its state/output automatically.
+  useEffect(() => {
+    if (!jobParam || !jobDetailState) return;
+    if (!['awaiting_approval', 'queued', 'running'].includes(jobDetailState)) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') setJobReloadTick((v) => v + 1);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [jobParam, jobDetailState]);
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
   const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
@@ -406,11 +450,6 @@ export function DevicesView() {
     }
   }, [selectedId, capabilitiesByDevice]);
 
-  const hiddenDevices = useMemo(() => {
-    const visibleIds = new Set(devices.map((d) => d.id));
-    return allPrincipals.filter((p) => p.kind === 'device' && !visibleIds.has(p.id));
-  }, [allPrincipals, devices]);
-
   const screenTargets = useMemo(() => {
     const monitorSet = new Set<number>([0, 1]);
     for (const w of windows) {
@@ -420,11 +459,11 @@ export function DevicesView() {
     }
     const sortedMonitors = Array.from(monitorSet).sort((a, b) => a - b);
     return [
-      { id: 'screen', label: '主モニタ全体', meta: 'screen · 閲覧専用' },
-      { id: 'screen:all', label: '全モニタ（仮想デスクトップ）', meta: 'screen:all · 閲覧専用' },
+      { id: 'screen', label: formatWindowLabel('screen'), meta: 'screen · 閲覧専用' },
+      { id: 'screen:all', label: formatWindowLabel('screen:all'), meta: 'screen:all · 閲覧専用' },
       ...sortedMonitors.map((idx) => ({
         id: `monitor:${idx}`,
-        label: `モニタ ${idx}`,
+        label: formatWindowLabel(`monitor:${idx}`),
         meta: `monitor:${idx} · 閲覧専用`,
       })),
     ];
@@ -477,16 +516,6 @@ export function DevicesView() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, selectedId, selectedDevice?.sign?.state, selectedDevice?.sign?.reason]);
-
-  const handleGrantDevices = async (perms: readonly (typeof ALL_PERMISSIONS)[number][]) => {
-    setGranting(true);
-    try {
-      const ok = await grantOwnerPermissions(perms);
-      if (ok) await loadDevices();
-    } finally {
-      setGranting(false);
-    }
-  };
 
   const handleSaveSign = async () => {
     if (!client || !selectedId) return;
@@ -1357,46 +1386,6 @@ export function DevicesView() {
         }
       />
 
-      {hiddenDevices.length > 0 && (
-        <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3 min-w-0">
-            <ShieldAlert className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-amber-950 dark:text-amber-100">
-                登録済みの PC が {hiddenDevices.length} 台ありますが、権限不足で非表示になっています
-              </p>
-              <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                mcphub v0.1.5 ではオーナー（admin）にも device.view の初期権限がありません。対象:{' '}
-                {hiddenDevices.map((d, idx) => (
-                  <span key={d.id}>
-                    {idx > 0 ? '、' : ''}
-                    <EntityName id={d.id} fallback={d.name} />
-                  </span>
-                ))}
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap gap-2 shrink-0">
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={granting}
-              onClick={() => void handleGrantDevices(['device.view'])}
-            >
-              device.view のみ付与
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              disabled={granting}
-              onClick={() => void handleGrantDevices(ALL_PERMISSIONS)}
-            >
-              {granting ? '付与中...' : '全権限を付与'}
-            </Button>
-          </div>
-        </div>
-      )}
-
       {error && (
         <div className="mb-6">
           <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void loadDevices()} />
@@ -1410,12 +1399,8 @@ export function DevicesView() {
       ) : devices.length === 0 ? (
         <div className="panel rounded-xl">
           <EmptyState
-            title={hiddenDevices.length > 0 ? '表示できる PC がありません（権限未付与）' : 'エージェント PC がありません'}
-            description={
-              hiddenDevices.length > 0
-                ? '上の「device.view のみ付与」または「全権限を付与」を押すと、登録済みの PC が表示されます。'
-                : '主体・権限画面で device 主体を作成し、端末トークンを発行して Windows エージェントを接続してください。'
-            }
+            title="エージェント PC がありません"
+            description="主体・権限画面で device 主体を作成し、端末トークンを発行して Windows エージェントを接続してください。"
           />
         </div>
       ) : (
@@ -1559,29 +1544,41 @@ export function DevicesView() {
           />
 
           {jobParam && (
-            <section className="panel rounded-xl p-4 border-blue-200 dark:border-blue-900/60 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">リンクされたジョブ</h2>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => navigate(withRouteParams('/devices', route.search, { job: undefined }), { replace: true })}
-                >
-                  閉じる
-                </Button>
+            <section className="panel rounded-xl p-4 border-blue-200 dark:border-blue-900/60 space-y-3 min-w-0 max-w-full">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">ジョブ詳細</h2>
+                <div className="flex items-center gap-1.5">
+                  <Button size="sm" variant="secondary" onClick={() => setJobReloadTick((v) => v + 1)} disabled={jobOutputLoading || linkedJobLoading}>
+                    <RefreshCw className={`w-3.5 h-3.5 ${jobOutputLoading || linkedJobLoading ? 'animate-spin' : ''}`} />
+                    出力を更新
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => navigate(withRouteParams('/devices', route.search, { job: undefined }), { replace: true })}
+                  >
+                    閉じる
+                  </Button>
+                </div>
               </div>
-              {linkedJobLoading ? (
+              {linkedJobLoading && !linkedJob ? (
                 <p className="text-xs text-slate-500 dark:text-slate-400">ジョブを読み込み中...</p>
-              ) : linkedJobError ? (
+              ) : linkedJobError && !linkedJob ? (
                 <ErrorNotice title="ジョブを取得できませんでした" detail={linkedJobError} />
               ) : linkedJob ? (
-                <div className="space-y-2 text-xs">
-                  <p className="text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <div className="space-y-3 text-xs min-w-0">
+                  <p className="text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
                     <StatusText
-                      tone={linkedJob.state === 'succeeded' ? 'ok' : linkedJob.state === 'failed' || linkedJob.state === 'cancelled' ? 'error' : 'warn'}
+                      tone={jobDetailState === 'succeeded' ? 'ok' : jobDetailState === 'failed' || jobDetailState === 'cancelled' ? 'error' : 'warn'}
                     >
-                      {linkedJob.state}
+                      {jobDetailState ?? linkedJob.state}
                     </StatusText>
+                    {jobDetailExitCode !== undefined && (
+                      <>
+                        <span className="font-mono tabular-nums">exit {jobDetailExitCode}</span>
+                        <span aria-hidden="true">·</span>
+                      </>
+                    )}
                     <span>
                       PC: <RefLink type="device" id={linkedJob.device_id} label={linkedJob.device_name} showTypeBadge={false} showCopy={false} />
                     </span>
@@ -1593,6 +1590,14 @@ export function DevicesView() {
                     <span className="font-mono">{linkedJob.kind}</span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">{formatDateTime(linkedJob.updated_at)}</span>
+                    {(linkedJob.window_title || linkedJob.window_id) && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="min-w-0">
+                          対象: <WindowLabel windowId={linkedJob.window_id} windowTitle={linkedJob.window_title} app={linkedJob.app} showCopy />
+                        </span>
+                      </>
+                    )}
                   </p>
                   <ActionDetailBlock
                     command={linkedJob.command}
@@ -1602,7 +1607,25 @@ export function DevicesView() {
                     shell={linkedJob.shell}
                     timeoutSec={linkedJob.timeout_sec}
                     elevated={linkedJob.elevated}
+                    windowTitle={linkedJob.window_title}
+                    windowId={linkedJob.window_id}
+                    app={linkedJob.app}
                   />
+                  <div className="space-y-1.5 min-w-0">
+                    <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">出力</p>
+                    {jobOutputLoading ? (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">出力を読み込み中...</p>
+                    ) : jobOutputError ? (
+                      <p className="text-xs text-amber-700 dark:text-amber-300 break-words">{jobOutputError}</p>
+                    ) : (
+                      <pre className="rounded-lg bg-slate-950 text-slate-100 p-3 text-xs font-mono whitespace-pre-wrap break-words [overflow-wrap:anywhere] overflow-x-auto max-w-full min-h-[88px] max-h-96">
+                        {jobOutput || '（出力なし）'}
+                      </pre>
+                    )}
+                    {jobOutputMeta?.truncated && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300">出力が上限で切り詰められています。</p>
+                    )}
+                  </div>
                   {linkedJob.device_id && (
                     <Button
                       size="sm"
@@ -1858,8 +1881,8 @@ export function DevicesView() {
                 </div>
 
                 {isScreenCaptureTarget && (
-                  <p className="text-xs text-slate-600 dark:text-slate-400 rounded-lg bg-slate-100 dark:bg-slate-800/70 px-3 py-2">
-                    画面全体の撮影（{selectedWindowId}）は閲覧専用です。クリック・文字入力・ウィンドウ操作を行う場合は、左のウィンドウ一覧から対象ウィンドウを選択してください。
+                  <p className="text-xs text-slate-600 dark:text-slate-400 rounded-lg bg-slate-100 dark:bg-slate-800/70 px-3 py-2 break-words">
+                    画面全体の撮影（{formatWindowLabel(selectedWindowId)}）は閲覧専用です。クリック・文字入力・ウィンドウ操作を行う場合は、左のウィンドウ一覧から対象ウィンドウを選択してください。
                   </p>
                 )}
 
@@ -1877,8 +1900,8 @@ export function DevicesView() {
                       />
                     </div>
                     {shownCapture && (
-                      <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 break-words">
-                        target: {shownCapture.window_id} · capture_id: {shownCapture.capture_id} · {shownCapture.width}×{shownCapture.height} px
+                      <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 break-words max-w-full">
+                        target: {formatWindowLabel(shownCapture.window_id, windows.find((w) => w.window_id === shownCapture.window_id)?.title, windows.find((w) => w.window_id === shownCapture.window_id)?.process)} · capture_id: {shownCapture.capture_id} · {shownCapture.width}×{shownCapture.height} px
                         {shownCapture.dpi ? ` · ${shownCapture.dpi} DPI` : ''}
                         {liveIntervalMs > 0 ? ` · ライブ ${liveFps.toFixed(1)} fps` : ''}
                         {lastClickCoord ? ` · 直前クリック (${lastClickCoord.x}, ${lastClickCoord.y})` : ''}
@@ -2325,7 +2348,7 @@ export function DevicesView() {
                       payloadSummary={lastJobCommand.summary}
                     />
                   )}
-                  <pre className="rounded-lg bg-slate-950 text-slate-100 p-4 text-xs font-mono overflow-x-auto whitespace-pre-wrap min-h-[140px]">
+                  <pre className="rounded-lg bg-slate-950 text-slate-100 p-4 text-xs font-mono overflow-x-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] max-w-full min-h-[140px]">
                     {jobOutputText || '（出力待機中）'}
                   </pre>
                 </div>
@@ -2614,6 +2637,9 @@ export function DevicesView() {
                                 shell={j.shell}
                                 timeoutSec={j.timeout_sec}
                                 elevated={j.elevated}
+                                windowTitle={j.window_title}
+                                windowId={j.window_id}
+                                app={j.app}
                                 className="p-2"
                               />
                             </td>

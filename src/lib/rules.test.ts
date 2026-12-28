@@ -37,6 +37,8 @@ import {
   parentWindowsPath,
   parseCapabilitiesInput,
   simulatePermission,
+  formatWindowLabel,
+  decodeJobOutputChunks,
   validateSettingPatch,
   validateWindowTextInput,
 } from './rules';
@@ -106,8 +108,8 @@ test('device capability validation mirrors mcphub v0.2.0 validCapabilityName and
   assert.equal(parseCapabilitiesInput(Array.from({ length: 33 }, (_, i) => `c${i}`).join(',')).ok, false);
 });
 
-test('simulatePermission follows DTT-JP/mcphub v0.1.3 authz.go precedence', () => {
-  // admin has NO default grants in v0.1.3 authz.go
+test('simulatePermission follows DTT-JP/mcphub authz.go precedence', () => {
+  // Owner (admin) has every permission allowed by default (D-2 forced grants / authz defaults)
   assert.equal(
     simulatePermission({
       principalKind: 'admin',
@@ -116,6 +118,18 @@ test('simulatePermission follows DTT-JP/mcphub v0.1.3 authz.go precedence', () =
       signForbidden: false,
       permission: 'device.view',
       grants: [],
+    }).decision,
+    'allow',
+  );
+  // Explicit deny still wins over the owner defaults
+  assert.equal(
+    simulatePermission({
+      principalKind: 'admin',
+      disabled: false,
+      stopped: false,
+      signForbidden: false,
+      permission: 'file.write',
+      grants: [{ permission: 'file.write', effect: 'deny' }],
     }).decision,
     'deny',
   );
@@ -454,7 +468,8 @@ test('classifyApiError distinguishes 401 signature_required vs unauthorized (hub
     code: 'forbidden',
     message: 'forbidden',
   });
-  assert.match(forbidden.guidance, /mcphub v0\.2\.0/);
+  assert.match(forbidden.guidance, /オーナー \(Owner\)/);
+  assert.doesNotMatch(forbidden.guidance, /明示的な権限付与が必要/);
 });
 
 
@@ -495,7 +510,7 @@ test('formatInputActionSummary handles batch window_input payloads, JSON strings
   };
   assert.equal(
     formatInputActionSummary(batch),
-    '左クリック (540, 320) → キー送信: Ctrl+C · ウィンドウ「mcphub - Visual Studio Code」(hwnd_1042)',
+    '左クリック (540, 320) → キー送信: Ctrl+C · mcphub - Visual Studio Code #hwnd_1042',
   );
   assert.equal(
     formatInputActionSummary(JSON.stringify({ action: 'click', button: 'left', at: { x: 7, y: 8 } })),
@@ -560,4 +575,33 @@ test('describeAuditAction and read-noise helpers classify audit rows in plain Ja
   // server-provided `read` wins over the action-name heuristic
   assert.equal(isAuditNoise({ action: 'admin.custom.read', read: true }), true);
   assert.equal(isAuditNoise({ action: 'admin.audit.list', read: false }), false);
+});
+
+test('formatWindowLabel matches mcphub refs.go formatWindowLabel (#22)', () => {
+  assert.equal(formatWindowLabel('hwnd_1042', 'mcphub - Visual Studio Code', 'Code'), 'mcphub - Visual Studio Code（Code） #hwnd_1042');
+  assert.equal(formatWindowLabel('hwnd_1042', 'メモ帳', ''), 'メモ帳 #hwnd_1042');
+  assert.equal(formatWindowLabel('hwnd_5443546', '', ''), 'ウィンドウID hwnd_5443546');
+  assert.equal(formatWindowLabel('screen', '', ''), '主モニタ全体');
+  assert.equal(formatWindowLabel('screen:all', '', ''), '全モニタ');
+  assert.equal(formatWindowLabel('monitor:2', '', ''), 'モニタ 2');
+  assert.equal(formatWindowLabel('screen', '無視されるタイトル', 'app'), '主モニタ全体');
+  assert.equal(formatWindowLabel('', '', ''), '');
+  assert.equal(formatWindowLabel(null, null, null), '');
+  // Screen/monitor labels win even with a title (backend parity)
+  assert.equal(formatWindowLabel('monitor:0', 'デスクトップ', 'explorer'), 'モニタ 0');
+});
+
+test('decodeJobOutputChunks decodes base64 stdout/stderr chunks into text (#9)', () => {
+  const enc = (s: string) => Buffer.from(s, 'utf8').toString('base64');
+  assert.equal(decodeJobOutputChunks([]), '');
+  assert.equal(decodeJobOutputChunks(undefined), '');
+  assert.equal(
+    decodeJobOutputChunks([
+      { stream: 'stdout', data: enc('hello ') },
+      { stream: 'stderr', data: enc('世界\n') },
+    ]),
+    'hello 世界\n',
+  );
+  // Invalid base64 chunks are tolerated without throwing
+  assert.equal(decodeJobOutputChunks([{ stream: 'stdout', data: '!!!not-base64!!!' }]), '');
 });
