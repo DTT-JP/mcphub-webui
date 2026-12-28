@@ -8,6 +8,7 @@ import type {
   AdminAiTaskListParams,
   AiTaskListParams,
   AdminBadges,
+  AdminDashboard,
   AdminFileItem,
   AdminJobItem,
   AdminMailDetail,
@@ -120,8 +121,12 @@ function randomId(prefix: string): string {
   return `${prefix}_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
-function makePreviewScreenshotDataUrl(windowTitle: string, width: number, height: number): string {
+function makePreviewScreenshotDataUrl(windowTitle: string, width: number, height: number, frame = 0): string {
   const safeTitle = windowTitle.replace(/[<>&"]/g, '');
+  const phase = frame % 40;
+  const barX = 64 + Math.round((Math.max(0, width - 320) * phase) / 39);
+  const barY = 196 + (frame % 2 === 0 ? 0 : 14);
+  const clock = new Date().toLocaleTimeString('ja-JP', { hour12: false });
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
     <rect width="100%" height="100%" fill="#0f172a"/>
     <rect x="0" y="0" width="100%" height="44" fill="#1e293b"/>
@@ -130,6 +135,8 @@ function makePreviewScreenshotDataUrl(windowTitle: string, width: number, height
     <circle cx="64" cy="22" r="6" fill="#64748b"/>
     <text x="88" y="27" fill="#e2e8f0" font-family="sans-serif" font-size="14">${safeTitle}</text>
     <rect x="32" y="76" width="${width - 64}" height="120" rx="8" fill="#1e293b" stroke="#334155"/>
+    <rect x="${barX}" y="${barY}" width="220" height="18" rx="6" fill="${frame % 2 === 0 ? '#f59e0b' : '#22c55e'}"/>
+    <text x="${Math.max(16, width - 250)}" y="${height - 18}" fill="#94a3b8" font-family="monospace" font-size="13">LIVE ${clock} · frame #${frame}</text>
     <text x="56" y="114" fill="#f8fafc" font-family="monospace" font-size="18">mcphub-agent desktop capture preview</text>
     <text x="56" y="146" fill="#94a3b8" font-family="monospace" font-size="14">Resolution: ${width} x ${height} px  |  Click anywhere to send mapped pixel coordinates</text>
     <text x="56" y="172" fill="#60a5fa" font-family="monospace" font-size="13">Note: Sandbox capture image (connect a live Hub for real Windows.Graphics.Capture frames)</text>
@@ -205,20 +212,48 @@ export class SandboxHubClient implements HubClientAdapter {
       id: 'apr_9c01',
       requester_id: 'ai_claude01',
       job_id: 'job_4421',
+      requester_name: 'oauth:Claude Desktop 8f2a19c0',
       permissions: ['cmd.run'],
       summary: 'workstation-win11 で `git diff --stat` を実行',
       state: 'pending',
       device_id: 'dev_win01',
+      device_name: 'workstation-win11',
+      command: 'git diff --stat',
+      payload_summary: 'git diff --stat（cwd: C:/workspace）',
+      action_detail: { command: 'git diff --stat', cwd: 'C:/workspace', shell: 'powershell', timeout_sec: 60, elevated: false },
       expires_at: futureIso(42),
     },
     {
       id: 'apr_9c02',
       requester_id: 'ai_claude01',
+      requester_name: 'oauth:Claude Desktop 8f2a19c0',
       permissions: ['file.delete'],
       summary: '共有ファイル temp-export-old.csv を削除',
       state: 'pending',
       file_id: 'fil_old02',
+      file_name: 'temp-export-old.csv',
       expires_at: futureIso(55),
+    },
+    {
+      id: 'apr_9c03',
+      requester_id: 'ai_claude01',
+      requester_name: 'oauth:Claude Desktop 8f2a19c0',
+      job_id: 'job_4422',
+      permissions: ['input.control'],
+      summary: 'workstation-win11 の「mcphub - Visual Studio Code」で 左クリック (540, 320) → キー送信: Ctrl+C',
+      state: 'pending',
+      device_id: 'dev_win01',
+      device_name: 'workstation-win11',
+      payload_summary: '左クリック (540, 320) → キー送信: Ctrl+C',
+      action_detail: {
+        window_id: 'hwnd_1042',
+        window_title: 'mcphub - Visual Studio Code',
+        actions: [
+          { action: 'click', button: 'left', at: { x: 540, y: 320 } },
+          { action: 'keys', keys: ['Ctrl', 'C'] },
+        ],
+      },
+      expires_at: futureIso(30),
     },
   ];
   private devices: DeviceInfo[] = [
@@ -232,6 +267,10 @@ export class SandboxHubClient implements HubClientAdapter {
       mem_used: 12.4 * 1024 ** 3,
       mem_total: 32 * 1024 ** 3,
       sign: { state: 'free', set_by: 'owner_01' },
+      os: 'windows',
+      display: 'desktop',
+      capabilities: ['screenshot', 'input', 'command', 'files', 'clipboard'],
+      last_seen_at: agoIso(0.2),
     },
     {
       id: 'dev_sub02',
@@ -243,6 +282,10 @@ export class SandboxHubClient implements HubClientAdapter {
       mem_used: 5.1 * 1024 ** 3,
       mem_total: 16 * 1024 ** 3,
       sign: { state: 'in_use', reason: '夜間バックアップ実行中', set_by: 'owner_01', expires_at: futureIso(120) },
+      os: 'linux',
+      display: 'headless',
+      capabilities: ['command', 'files', 'clipboard'],
+      last_seen_at: agoIso(0.6),
     },
   ];
   private windowsByDevice = new Map<string, WindowInfo[]>([
@@ -403,21 +446,21 @@ export class SandboxHubClient implements HubClientAdapter {
     { id: 'oar_demo01', client_id: 'https://mcp-client.example.com/.well-known/oauth-client.json', client_name: 'Sample MCP Client', redirect_uri: 'https://mcp-client.example.com/oauth/callback', expires_at: futureIso(9) },
   ];
   private boardThreads: BoardThreadItem[] = [
-    { seq: 41, id: 'brd_01', title: 'v0.1.6 運用ルールと緊急度クォータについて', creator_id: 'owner_01', pinned: true, locked: false, post_count: 2, created_at: agoIso(240), updated_at: agoIso(35) },
-    { seq: 42, id: 'brd_02', title: '夜間バックアップ完了報告（workstation-win11）', creator_id: 'ai_claude01', pinned: false, locked: false, post_count: 1, created_at: agoIso(90), updated_at: agoIso(90) },
+    { seq: 41, id: 'brd_01', title: 'v0.1.6 運用ルールと緊急度クォータについて', creator_id: 'owner_01', creator_name: 'owner', pinned: true, locked: false, post_count: 2, created_at: agoIso(240), updated_at: agoIso(35) },
+    { seq: 42, id: 'brd_02', title: '夜間バックアップ完了報告（workstation-win11）', creator_id: 'ai_claude01', creator_name: 'oauth:Claude Desktop 8f2a19c0', pinned: false, locked: false, post_count: 1, created_at: agoIso(90), updated_at: agoIso(90) },
   ];
   private boardPosts = new Map<string, BoardPostItem[]>([
     [
       'brd_01',
       [
-        { seq: 1, id: 'pst_01', author_id: 'owner_01', body: 'v0.1.6 から重要度別の呼び出し期限と上限クォータが有効です。緊急（urgent）は本当に停止を伴う障害時のみ使ってください。', created_at: agoIso(240) },
-        { seq: 2, id: 'pst_02', author_id: 'ai_gemini01', body: '了解しました。定期レポート通知は low / normal を使用します。', reply_to: 'pst_01', created_at: agoIso(35) },
+        { seq: 1, id: 'pst_01', author_id: 'owner_01', author_name: 'owner', body: 'v0.1.6 から重要度別の呼び出し期限と上限クォータが有効です。緊急（urgent）は本当に停止を伴う障害時のみ使ってください。', created_at: agoIso(240) },
+        { seq: 2, id: 'pst_02', author_id: 'ai_gemini01', author_name: 'gemini-batch-worker', body: '了解しました。定期レポート通知は low / normal を使用します。', reply_to: 'pst_01', created_at: agoIso(35) },
       ],
     ],
     [
       'brd_02',
       [
-        { seq: 1, id: 'pst_03', author_id: 'ai_claude01', body: '全 142 ファイルの整合性チェックを完了しました。差分エラーは 0 件です。', created_at: agoIso(90) },
+        { seq: 1, id: 'pst_03', author_id: 'ai_claude01', author_name: 'oauth:Claude Desktop 8f2a19c0', body: '全 142 ファイルの整合性チェックを完了しました。差分エラーは 0 件です。', created_at: agoIso(90) },
       ],
     ],
   ]);
@@ -434,12 +477,49 @@ export class SandboxHubClient implements HubClientAdapter {
     { id: 'up_stale01', owner_id: 'ai_claude01', name: 'large-archive.tar.gz', size: 256 * 1024 * 1024, part_size: 8 * 1024 * 1024, received_parts: 3, created_at: agoIso(420) },
   ];
   private adminJobsList: AdminJobItem[] = [
-    { id: 'job_4421', device_id: 'dev_win01', requester_id: 'ai_claude01', kind: 'command', state: 'awaiting_approval', created_at: agoIso(14), updated_at: agoIso(14) },
-    { id: 'job_4418', device_id: 'dev_win01', requester_id: 'owner_01', kind: 'screenshot', state: 'succeeded', exit_code: 0, created_at: agoIso(48), updated_at: agoIso(47) },
+    {
+      id: 'job_4421',
+      device_id: 'dev_win01',
+      device_name: 'workstation-win11',
+      requester_id: 'ai_claude01',
+      requester_name: 'oauth:Claude Desktop 8f2a19c0',
+      kind: 'command',
+      state: 'awaiting_approval',
+      command: 'git diff --stat',
+      payload_summary: 'git diff --stat（cwd: C:/workspace）',
+      action_detail: { command: 'git diff --stat', cwd: 'C:/workspace', shell: 'powershell', timeout_sec: 60, elevated: false },
+      cwd: 'C:/workspace',
+      shell: 'powershell',
+      timeout_sec: 60,
+      elevated: false,
+      created_at: agoIso(14),
+      updated_at: agoIso(14),
+    },
+    {
+      id: 'job_4422',
+      device_id: 'dev_win01',
+      device_name: 'workstation-win11',
+      requester_id: 'ai_claude01',
+      requester_name: 'oauth:Claude Desktop 8f2a19c0',
+      kind: 'input',
+      state: 'awaiting_approval',
+      payload_summary: '左クリック (540, 320) → キー送信: Ctrl+C',
+      action_detail: {
+        window_id: 'hwnd_1042',
+        window_title: 'mcphub - Visual Studio Code',
+        actions: [
+          { action: 'click', button: 'left', at: { x: 540, y: 320 } },
+          { action: 'keys', keys: ['Ctrl', 'C'] },
+        ],
+      },
+      created_at: agoIso(5),
+      updated_at: agoIso(5),
+    },
+    { id: 'job_4418', device_id: 'dev_win01', device_name: 'workstation-win11', requester_id: 'owner_01', requester_name: 'owner', kind: 'screenshot', state: 'succeeded', exit_code: 0, payload_summary: 'スクリーンショット撮影（hwnd_1042）', created_at: agoIso(48), updated_at: agoIso(47) },
   ];
   private adminAiTasksList: AdminAiTaskItem[] = [
-    { id: 'ai_run01', requester_id: 'ai_claude01', state: 'running', model: 'gemini-2.5-flash', created_at: agoIso(2) },
-    { id: 'ai_done02', requester_id: 'owner_01', state: 'succeeded', model: 'gemini-2.5-pro', created_at: agoIso(110) },
+    { id: 'ai_run01', requester_id: 'ai_claude01', requester_name: 'oauth:Claude Desktop 8f2a19c0', state: 'running', model: 'gemini-2.5-flash', created_at: agoIso(2) },
+    { id: 'ai_done02', requester_id: 'owner_01', requester_name: 'owner', state: 'succeeded', model: 'gemini-2.5-pro', created_at: agoIso(110) },
   ];
   private ownAiTasks: AiTaskItem[] = [
     {
@@ -470,6 +550,9 @@ export class SandboxHubClient implements HubClientAdapter {
       summary: 'バックアップ検証の完了報告',
       ref_type: 'mail',
       ref_id: 'mail_001',
+      ref_label: 'バックアップ検証の完了報告',
+      ref_sub: 'メール · 2分前',
+      ref_target: 'mail',
       reviewed: false,
     },
     {
@@ -489,6 +572,9 @@ export class SandboxHubClient implements HubClientAdapter {
       summary: '呼び出し(task/normal): fil_rep01',
       ref_type: 'call',
       ref_id: 'call_a02',
+      ref_label: '呼び出し（task / normal）',
+      ref_sub: 'gemini-batch-worker 宛て',
+      ref_target: 'call',
       reviewed: false,
     },
     {
@@ -508,6 +594,9 @@ export class SandboxHubClient implements HubClientAdapter {
       summary: '承認待ち: workstation-win11 で `git diff --stat` を実行',
       ref_type: 'approval',
       ref_id: 'apr_9c01',
+      ref_label: 'workstation-win11 で `git diff --stat` を実行',
+      ref_sub: '承認待ち（cmd.run）',
+      ref_target: 'approval',
       reviewed: false,
     },
   ];
@@ -519,10 +608,14 @@ export class SandboxHubClient implements HubClientAdapter {
       at: agoIso(12),
       actor_id: 'ai_claude01',
       actor_kind: 'ai',
+      actor_name: 'oauth:Claude Desktop 8f2a19c0',
       device_id: 'dev_win01',
+      device_name: 'workstation-win11',
       window_id: 'hwnd_1042',
+      window_title: 'mcphub - Visual Studio Code',
       capture_id: 'cap_initial_1',
       action: 'screenshot',
+      payload_summary: 'ウィンドウのスクリーンショット撮影（1280×720）',
       has_image: true,
       size: 24576,
       mime: 'image/png',
@@ -537,10 +630,15 @@ export class SandboxHubClient implements HubClientAdapter {
       at: agoIso(11),
       actor_id: 'ai_claude01',
       actor_kind: 'ai',
+      actor_name: 'oauth:Claude Desktop 8f2a19c0',
       device_id: 'dev_win01',
+      device_name: 'workstation-win11',
       window_id: 'hwnd_1042',
+      window_title: 'mcphub - Visual Studio Code',
       capture_id: 'cap_initial_1',
       action: 'click',
+      action_detail: { action: 'click', button: 'left', at: { x: 540, y: 320 }, window_id: 'hwnd_1042', window_title: 'mcphub - Visual Studio Code' },
+      payload_summary: '左クリック (540, 320)',
       has_image: false,
       size: 0,
     },
@@ -601,6 +699,7 @@ export class SandboxHubClient implements HubClientAdapter {
     refId: string,
     flagged = false,
     flagReason = '',
+    extra?: Partial<ActivityItem>,
   ) {
     const actor = this.principals.find((p) => p.id === actorId);
     const target = this.principals.find((p) => p.id === targetId);
@@ -623,7 +722,9 @@ export class SandboxHubClient implements HubClientAdapter {
       summary,
       ref_type: refType,
       ref_id: refId,
+      ref_label: extra?.ref_label ?? this.resolveRefLabel(refType, refId),
       reviewed: false,
+      ...extra,
     });
   }
 
@@ -738,7 +839,17 @@ export class SandboxHubClient implements HubClientAdapter {
   }
 
   async listDevices() {
-    return this.devices.map((d) => ({ ...d, sign: d.sign ? { ...d.sign } : undefined }));
+    return this.devices.map((d) => {
+      const caps = this.deviceCapabilities.get(d.id);
+      return {
+        ...d,
+        sign: d.sign ? { ...d.sign } : undefined,
+        os: d.os ?? caps?.os,
+        display: d.display ?? caps?.display,
+        capabilities: d.capabilities ?? caps?.capabilities,
+        last_seen_at: d.last_seen_at ?? agoIso(1),
+      };
+    });
   }
 
   async getSign(deviceId: string) {
@@ -762,8 +873,11 @@ export class SandboxHubClient implements HubClientAdapter {
     return { windows: this.windowsByDevice.get(deviceId) ?? [], state: 'succeeded' };
   }
 
-  async takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult> {
+  private liveFrame = 0;
+
+  async takeScreenshot(deviceId: string, windowId: string, opts?: { live?: boolean }): Promise<ScreenshotResult> {
     const win = (this.windowsByDevice.get(deviceId) ?? []).find((w) => w.window_id === windowId);
+    if (opts?.live) this.liveFrame += 1;
     const width =
       windowId === 'screen:all' ? 3840 : isScreenTarget(windowId) ? 1920 : (win?.width ?? 1280);
     const height = isScreenTarget(windowId) ? 1080 : (win?.height ?? 720);
@@ -776,7 +890,7 @@ export class SandboxHubClient implements HubClientAdapter {
             ? `モニタ ${windowId.slice('monitor:'.length)} (${windowId})`
             : (win?.title ?? windowId);
     this.lastCaptureId = randomId('cap');
-    this.pushAudit('owner_01', 'screen.capture', `${deviceId}/${windowId}`, true, this.lastCaptureId);
+    if (!opts?.live) this.pushAudit('owner_01', 'screen.capture', `${deviceId}/${windowId}`, true, this.lastCaptureId);
     return {
       capture_id: this.lastCaptureId,
       window_id: windowId,
@@ -785,7 +899,7 @@ export class SandboxHubClient implements HubClientAdapter {
       height,
       dpi: win?.dpi ?? 120,
       mime_type: 'image/svg+xml',
-      image_url: makePreviewScreenshotDataUrl(title, Math.min(width, 1920), Math.min(height, 1080)),
+      image_url: makePreviewScreenshotDataUrl(title, Math.min(width, 1920), Math.min(height, 1080), opts?.live ? this.liveFrame : 0),
       captured_at: new Date().toISOString(),
     };
   }
@@ -819,7 +933,11 @@ export class SandboxHubClient implements HubClientAdapter {
     };
     this.jobs.set(id, st);
     this.pushAudit('owner_01', 'input.control', `${deviceId}/${windowId}`, true, label);
-    this.pushActivity('input', 'owner_01', deviceId, `ウィンドウ操作: ${label}`, 'job', id);
+    this.pushActivity('input', 'owner_01', deviceId, `ウィンドウ操作: ${label}`, 'job', id, false, '', {
+      action_detail: body,
+      payload_summary: `ウィンドウ ${windowId} への入力`,
+      ref_label: `ジョブ（${label}）`,
+    });
     const curLogSeq = this.screenLogs.reduce((m, l) => Math.max(m, l.seq), 0) + 1;
     this.screenLogs.unshift({
       seq: curLogSeq,
@@ -1346,7 +1464,23 @@ export class SandboxHubClient implements HubClientAdapter {
   }
 
   async listPrincipals() {
-    return [...this.principals];
+    return this.principals.map((p) => {
+      const meta = this.principalMeta.get(p.id);
+      const caps = this.deviceCapabilities.get(p.id);
+      const dev = this.devices.find((d) => d.id === p.id);
+      return {
+        ...p,
+        online: p.kind === 'device' ? Boolean(dev?.online) : true,
+        last_seen_at: p.kind === 'device' ? (dev?.last_seen_at ?? agoIso(1)) : agoIso(5),
+        wake_policy: meta?.wake_policy,
+        wake_detail: meta?.wake_detail,
+        notify_email: meta?.notify_email,
+        notify_enabled: meta?.notify_enabled,
+        os: caps?.os,
+        display: caps?.display,
+        capabilities: caps?.capabilities,
+      };
+    });
   }
 
   async addPrincipal(params: { name: string; kind: 'ai' | 'device' }) {
@@ -1475,6 +1609,45 @@ export class SandboxHubClient implements HubClientAdapter {
     return this.getSettings();
   }
 
+  private resolveRefLabel(type?: string, id?: string): string | undefined {
+    const t = (type ?? '').toLowerCase();
+    const idv = (id ?? '').trim();
+    if (!idv) return undefined;
+    if (t === 'mail') return this.mail.find((m) => m.id === idv)?.subject;
+    if (t === 'call') {
+      const c = this.calls.find((x) => x.id === idv);
+      return c ? `呼び出し（${c.kind || 'task'} / ${c.urgency}）` : undefined;
+    }
+    if (t === 'board_thread' || t === 'board') return this.boardThreads.find((x) => x.id === idv)?.title;
+    if (t === 'file') return this.sharedFiles.find((f) => f.id === idv)?.name;
+    if (t === 'approval') return this.approvals.find((a) => a.id === idv)?.summary;
+    if (t === 'stop') return this.stops.find((s) => s.id === idv)?.reason || '緊急停止';
+    if (t === 'job') return this.adminJobsList.find((j) => j.id === idv)?.payload_summary;
+    if (t === 'device' || t === 'principal') return this.principals.find((p) => p.id === idv)?.name;
+    if (t === 'screen_log') return this.screenLogs.find((l) => l.id === idv)?.payload_summary;
+    return undefined;
+  }
+
+  private enrichAudit(row: AuditEntry): AuditEntry {
+    const actor = this.principals.find((p) => p.id === row.actor_id);
+    const device = this.devices.find((d) => d.id === row.target);
+    const label =
+      device?.name ||
+      this.principals.find((p) => p.id === row.target)?.name ||
+      this.approvals.find((a) => a.id === row.target)?.summary ||
+      this.mail.find((m) => m.id === row.target)?.subject ||
+      this.sharedFiles.find((f) => f.id === row.target)?.name ||
+      this.calls.find((c) => c.id === row.target) && `呼び出し（${this.calls.find((c) => c.id === row.target)?.kind}）` ||
+      undefined;
+    return {
+      ...row,
+      actor_name: actor?.name,
+      actor_kind: actor?.kind,
+      target_label: label,
+      read: /^admin\./.test(row.action) && (row.action.endsWith('.list') || row.action === 'admin.badges' || row.action === 'admin.overview' || row.action === 'admin.events.open' || row.action === 'admin.settings.read'),
+    };
+  }
+
   async listAudit(params?: AuditListParams | Cursor): Promise<PaginatedResponse<AuditEntry>> {
     const obj = params && typeof params === 'object' ? params : undefined;
     const after = afterSeq(params);
@@ -1488,7 +1661,7 @@ export class SandboxHubClient implements HubClientAdapter {
       if (['false', '0', 'deny', 'denied', 'fail', 'failed'].includes(filterResult) && a.allowed) return false;
       return matchesQ(obj?.q, a.action, a.target, a.detail, a.actor_id);
     });
-    const ordered = obj?.order === 'desc' ? [...items].reverse() : items;
+    const ordered = (obj?.order === 'desc' ? [...items].reverse() : items).map((r) => this.enrichAudit(r));
     return { items: ordered, next_after: items.reduce((m, a) => Math.max(m, a.seq), after), order: obj?.order ?? 'desc', has_more: false };
   }
 
@@ -1595,7 +1768,11 @@ export class SandboxHubClient implements HubClientAdapter {
 
   async listAdminJobs(params?: JobListParams | Cursor): Promise<AdminJobItem[]> {
     const obj = params && typeof params === 'object' ? params : undefined;
-    return this.adminJobsList.filter((j) => {
+    return this.adminJobsList.map((j) => ({
+      ...j,
+      device_name: j.device_name ?? this.devices.find((d) => d.id === j.device_id)?.name,
+      requester_name: j.requester_name ?? this.principals.find((p) => p.id === j.requester_id)?.name,
+    })).filter((j) => {
       if (obj?.device_id && j.device_id !== obj.device_id) return false;
       if (obj?.status && j.state !== obj.status) return false;
       return matchesQ(obj?.q, j.id, j.kind, j.requester_id);
@@ -1730,14 +1907,46 @@ export class SandboxHubClient implements HubClientAdapter {
   async listAdminCalls(params?: CallListParams | Cursor): Promise<PaginatedResponse<CallItem>> {
     const obj = params && typeof params === 'object' ? params : undefined;
     const after = afterSeq(params);
-    const items = this.calls.filter((c) => {
-      if (c.seq <= after) return false;
-      if (obj?.status && c.state !== obj.status) return false;
-      if (obj?.from && c.creator_id !== obj.from) return false;
-      if (obj?.to && c.target_id !== obj.to) return false;
-      return matchesQ(obj?.q, c.detail_ref, c.result_ref, c.kind, c.id);
-    });
+    const items = this.calls
+      .filter((c) => {
+        if (c.seq <= after) return false;
+        if (obj?.status && c.state !== obj.status) return false;
+        if (obj?.from && c.creator_id !== obj.from) return false;
+        if (obj?.to && c.target_id !== obj.to) return false;
+        return matchesQ(obj?.q, c.detail_ref, c.result_ref, c.kind, c.id);
+      })
+      .map((c) => this.enrichCall(c));
     return { items, next_after: items.reduce((m, c) => Math.max(m, c.seq), after), order: obj?.order ?? 'desc', has_more: false };
+  }
+
+  private enrichCall(c: CallItem): CallItem {
+    const creator = this.principals.find((p) => p.id === c.creator_id);
+    const target = this.principals.find((p) => p.id === c.target_id);
+    const raw = (c.detail_ref ?? '').trim();
+    let refType = '';
+    let refId = raw;
+    const idx = raw.indexOf(':');
+    if (idx > 0) {
+      refType = raw.slice(0, idx);
+      refId = raw.slice(idx + 1);
+    }
+    if (!refType && raw) {
+      if (this.mail.some((m) => m.id === raw)) refType = 'mail';
+      else if (this.approvals.some((a) => a.id === raw)) refType = 'approval';
+      else if (this.sharedFiles.some((f) => f.id === raw)) refType = 'file';
+      else if (this.boardThreads.some((t) => t.id === raw)) refType = 'board_thread';
+      else if (this.adminJobsList.some((j) => j.id === raw)) refType = 'job';
+      else refType = 'other';
+    }
+    const label = raw ? this.resolveRefLabel(refType, refId) : undefined;
+    const refs = raw ? [{ type: refType || 'other', id: refId, label, resolved_label: label }] : c.refs;
+    return {
+      ...c,
+      creator_name: c.creator_name ?? creator?.name,
+      target_name: c.target_name ?? target?.name,
+      detail_ref_label: c.detail_ref_label ?? label,
+      refs,
+    };
   }
 
   async adminCancelCall(id: string): Promise<void> {
@@ -1776,6 +1985,11 @@ export class SandboxHubClient implements HubClientAdapter {
         to: m.to ?? [m.sender_id === 'owner_01' ? 'ai_claude01' : 'owner_01'],
         cc: m.cc ?? [],
         bcc: m.bcc ?? [],
+        to_names: Object.fromEntries((m.to ?? []).map((id) => [id, this.principals.find((p) => p.id === id)?.name ?? id])),
+        cc_names: Object.fromEntries((m.cc ?? []).map((id) => [id, this.principals.find((p) => p.id === id)?.name ?? id])),
+        bcc_names: Object.fromEntries((m.bcc ?? []).map((id) => [id, this.principals.find((p) => p.id === id)?.name ?? id])),
+        reply_to_subject: m.reply_to ? this.mail.find((x) => x.id === m.reply_to)?.subject : undefined,
+        thread_subject: this.mail.find((x) => x.id === (m.thread_id || ''))?.subject ?? m.subject,
         created_at: m.created_at,
       }));
     return { items, next_after: items.reduce((m, x) => Math.max(m, x.seq), after), order: obj?.order ?? 'desc', has_more: false };
@@ -1812,6 +2026,11 @@ export class SandboxHubClient implements HubClientAdapter {
       to: m.to ?? recipients.map((r) => r.principal_id),
       cc: m.cc ?? [],
       bcc: m.bcc ?? [],
+      to_names: Object.fromEntries(recipients.map((r) => [r.principal_id, r.name || r.principal_id])),
+      cc_names: Object.fromEntries((m.cc ?? []).map((id) => [id, this.principals.find((p) => p.id === id)?.name ?? id])),
+      bcc_names: Object.fromEntries((m.bcc ?? []).map((id) => [id, this.principals.find((p) => p.id === id)?.name ?? id])),
+      reply_to_subject: m.reply_to ? this.mail.find((x) => x.id === m.reply_to)?.subject : undefined,
+      thread_subject: this.mail.find((x) => x.id === (m.thread_id || ''))?.subject ?? m.subject,
       attachment_ids: m.attachment_ids ?? [],
     };
   }
@@ -1844,12 +2063,13 @@ export class SandboxHubClient implements HubClientAdapter {
         id: t.id,
         title: t.title,
         creator_id: t.creator_id,
+        creator_name: t.creator_name ?? this.principals.find((p) => p.id === t.creator_id)?.name,
         pinned: t.pinned,
         locked: t.locked,
         created_at: t.created_at,
         updated_at: t.updated_at,
       },
-      posts,
+      posts: posts.map((p) => ({ ...p, author_name: p.author_name ?? this.principals.find((x) => x.id === p.author_id)?.name })),
       next_after: posts.reduce((m, p) => Math.max(m, p.seq), after),
     };
   }
@@ -2023,6 +2243,7 @@ export class SandboxHubClient implements HubClientAdapter {
         review_status: params.status,
         review_note: (params.note ?? '').trim(),
         reviewed_by: 'owner_01',
+        reviewed_by_name: 'owner',
         reviewed_at: now,
       };
       return updated;
@@ -2037,6 +2258,7 @@ export class SandboxHubClient implements HubClientAdapter {
       review_status: params.status,
       review_note: (params.note ?? '').trim(),
       reviewed_by: 'owner_01',
+      reviewed_by_name: 'owner',
       reviewed_at: now,
     };
   }
@@ -2051,7 +2273,11 @@ export class SandboxHubClient implements HubClientAdapter {
       if (obj?.has_image !== undefined && l.has_image !== obj.has_image) return false;
       return true;
     });
-    const ordered = obj?.order === 'asc' ? [...items].reverse() : items;
+    const ordered = (obj?.order === 'asc' ? [...items].reverse() : items).map((l) => ({
+      ...l,
+      actor_name: l.actor_name ?? this.principals.find((p) => p.id === l.actor_id)?.name,
+      device_name: l.device_name ?? this.devices.find((d) => d.id === l.device_id)?.name,
+    }));
     return {
       items: ordered,
       order: obj?.order ?? 'desc',
@@ -2060,7 +2286,7 @@ export class SandboxHubClient implements HubClientAdapter {
     };
   }
 
-  async fetchScreenLogImage(logId: string): Promise<{ blob: Blob; contentType: string }> {
+  async fetchScreenLogImage(logId: string, _opts?: { signal?: AbortSignal; dedupe?: boolean }): Promise<{ blob: Blob; contentType: string }> {
     const found = this.screenLogs.find((l) => l.id === logId);
     if (!found) throw new HubApiError({ status: 404, code: 'not_found', message: '画面ログが見つかりません' });
     const svg = makePreviewScreenshotDataUrl(`${found.window_id} (${found.action})`, found.width ?? 1280, found.height ?? 720);
@@ -2071,6 +2297,8 @@ export class SandboxHubClient implements HubClientAdapter {
 
   async streamAdminEvents(params: AdminEventStreamParams): Promise<void> {
     params.onConnected?.();
+    const badges = await this.getBadges();
+    if (!params.signal.aborted) params.onAnyEvent?.({ event: 'badges', data: badges });
     await new Promise<void>((resolve) => {
       if (params.signal.aborted) {
         resolve();
@@ -2079,6 +2307,93 @@ export class SandboxHubClient implements HubClientAdapter {
       const onAbort = () => resolve();
       params.signal.addEventListener('abort', onAbort, { once: true });
     });
+  }
+
+  async getDashboard(): Promise<AdminDashboard> {
+    const pendingApprovals = this.approvals.filter((a) => !a.state || a.state === 'pending');
+    const recent = (await this.listAudit({ order: 'desc', limit: 6 })).items.filter((r) => !r.read);
+    return {
+      counts: await this.getAdminOverview(),
+      active_stops: [...this.stops],
+      pending_approvals: pendingApprovals.slice(0, 5).map((a) => ({
+        ...a,
+        requester_name: a.requester_name ?? this.principals.find((p) => p.id === a.requester_id)?.name,
+        device_name: a.device_name ?? this.devices.find((d) => d.id === a.device_id)?.name,
+      })),
+      devices: await this.listDevices(),
+      pending_pairings: [...this.pendingPairings],
+      recent_audit: recent.slice(0, 6),
+    };
+  }
+
+  async getAdminCall(id: string): Promise<CallItem> {
+    const c = this.calls.find((x) => x.id === id);
+    if (!c) throw new HubApiError({ status: 404, code: 'not_found', message: '呼び出しが見つかりません' });
+    return this.enrichCall(c);
+  }
+
+  async getAdminApproval(id: string): Promise<ApprovalItem> {
+    const a = this.approvals.find((x) => x.id === id);
+    if (!a) throw new HubApiError({ status: 404, code: 'not_found', message: '承認が見つかりません' });
+    return {
+      ...a,
+      requester_name: a.requester_name ?? this.principals.find((p) => p.id === a.requester_id)?.name,
+      device_name: a.device_name ?? this.devices.find((d) => d.id === a.device_id)?.name,
+      file_name: a.file_name ?? this.sharedFiles.find((f) => f.id === a.file_id)?.name,
+    };
+  }
+
+  async getAdminActivity(id: string): Promise<ActivityItem> {
+    const a = this.activities.find((x) => x.id === id);
+    if (!a) throw new HubApiError({ status: 404, code: 'not_found', message: 'アクティビティが見つかりません' });
+    return { ...a };
+  }
+
+  async getAdminScreenLog(id: string): Promise<ScreenLogItem> {
+    const l = this.screenLogs.find((x) => x.id === id);
+    if (!l) throw new HubApiError({ status: 404, code: 'not_found', message: '画面ログが見つかりません' });
+    return {
+      ...l,
+      actor_name: l.actor_name ?? this.principals.find((p) => p.id === l.actor_id)?.name,
+      device_name: l.device_name ?? this.devices.find((d) => d.id === l.device_id)?.name,
+    };
+  }
+
+  async getAdminJob(id: string): Promise<AdminJobItem> {
+    const j = this.adminJobsList.find((x) => x.id === id);
+    if (!j) throw new HubApiError({ status: 404, code: 'not_found', message: 'ジョブが見つかりません' });
+    return {
+      ...j,
+      device_name: j.device_name ?? this.devices.find((d) => d.id === j.device_id)?.name,
+      requester_name: j.requester_name ?? this.principals.find((p) => p.id === j.requester_id)?.name,
+    };
+  }
+
+  async getAdminFile(id: string): Promise<AdminFileItem> {
+    const f = this.sharedFiles.find((x) => x.id === id);
+    if (!f) throw new HubApiError({ status: 404, code: 'not_found', message: 'ファイルが見つかりません' });
+    return { ...f, logical_id: f.id, version: this.fileVersions.get(f.id)?.[0]?.version ?? 1, is_latest: true };
+  }
+
+  async getAdminPrincipal(id: string): Promise<Principal> {
+    const list = await this.listPrincipals();
+    const p = list.find((x) => x.id === id);
+    if (!p) throw new HubApiError({ status: 404, code: 'not_found', message: '主体が見つかりません' });
+    return p;
+  }
+
+  async getAdminAiTask(id: string): Promise<AdminAiTaskItem> {
+    const t = this.adminAiTasksList.find((x) => x.id === id);
+    if (!t) throw new HubApiError({ status: 404, code: 'not_found', message: 'AI タスクが見つかりません' });
+    return { ...t, requester_name: t.requester_name ?? this.principals.find((p) => p.id === t.requester_id)?.name };
+  }
+
+  async getAdminBoardThread(id: string, after = 0): Promise<BoardThreadDetail> {
+    return this.getBoardThread(id, after);
+  }
+
+  async listAuditActionTypes(): Promise<string[]> {
+    return Array.from(new Set(this.audit.map((a) => a.action))).sort();
   }
 
   async getBriefing(): Promise<BriefingResponse> {

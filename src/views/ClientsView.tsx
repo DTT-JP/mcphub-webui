@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatDateTime, formatRelativeTime } from '../lib/rules';
+import { formatDateTime, formatRelativeTime, isUnsupportedApiError } from '../lib/rules';
+import { getRouteParam } from '../lib/route';
 import type {
   ClientInfo,
   OAuthClientInfo,
@@ -11,12 +12,14 @@ import type {
 } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
-import { Button, EmptyState, ErrorNotice, Field, inputClass, PageHeader, SkeletonRows } from '../components/ui';
+import { Button, CopyButton, EmptyState, ErrorNotice, Field, inputClass, PageHeader, SkeletonRows } from '../components/ui';
 
 type ClientsTab = 'pairing' | 'clients' | 'sessions' | 'oauth';
 
 export function ClientsView() {
-  const { client, activeProfile, navigate, refreshDirectory, pushToast, handleError } = useHub();
+  const { client, activeProfile, route, navigate, refreshDirectory, subscribeEvents, pushToast, handleError } = useHub();
+  const focusClientId = getRouteParam(route.search, 'client');
+  const loadedOnceRef = useRef(false);
   const [tab, setTab] = useState<ClientsTab>('pairing');
   const [clients, setClients] = useState<ClientInfo[]>([]);
   const [pendingPairings, setPendingPairings] = useState<PendingPairingItem[]>([]);
@@ -35,9 +38,17 @@ export function ClientsView() {
   const [deleteOAuthTarget, setDeleteOAuthTarget] = useState<OAuthClientInfo | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Resource-scoped refreshers so mutations only refresh what changed.
+  const loadClients = async () => setClients(await client!.listClients());
+  const loadPairings = async () => setPendingPairings(await client!.listPendingPairings());
+  const loadSessions = async () => setSessions(await client!.listSessions());
+  const loadOAuthRequests = async () => setOauthRequests(await client!.listOAuthRequests());
+  const loadOAuthClients = async () => setOauthClients(await client!.listOAuthClients());
+
+  // stale-while-revalidate: keep previous tables rendered while refreshing.
   const load = async () => {
     if (!client) return;
-    setLoading(true);
+    if (!loadedOnceRef.current) setLoading(true);
     setError(null);
     try {
       const [cliList, pairRes, sesRes, oarRes, oacRes] = await Promise.allSettled([
@@ -57,13 +68,14 @@ export function ClientsView() {
       let unsupported = false;
       if (pairRes.status === 'fulfilled') {
         setPendingPairings(pairRes.value);
-      } else {
+      } else if (isUnsupportedApiError(pairRes.reason)) {
         unsupported = true;
       }
       if (sesRes.status === 'fulfilled') setSessions(sesRes.value);
       if (oarRes.status === 'fulfilled') setOauthRequests(oarRes.value);
       if (oacRes.status === 'fulfilled') setOauthClients(oacRes.value);
       setV016Unsupported(unsupported);
+      loadedOnceRef.current = true;
 
       void refreshDirectory();
     } catch (err) {
@@ -75,7 +87,37 @@ export function ClientsView() {
 
   useEffect(() => {
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // Live refresh for pairing / oauth requests when badges change (debounced).
+  useEffect(() => {
+    let timer: number | null = null;
+    const unsub = subscribeEvents((ev) => {
+      if (ev.event !== 'badges' && ev.event !== 'audit') return;
+      if (timer !== null) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void loadPairings().catch(() => undefined);
+        void loadOAuthRequests().catch(() => undefined);
+      }, 2000);
+    });
+    return () => {
+      unsub();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subscribeEvents, client]);
+
+  // Deep link: ?client=<id>
+  useEffect(() => {
+    if (!focusClientId) return;
+    if (clients.some((c) => c.id === focusClientId)) {
+      setTab('clients');
+      const el = document.getElementById(`client-${focusClientId}`);
+      if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [focusClientId, clients]);
 
   const approveCode = async (rawCode: string) => {
     if (!client) return;
@@ -86,7 +128,8 @@ export function ClientsView() {
       await client.approvePairing(normalized);
       if (rawCode === pairCode) setPairCode('');
       pushToast({ tone: 'success', title: `ペアリング (${normalized}) を承認しました` });
-      await load();
+      await Promise.all([loadPairings().catch(() => undefined), loadClients().catch(() => undefined)]);
+      void refreshDirectory();
     } catch (err) {
       handleError(err);
     } finally {
@@ -99,9 +142,11 @@ export function ClientsView() {
     setBusy(true);
     try {
       await client.revokeClient(revokeTarget.id);
+      const removedId = revokeTarget.id;
       setRevokeTarget(null);
+      setClients((prev) => prev.filter((c) => c.id !== removedId));
       pushToast({ tone: 'info', title: 'クライアントを失効させました' });
-      await load();
+      await loadClients().catch(() => undefined);
     } catch (err) {
       handleError(err);
     } finally {
@@ -114,9 +159,11 @@ export function ClientsView() {
     setBusy(true);
     try {
       await client.revokeSession(revokeSessionTarget.id);
+      const removedId = revokeSessionTarget.id;
       setRevokeSessionTarget(null);
+      setSessions((prev) => prev.filter((s) => s.id !== removedId));
       pushToast({ tone: 'info', title: 'セッションを強制終了しました' });
-      await load();
+      await loadSessions().catch(() => undefined);
     } catch (err) {
       handleError(err);
     } finally {
@@ -128,10 +175,12 @@ export function ClientsView() {
     if (!client || !deleteOAuthTarget) return;
     setBusy(true);
     try {
-      await client.deleteOAuthClient(deleteOAuthTarget.id);
+      const removedId = deleteOAuthTarget.id;
+      await client.deleteOAuthClient(removedId);
       setDeleteOAuthTarget(null);
+      setOauthClients((prev) => prev.filter((c) => c.id !== removedId));
       pushToast({ tone: 'info', title: 'OAuth クライアントを削除しました' });
-      await load();
+      await loadOAuthClients().catch(() => undefined);
     } catch (err) {
       handleError(err);
     } finally {
@@ -315,7 +364,7 @@ export function ClientsView() {
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
                     <th className="px-5 py-3 font-medium">クライアント名</th>
-                    <th className="px-4 py-3 font-medium">ID</th>
+                    <th className="px-4 py-3 font-medium">ID（コピー）</th>
                     <th className="px-4 py-3 font-medium">登録日時</th>
                     <th className="px-5 py-3 font-medium text-right">操作</th>
                   </tr>
@@ -323,8 +372,15 @@ export function ClientsView() {
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {clients.map((c) => {
                     const isCurrent = activeProfile?.clientId === c.id;
+                    const isFocused = c.id === focusClientId;
                     return (
-                      <tr key={c.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <tr
+                        key={c.id}
+                        id={`client-${c.id}`}
+                        className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                          isFocused ? 'bg-blue-50/60 dark:bg-blue-950/20 ring-2 ring-inset ring-blue-400/60' : ''
+                        }`}
+                      >
                         <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100">
                           <EntityName id={c.id} fallback={c.name} />
                           {isCurrent && (
@@ -333,7 +389,9 @@ export function ClientsView() {
                             </span>
                           )}
                         </td>
-                        <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">{c.id}</td>
+                        <td className="px-4 py-3">
+                          <CopyButton value={c.id} label="IDをコピー" />
+                        </td>
                         <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
                           {formatDateTime(c.created_at)}
                         </td>

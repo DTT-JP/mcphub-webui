@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Monitor, Plus, RefreshCw, RotateCw, Save, Trash2 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
-import { formatDateTime, mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
+import { formatDateTime, formatRelativeTime, mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
+import { getRouteParam } from '../lib/route';
 import {
   ALL_PERMISSIONS,
   GRANT_PRESETS,
@@ -40,7 +41,9 @@ const KIND_LABELS: Record<'admin' | 'ai' | 'device', string> = {
 };
 
 export function PrincipalsView() {
-  const { client, navigate, refreshDirectory, pushToast, handleError } = useHub();
+  const { client, route, navigate, refreshDirectory, pushToast, handleError } = useHub();
+  const focusPrincipalId = getRouteParam(route.search, 'principal');
+  const [detailTab, setDetailTab] = useState<'overview' | 'tokens' | 'grants'>('overview');
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [selectedId, setSelectedId] = useState('');
   const [kindFilter, setKindFilter] = useState<KindFilter>('all');
@@ -103,16 +106,18 @@ export function PrincipalsView() {
 
   const loadPrincipals = async () => {
     if (!client) return;
-    setLoading(true);
+    if (principals.length === 0) setLoading(true);
     setError(null);
     try {
       const list = await client.listPrincipals();
       setPrincipals(list);
       void refreshDirectory();
+      const requested = getRouteParam(route.search, 'principal');
       if (list.length > 0) {
-        setSelectedId((prev) =>
-          list.some((p) => p.id === prev) ? prev : (list.find((p) => p.kind === 'ai')?.id ?? list[0].id),
-        );
+        setSelectedId((prev) => {
+          if (requested && list.some((p) => p.id === requested)) return requested;
+          return list.some((p) => p.id === prev) ? prev : (list.find((p) => p.kind === 'ai')?.id ?? list[0].id);
+        });
       } else {
         setSelectedId('');
       }
@@ -164,27 +169,36 @@ export function PrincipalsView() {
     setIssuedSecret(null);
     setGrantsConflict(null);
     setPrincipalTokens([]);
-    setNotifyEmail('');
-    setNotifyEnabled(false);
-    setWakePolicy('');
-    setWakeDetail('');
+    setDetailTab('overview');
+    const target = principals.find((p) => p.id === selectedId);
+    // Prefer the enriched fields from GET /api/admin/principals (v0.2.1); keep empty on v0.2.0.
+    setNotifyEmail(target?.notify_email ?? '');
+    setNotifyEnabled(Boolean(target?.notify_enabled));
+    setWakePolicy(target?.wake_policy ?? '');
+    setWakeDetail(target?.wake_detail ?? '');
     if (selectedId) {
       void loadGrants(selectedId);
-      void loadPrincipalTokens(selectedId);
-      if (client) {
-        void client
-          .getDirectory()
-          .then((dir) => {
-            const match = dir.find((d) => d.id === selectedId);
-            if (match) {
-              setWakePolicy(match.wake_policy ?? '');
-              setWakeDetail(match.wake_detail ?? '');
-            }
-          })
-          .catch(() => undefined);
-      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId, client]);
+
+  // Tokens are only fetched when the トークン tab is opened (lazy).
+  useEffect(() => {
+    if (detailTab === 'tokens' && selectedId) {
+      void loadPrincipalTokens(selectedId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailTab, selectedId, client]);
+
+  // Deep link: ?principal=<id>
+  useEffect(() => {
+    if (!focusPrincipalId) return;
+    if (principals.some((p) => p.id === focusPrincipalId)) {
+      setSelectedId(focusPrincipalId);
+      const el = document.getElementById(`principal-${focusPrincipalId}`);
+      if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }, [focusPrincipalId, principals]);
 
   const selected = principals.find((p) => p.id === selectedId);
   const admins = useMemo(() => principals.filter((p) => p.kind === 'admin'), [principals]);
@@ -548,12 +562,13 @@ export function PrincipalsView() {
                         <li key={p.id}>
                           <button
                             type="button"
+                            id={`principal-${p.id}`}
                             onClick={() => setSelectedId(p.id)}
                             className={`w-full text-left px-4 py-3 transition-colors ${
                               p.id === selectedId
                                 ? 'bg-slate-100 dark:bg-slate-800'
                                 : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                            }`}
+                            } ${p.id === focusPrincipalId ? 'ring-2 ring-inset ring-blue-400/60' : ''}`}
                           >
                             <div className="flex items-center justify-between gap-2">
                               <span className="text-sm font-medium truncate text-slate-900 dark:text-slate-100">
@@ -588,8 +603,18 @@ export function PrincipalsView() {
                   <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
                     <EntityName id={selected.id} fallback={selected.name} />
                   </h2>
-                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                    {selected.kind} · {selected.disabled ? '無効化中' : '有効'} · IDは表示名をクリックで確認
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>{selected.kind} · {selected.disabled ? '無効化中' : '有効'}</span>
+                    {typeof selected.online === 'boolean' && (
+                      <span className={selected.online ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+                        {selected.online ? 'オンライン' : 'オフライン'}
+                      </span>
+                    )}
+                    {selected.last_seen_at && <span>最終確認 {formatRelativeTime(selected.last_seen_at)}</span>}
+                    {selected.os && <span>OS: {selected.os} / {selected.display || '—'}</span>}
+                    {Array.isArray(selected.capabilities) && selected.capabilities.length > 0 && (
+                      <span>機能: {selected.capabilities.join(', ')}</span>
+                    )}
                   </p>
                   <form onSubmit={(e) => void handleRenamePrincipal(e)} className="flex flex-wrap items-center gap-2">
                     <input
@@ -638,7 +663,18 @@ export function PrincipalsView() {
                 )}
               </div>
 
-              {(selected.kind === 'ai' || selected.kind === 'device') && (
+              <SegmentedTabs
+                ariaLabel="主体詳細タブ"
+                value={detailTab}
+                onChange={setDetailTab}
+                options={[
+                  { value: 'overview', label: '概要・通知' },
+                  { value: 'tokens', label: 'トークン' },
+                  { value: 'grants', label: '権限・シミュレータ' },
+                ]}
+              />
+
+              {detailTab === 'tokens' && (selected.kind === 'ai' || selected.kind === 'device') && (
                 <div className="panel rounded-xl p-5 space-y-4">
                   <h3 className="text-sm font-semibold">トークン発行</h3>
                   <form onSubmit={(e) => void handleIssueToken(e)} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
@@ -723,8 +759,10 @@ export function PrincipalsView() {
                 </div>
               )}
 
-              {/* v0.1.6 notify & wake settings */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {detailTab === 'overview' && (
+                <>
+                  {/* v0.1.6 notify & wake settings */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <form onSubmit={(e) => void handleSaveNotify(e)} className="panel rounded-xl p-5 space-y-3">
                   <h3 className="text-sm font-semibold">メール通知設定</h3>
                   <Field label="通知先メールアドレス" htmlFor="notify-email">
@@ -858,6 +896,11 @@ export function PrincipalsView() {
                 </form>
               )}
 
+                  {/* rotate board panel ends just above; close the overview tab fragment here */}
+                </>
+              )}
+
+              {detailTab === 'grants' && (
               <div className="panel rounded-xl p-5 space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
@@ -1106,6 +1149,7 @@ export function PrincipalsView() {
                   </div>
                 </div>
               </div>
+              )}
             </>
           )}
         </section>

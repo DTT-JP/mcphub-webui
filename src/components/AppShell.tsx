@@ -47,6 +47,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     pendingApprovalsCount,
     activeStopsCount,
     badges,
+    sseStatus,
     lockScreen,
     lockSession,
     triggerReauthModal,
@@ -241,6 +242,34 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] whitespace-nowrap shrink-0 ${
+                sseStatus === 'connected'
+                  ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300'
+                  : sseStatus === 'connecting' || sseStatus === 'reconnecting'
+                    ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400'
+              }`}
+              title="リアルタイム更新（SSE /api/admin/events）の接続状態"
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  sseStatus === 'connected'
+                    ? 'bg-emerald-500'
+                    : sseStatus === 'connecting' || sseStatus === 'reconnecting'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+              {sseStatus === 'connected'
+                ? '接続中'
+                : sseStatus === 'connecting'
+                  ? '接続中…'
+                  : sseStatus === 'reconnecting'
+                    ? '再接続中'
+                    : '切断'}
+            </span>
             <button
               type="button"
               onClick={() => void triggerReauthModal('本人確認を更新して連続利用時間をリセットします。')}

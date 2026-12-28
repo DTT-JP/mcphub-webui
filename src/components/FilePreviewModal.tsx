@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, FileText, History, Save, X } from 'lucide-react';
 import type { HubClientAdapter } from '../lib/api';
 import { detectFilePreviewKind, formatBytes, formatDateTime, type FilePreviewKind } from '../lib/rules';
@@ -8,8 +8,49 @@ import { Button, ErrorNotice, textareaClass } from './ui';
 
 const MAX_TEXT_PREVIEW_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_MEDIA_PREVIEW_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_CACHED_PREVIEWS = 24;
+
+interface CachedPreview {
+  kind: FilePreviewKind;
+  contentType: string;
+  objectUrl: string | null;
+  textContent: string | null;
+  truncated: boolean;
+}
+
+/**
+ * In-memory Blob URL cache so reopening or parent re-renders never blink or refetch.
+ * Entries are keyed by file.id + content fingerprint (sha256 / version / size) and
+ * only revoked when evicted from the LRU, never on modal close or effect re-run.
+ */
+const previewCache = new Map<string, CachedPreview>();
+
+function previewKeyOf(file: SharedFileItem | null): string {
+  if (!file) return '';
+  const fingerprint = file.sha256 || (file.version !== undefined ? `v${file.version}` : '') || String(file.size);
+  return `${file.id}|${fingerprint}`;
+}
+
+function storePreview(key: string, value: CachedPreview): void {
+  if (previewCache.has(key)) previewCache.delete(key);
+  previewCache.set(key, value);
+  while (previewCache.size > MAX_CACHED_PREVIEWS) {
+    const oldestKey = previewCache.keys().next().value as string | undefined;
+    if (!oldestKey) break;
+    const old = previewCache.get(oldestKey);
+    if (old?.objectUrl) {
+      try {
+        URL.revokeObjectURL(old.objectUrl);
+      } catch {
+        // already revoked
+      }
+    }
+    previewCache.delete(oldestKey);
+  }
+}
 
 interface PreviewState {
+  key: string;
   loading: boolean;
   error: string | null;
   kind: FilePreviewKind;
@@ -18,6 +59,17 @@ interface PreviewState {
   textContent: string | null;
   truncated: boolean;
 }
+
+const EMPTY_STATE: PreviewState = {
+  key: '',
+  loading: false,
+  error: null,
+  kind: 'binary',
+  contentType: '',
+  objectUrl: null,
+  textContent: null,
+  truncated: false,
+};
 
 export function FilePreviewModal({
   file,
@@ -34,15 +86,8 @@ export function FilePreviewModal({
   onDownload: (file: SharedFileItem) => void;
   onSaved?: () => void;
 }) {
-  const [state, setState] = useState<PreviewState>({
-    loading: false,
-    error: null,
-    kind: 'binary',
-    contentType: '',
-    objectUrl: null,
-    textContent: null,
-    truncated: false,
-  });
+  const fileKey = previewKeyOf(file);
+  const [state, setState] = useState<PreviewState>(EMPTY_STATE);
   const [viewMode, setViewMode] = useState<'preview' | 'versions' | 'edit'>('preview');
   const [versions, setVersions] = useState<FileVersionItem[]>([]);
   const [versionsLoading, setVersionsLoading] = useState(false);
@@ -50,15 +95,47 @@ export function FilePreviewModal({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!file || !client) return;
-    let cancelled = false;
-    let createdUrl: string | null = null;
+  // Keep unstable parent callbacks out of effect dependencies (root cause of the flicker loop).
+  const clientRef = useRef(client);
+  clientRef.current = client;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const useAdminRef = useRef(useAdminEndpoint);
+  useAdminRef.current = useAdminEndpoint;
 
+  // Escape closes the modal (stable listener; re-bound only when the modal opens/closes).
+  useEffect(() => {
+    if (!file) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [Boolean(file)]);
+
+  // Reset per-file UI state only when the identity (id + content fingerprint) changes.
+  useEffect(() => {
+    if (!fileKey) return;
     setViewMode('preview');
     setVersions([]);
     setSaveError(null);
+  }, [fileKey]);
+
+  // Load preview keyed ONLY by file.id + content fingerprint. Never re-runs on parent re-renders.
+  useEffect(() => {
+    if (!fileKey || !file) return;
+    const cached = previewCache.get(fileKey);
+    if (cached) {
+      setState({ key: fileKey, loading: false, error: null, ...cached });
+      if (cached.kind === 'text' && cached.textContent !== null) setEditDraft(cached.textContent);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+
     setState({
+      key: fileKey,
       loading: true,
       error: null,
       kind: detectFilePreviewKind(file.name),
@@ -68,59 +145,53 @@ export function FilePreviewModal({
       truncated: false,
     });
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-
     void (async () => {
       try {
+        const c = clientRef.current;
+        if (!c) return;
         const preKind = detectFilePreviewKind(file.name);
         const cap = preKind === 'text' ? MAX_TEXT_PREVIEW_BYTES : MAX_MEDIA_PREVIEW_BYTES;
         if (file.size > cap) {
-          if (!cancelled) {
-            setState({
-              loading: false,
-              error: null,
-              kind: 'binary',
-              contentType: '',
-              objectUrl: null,
-              textContent: null,
-              truncated: true,
-            });
-          }
+          const skipped: CachedPreview = {
+            kind: 'binary',
+            contentType: '',
+            objectUrl: null,
+            textContent: null,
+            truncated: true,
+          };
+          storePreview(fileKey, skipped);
+          if (!cancelled) setState({ key: fileKey, loading: false, error: null, ...skipped });
           return;
         }
 
-        const { blob, contentType } = useAdminEndpoint
-          ? await client.fetchAdminFileBlob(file.id).catch(() => client.fetchSharedFileBlob(file.id))
-          : await client.fetchSharedFileBlob(file.id);
-        if (cancelled) return;
+        const useAdmin = useAdminRef.current;
+        const fetched = useAdmin
+          ? await c.fetchAdminFileBlob(file.id, controller.signal).catch((err) => {
+              if (controller.signal.aborted) throw err;
+              return c.fetchSharedFileBlob(file.id, controller.signal);
+            })
+          : await c.fetchSharedFileBlob(file.id, controller.signal);
+        if (cancelled || controller.signal.aborted) return;
+        const { blob, contentType } = fetched;
         const kind = detectFilePreviewKind(file.name, contentType);
 
         if (kind === 'image' || kind === 'pdf') {
           if (blob.size > MAX_MEDIA_PREVIEW_BYTES) {
-            setState({
-              loading: false,
-              error: null,
+            const skipped: CachedPreview = {
               kind: 'binary',
               contentType,
               objectUrl: null,
               textContent: null,
               truncated: true,
-            });
+            };
+            storePreview(fileKey, skipped);
+            if (!cancelled) setState({ key: fileKey, loading: false, error: null, ...skipped });
             return;
           }
-          createdUrl = URL.createObjectURL(blob);
-          setState({
-            loading: false,
-            error: null,
-            kind,
-            contentType,
-            objectUrl: createdUrl,
-            textContent: null,
-            truncated: false,
-          });
+          const objectUrl = URL.createObjectURL(blob);
+          const entry: CachedPreview = { kind, contentType, objectUrl, textContent: null, truncated: false };
+          storePreview(fileKey, entry);
+          if (!cancelled) setState({ key: fileKey, loading: false, error: null, ...entry });
           return;
         }
 
@@ -128,46 +199,45 @@ export function FilePreviewModal({
           const isTruncated = blob.size > MAX_TEXT_PREVIEW_BYTES;
           const slice = isTruncated ? blob.slice(0, MAX_TEXT_PREVIEW_BYTES) : blob;
           const text = await slice.text();
-          if (cancelled) return;
-          setEditDraft(text);
-          setState({
-            loading: false,
-            error: null,
+          if (cancelled || controller.signal.aborted) return;
+          const entry: CachedPreview = {
             kind: 'text',
             contentType,
             objectUrl: null,
             textContent: text,
             truncated: isTruncated,
-          });
+          };
+          storePreview(fileKey, entry);
+          setEditDraft(text);
+          setState({ key: fileKey, loading: false, error: null, ...entry });
           return;
         }
 
-        setState({
-          loading: false,
-          error: null,
+        const entry: CachedPreview = {
           kind: 'binary',
           contentType,
           objectUrl: null,
           textContent: null,
           truncated: false,
-        });
+        };
+        storePreview(fileKey, entry);
+        if (!cancelled) setState({ key: fileKey, loading: false, error: null, ...entry });
       } catch (err) {
-        if (!cancelled) {
-          setState((prev) => ({
-            ...prev,
-            loading: false,
-            error: err instanceof Error ? err.message : 'ファイルのプレビュー取得に失敗しました。',
-          }));
-        }
+        if (cancelled || controller.signal.aborted) return;
+        setState((prev) => ({
+          ...prev,
+          key: fileKey,
+          loading: false,
+          error: err instanceof Error ? err.message : 'ファイルのプレビュー取得に失敗しました。',
+        }));
       }
     })();
 
     return () => {
       cancelled = true;
-      window.removeEventListener('keydown', onKeyDown);
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
+      controller.abort();
     };
-  }, [file, client, useAdminEndpoint, onClose]);
+  }, [fileKey, file?.id, file?.name, file?.size, file?.sha256, file?.version]);
 
   const handleOpenVersions = async () => {
     if (!file || !client) return;
@@ -193,6 +263,9 @@ export function FilePreviewModal({
         mode: 'overwrite',
         if_match: file.sha256 || undefined,
       });
+      // Update cache for the current key so the preview reflects the saved text immediately.
+      const cached = previewCache.get(fileKey);
+      if (cached) previewCache.set(fileKey, { ...cached, textContent: editDraft, truncated: false });
       setState((prev) => ({ ...prev, textContent: editDraft }));
       setViewMode('preview');
       onSaved?.();
@@ -204,6 +277,9 @@ export function FilePreviewModal({
   };
 
   if (!file) return null;
+
+  // While the key transitions (new file selected), treat as loading rather than showing stale content.
+  const effectiveState: PreviewState = state.key === fileKey ? state : { ...EMPTY_STATE, key: fileKey, loading: true, kind: detectFilePreviewKind(file.name) };
 
   return (
     <div
@@ -231,10 +307,10 @@ export function FilePreviewModal({
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">{formatBytes(file.size)}</span>
-              {state.contentType && (
+              {effectiveState.contentType && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono">{state.contentType.split(';')[0]}</span>
+                  <span className="font-mono">{effectiveState.contentType.split(';')[0]}</span>
                 </>
               )}
             </p>
@@ -247,7 +323,7 @@ export function FilePreviewModal({
             >
               プレビュー
             </Button>
-            {state.kind === 'text' && !state.truncated && (
+            {effectiveState.kind === 'text' && !effectiveState.truncated && (
               <Button
                 size="sm"
                 variant={viewMode === 'edit' ? 'primary' : 'secondary'}
@@ -348,35 +424,35 @@ export function FilePreviewModal({
                 </Button>
               </div>
             </div>
-          ) : state.loading ? (
+          ) : effectiveState.loading ? (
             <div className="h-64 flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
               プレビューを読み込み中...
             </div>
-          ) : state.error ? (
-            <ErrorNotice title="プレビュー読み込み失敗" detail={state.error} />
-          ) : state.kind === 'image' && state.objectUrl ? (
+          ) : effectiveState.error ? (
+            <ErrorNotice title="プレビュー読み込み失敗" detail={effectiveState.error} />
+          ) : effectiveState.kind === 'image' && effectiveState.objectUrl ? (
             <div className="flex items-center justify-center">
               <img
-                src={state.objectUrl}
+                src={effectiveState.objectUrl}
                 alt={file.name}
                 className="max-w-full max-h-[64vh] object-contain rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900"
               />
             </div>
-          ) : state.kind === 'pdf' && state.objectUrl ? (
+          ) : effectiveState.kind === 'pdf' && effectiveState.objectUrl ? (
             <iframe
-              src={state.objectUrl}
+              src={effectiveState.objectUrl}
               title={file.name}
               className="w-full h-[66vh] rounded-lg border border-slate-200 dark:border-slate-800 bg-white"
             />
-          ) : state.kind === 'text' && state.textContent !== null ? (
+          ) : effectiveState.kind === 'text' && effectiveState.textContent !== null ? (
             <div className="space-y-2">
-              {state.truncated && (
+              {effectiveState.truncated && (
                 <p className="text-xs text-amber-700 dark:text-amber-300">
                   サイズが大きいため先頭 {formatBytes(MAX_TEXT_PREVIEW_BYTES)} のみ表示しています。
                 </p>
               )}
               <pre className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 text-xs font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words leading-relaxed overflow-x-auto">
-                {state.textContent}
+                {effectiveState.textContent}
               </pre>
             </div>
           ) : (
@@ -384,7 +460,7 @@ export function FilePreviewModal({
               <FileText className="w-8 h-8 text-slate-400" />
               <div>
                 <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                  {state.truncated
+                  {effectiveState.truncated
                     ? 'ファイルサイズが大きいためプレビューを省略しました'
                     : 'この形式はブラウザ内プレビューに対応していません'}
                 </p>

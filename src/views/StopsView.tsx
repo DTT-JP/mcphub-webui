@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { OctagonAlert, RefreshCw } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { formatDateTime } from '../lib/rules';
-import { ALL_PERMISSIONS, type Principal, type StopEntry, type StopScope } from '../types/mcphub';
+import { getRouteParam } from '../lib/route';
+import { ALL_PERMISSIONS, type StopEntry, type StopScope } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
+import { RefLink } from '../components/RefLink';
 import { Button, EmptyState, ErrorNotice, Field, inputClass, PageHeader, SkeletonRows } from '../components/ui';
 
 const SCOPE_LABELS: Record<StopScope, string> = {
@@ -15,10 +17,12 @@ const SCOPE_LABELS: Record<StopScope, string> = {
 };
 
 export function StopsView() {
-  const { client, refreshBadges, formatEntityLabel, pushToast, handleError } = useHub();
-  const [stops, setStops] = useState<StopEntry[]>([]);
-  const [principals, setPrincipals] = useState<Principal[]>([]);
+  const { client, route, allPrincipals, refreshBadges, formatEntityLabel, pushToast, handleError } = useHub();
+  const [stops, setStops] = useState<StopEntry[] | null>(null);
+  const stopsRef = useRef<StopEntry[] | null>(null);
+  stopsRef.current = stops;
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [scope, setScope] = useState<StopScope>('all');
@@ -29,25 +33,37 @@ export function StopsView() {
   const [releaseTarget, setReleaseTarget] = useState<StopEntry | null>(null);
   const [releasing, setReleasing] = useState(false);
 
+  const focusStopId = getRouteParam(route.search, 'stop');
+  const principals = allPrincipals;
+
+  // stale-while-revalidate: only stops are refetched; principals come from the cached directory.
   const load = async () => {
     if (!client) return;
-    setLoading(true);
+    if (!stopsRef.current) setLoading(true);
+    else setRefreshing(true);
     setError(null);
     try {
-      const [st, pr] = await Promise.all([client.listStops(), client.listPrincipals()]);
+      const st = await client.listStops();
       setStops(st);
-      setPrincipals(pr);
-      await refreshBadges();
+      void refreshBadges();
     } catch (err) {
       setError(err instanceof Error ? err.message : '緊急停止一覧の取得に失敗しました。');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
   useEffect(() => {
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  useEffect(() => {
+    if (!focusStopId) return;
+    const el = document.getElementById(`stop-${focusStopId}`);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [focusStopId, stops]);
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,15 +86,16 @@ export function StopsView() {
     }
     setSubmitting(true);
     try {
-      await client.addStop({
+      const created = await client.addStop({
         scope,
         target: scope === 'all' ? undefined : target.trim(),
         reason: reason.trim() || undefined,
       });
       setReason('');
       setTarget('');
+      setStops((prev) => (prev ? [created, ...prev] : [created]));
       pushToast({ tone: 'warning', title: '緊急停止を有効化しました', detail: SCOPE_LABELS[scope] });
-      await load();
+      void refreshBadges();
     } catch (err) {
       handleError(err);
     } finally {
@@ -91,9 +108,11 @@ export function StopsView() {
     setReleasing(true);
     try {
       await client.deleteStop(releaseTarget.id);
+      const removedId = releaseTarget.id;
       setReleaseTarget(null);
+      setStops((prev) => (prev ? prev.filter((s) => s.id !== removedId) : prev));
       pushToast({ tone: 'success', title: '緊急停止を解除しました' });
-      await load();
+      void refreshBadges();
     } catch (err) {
       handleError(err);
     } finally {
@@ -101,12 +120,18 @@ export function StopsView() {
     }
   };
 
-  const targetOptions =
-    scope === 'principal'
-      ? principals.filter((p) => p.kind === 'ai' || p.kind === 'human')
-      : scope === 'device'
-        ? principals.filter((p) => p.kind === 'device')
-        : [];
+  const targetOptions = useMemo(
+    () =>
+      scope === 'principal'
+        ? principals.filter((p) => p.kind === 'ai' || p.kind === 'human')
+        : scope === 'device'
+          ? principals.filter((p) => p.kind === 'device')
+          : [],
+    [principals, scope],
+  );
+
+  const list = stops ?? [];
+  const initialLoading = loading && !stops;
 
   return (
     <div>
@@ -114,8 +139,8 @@ export function StopsView() {
         title="緊急停止（キルスイッチ）"
         description="全体・AI主体別・PC別・権限別に即時停止します。解除には本人鍵の署名が必要です。"
         actions={
-          <Button variant="secondary" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          <Button variant="secondary" onClick={() => void load()} disabled={loading || refreshing}>
+            <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             更新
           </Button>
         }
@@ -206,20 +231,26 @@ export function StopsView() {
       <div className="panel rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            適用中の停止ルール ({stops.length})
+            適用中の停止ルール ({list.length})
           </h2>
         </div>
-        {loading ? (
+        {initialLoading ? (
           <SkeletonRows rows={3} />
-        ) : stops.length === 0 ? (
+        ) : list.length === 0 ? (
           <EmptyState
             title="現在、緊急停止は適用されていません"
             description="すべて通常ルール（権限付与・承認・表札）に従って稼働しています。"
           />
         ) : (
           <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-            {stops.map((st) => (
-              <li key={st.id} className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            {list.map((st) => (
+              <li
+                key={st.id}
+                id={`stop-${st.id}`}
+                className={`px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  st.id === focusStopId ? 'bg-blue-50/60 dark:bg-blue-950/20 ring-2 ring-inset ring-blue-400/60' : ''
+                }`}
+              >
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-red-700 dark:text-red-400">
                     {SCOPE_LABELS[st.scope]}
@@ -229,15 +260,18 @@ export function StopsView() {
                         {st.scope === 'permission' ? (
                           <span className="font-mono">{st.target}</span>
                         ) : (
-                          <EntityName id={st.target} />
+                          <RefLink
+                            type={st.scope === 'device' ? 'device' : 'principal'}
+                            id={st.target}
+                            showTypeBadge={false}
+                            showCopy={false}
+                          />
                         )}
                       </>
                     ) : null}
                   </p>
                   <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
                     {st.reason || '理由なし'}
-                    <span className="mx-1.5" aria-hidden="true">·</span>
-                    <span className="font-mono">{st.id}</span>
                     {st.created_at && (
                       <>
                         <span className="mx-1.5" aria-hidden="true">·</span>

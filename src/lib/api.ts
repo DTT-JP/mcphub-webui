@@ -8,6 +8,7 @@ import type {
   AdminAiTaskListParams,
   AiTaskListParams,
   AdminBadges,
+  AdminDashboard,
   AdminFileItem,
   AdminJobItem,
   AdminMailDetail,
@@ -84,6 +85,8 @@ import { base64ToText, REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
 import {
   buildListQuery,
   getOAuthRedirectUri,
+  isRetryableApiError,
+  isUnsupportedApiError,
   joinWindowsPath,
   nextNumericEtag,
   normalizeGrantsEtag,
@@ -99,10 +102,24 @@ export class HubApiError extends Error {
   }
 }
 
+function isRateLimited(err: unknown): boolean {
+  const payload = (err as { payload?: Partial<ApiErrorPayload> } | null | undefined)?.payload;
+  return Boolean(payload && (payload.status === 429 || payload.code === 'rate_limited'));
+}
+
+export interface AdminStreamEvent {
+  /** SSE `event:` name: audit | activity | badges | screen_log | job | mail | call | board | approval ... */
+  event: string;
+  data: unknown;
+}
+
 export interface AdminEventStreamParams {
   signal: AbortSignal;
   lastEventId?: number;
-  onEvent: (entry: AuditEntry) => void;
+  /** Called for `event: audit` entries (kept for compatibility). */
+  onEvent?: (entry: AuditEntry) => void;
+  /** Called for every parsed SSE event, including v0.2.1 typed events. */
+  onAnyEvent?: (ev: AdminStreamEvent) => void;
   onConnected?: () => void;
   onError?: (err: Error) => void;
 }
@@ -117,9 +134,22 @@ export interface HubClientAdapter {
   getWhoami(): Promise<WhoamiInfo>;
   getDirectory(): Promise<DirectoryEntry[]>;
 
-  // Overview (v0.1.6)
+  // Overview (v0.1.6) / dashboard (v0.2.1)
   getAdminOverview(): Promise<AdminOverview>;
+  getDashboard(): Promise<AdminDashboard>;
   getBadges(): Promise<AdminBadges>;
+
+  // v0.2.1 single-item GET endpoints (404 on older Hubs)
+  getAdminCall(id: string): Promise<CallItem>;
+  getAdminApproval(id: string): Promise<ApprovalItem>;
+  getAdminActivity(id: string): Promise<ActivityItem>;
+  getAdminScreenLog(id: string): Promise<ScreenLogItem>;
+  getAdminJob(id: string): Promise<AdminJobItem>;
+  getAdminFile(id: string): Promise<AdminFileItem>;
+  getAdminPrincipal(id: string): Promise<Principal>;
+  getAdminAiTask(id: string): Promise<AdminAiTaskItem>;
+  getAdminBoardThread(id: string, after?: number): Promise<BoardThreadDetail>;
+  listAuditActionTypes(): Promise<string[]>;
 
   // Clients, pairing, sessions (v0.1.6)
   listClients(): Promise<ClientInfo[]>;
@@ -148,6 +178,9 @@ export interface HubClientAdapter {
   // Devices, jobs, signs, transfers & remote ops
   listDevices(): Promise<DeviceInfo[]>;
   getSign(deviceId: string): Promise<DeviceSign>;
+  /** Optional proactive-reauth deadline sync (McpHubApiClient only). */
+  noteReauthValidUntil?(iso: string): void;
+  getReauthValidUntil?(): string | null;
   putSign(deviceId: string, params: { state: SignState; reason?: string; ttl_sec?: number }): Promise<DeviceSign>;
   listAdminSigns(): Promise<AdminSignItem[]>;
   adminDeleteSign(deviceId: string): Promise<void>;
@@ -155,7 +188,7 @@ export interface HubClientAdapter {
   adminCancelJob(jobId: string): Promise<void>;
   getDeviceTransfers(deviceId: string): Promise<DeviceTransferItem[]>;
   listWindows(deviceId: string): Promise<{ job_id?: string; windows: WindowInfo[]; state?: string }>;
-  takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult>;
+  takeScreenshot(deviceId: string, windowId: string, opts?: { live?: boolean }): Promise<ScreenshotResult>;
   sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
   setWindowState(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
   createCommandJob(deviceId: string, params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number; wait_sec?: number; summary?: string; reason?: string }): Promise<JobStatus>;
@@ -175,8 +208,8 @@ export interface HubClientAdapter {
   // Shared files, admin files, versions, text edit & uploads (v0.1.6)
   listSharedFiles(params?: FileListParams | Cursor): Promise<PaginatedResponse<SharedFileItem>>;
   listAdminFiles(after?: Cursor): Promise<AdminFileItem[]>;
-  fetchSharedFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }>;
-  fetchAdminFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }>;
+  fetchSharedFileBlob(fileId: string, signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }>;
+  fetchAdminFileBlob(fileId: string, signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }>;
   downloadSharedFile(fileId: string, name: string): Promise<void>;
   downloadAdminFile(fileId: string, name: string): Promise<void>;
   deleteSharedFile(fileId: string): Promise<{ approval_id?: string }>;
@@ -244,7 +277,7 @@ export interface HubClientAdapter {
   listActivity(params?: ActivityListParams | Cursor): Promise<ListEnvelope<ActivityItem>>;
   reviewActivity(id: string, params: { status: 'ok' | 'note'; note?: string }): Promise<ActivityReviewResult>;
   listScreenLogs(params?: ScreenLogListParams | Cursor): Promise<ListEnvelope<ScreenLogItem>>;
-  fetchScreenLogImage(logId: string): Promise<{ blob: Blob; contentType: string }>;
+  fetchScreenLogImage(logId: string, opts?: { signal?: AbortSignal; dedupe?: boolean }): Promise<{ blob: Blob; contentType: string }>;
   streamAdminEvents(params: AdminEventStreamParams): Promise<void>;
   getBriefing(): Promise<BriefingResponse>;
   checkAccess(params: AccessCheckRequest): Promise<AccessCheckResult>;
@@ -423,18 +456,223 @@ export class McpHubApiClient implements HubClientAdapter {
   private readonly onReauthRequired?: () => Promise<boolean>;
   private readonly grantsEtagCache = new Map<string, string>();
 
+  // ---- Phase 1 perf plumbing ----
+  private readonly cacheTtlMs: number;
+  private readonly maxConcurrent: number;
+  private readonly retryBaseMs: number;
+  private readonly maxTries: number;
+  private readonly getCache = new Map<string, { at: number; data: unknown; headers: Headers }>();
+  private readonly getInflight = new Map<string, Promise<{ data: unknown; headers: Headers }>>();
+  private cacheGeneration = 0;
+  private readonly inflight = new Map<string, Promise<unknown>>();
+  private activeCount = 0;
+  private readonly waitQueue: Array<() => void> = [];
+  private readonly challengePool: Array<{ value: string; expiresAt: number }> = [];
+  private challengeBatchSupported: boolean | null = null;
+  private challengePrefetch: Promise<void> | null = null;
+  private liveScreenshotUnsupported = false;
+  private reauthDeadlineMs: number | null = null;
+
   constructor(opts: {
     hubUrl: string;
     clientId: string;
     keys: UnlockedKeyMaterial;
     token: string;
     onReauthRequired?: () => Promise<boolean>;
+    /** Short in-memory GET cache TTL (default 20s, 0 disables). */
+    cacheTtlMs?: number;
+    /** Max concurrent signed requests (default 4). */
+    maxConcurrent?: number;
+    /** Base delay for 429 / network retries (default 350ms). */
+    retryBaseMs?: number;
+    /** Max attempts including the first (default 3). */
+    maxTries?: number;
   }) {
     this.hubUrl = opts.hubUrl;
     this.clientId = opts.clientId;
     this.keys = opts.keys;
     this.token = opts.token;
     this.onReauthRequired = opts.onReauthRequired;
+    this.cacheTtlMs = opts.cacheTtlMs ?? 20_000;
+    this.maxConcurrent = Math.max(1, opts.maxConcurrent ?? 4);
+    this.retryBaseMs = opts.retryBaseMs ?? 350;
+    this.maxTries = Math.max(1, opts.maxTries ?? 3);
+  }
+
+  noteReauthValidUntil(iso: string): void {
+    const t = Date.parse(iso);
+    if (Number.isFinite(t)) this.reauthDeadlineMs = t;
+  }
+
+  getReauthValidUntil(): string | null {
+    return this.reauthDeadlineMs === null ? null : new Date(this.reauthDeadlineMs).toISOString();
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+  }
+
+  private backoffMs(attempt: number): number {
+    const base = this.retryBaseMs * Math.pow(2, Math.max(0, attempt - 1));
+    const jitter = Math.random() * Math.min(base * 0.5, 400);
+    return base + jitter;
+  }
+
+  /** Runs fn while holding one of maxConcurrent slots. */
+  private async withSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.activeCount >= this.maxConcurrent) {
+      await new Promise<void>((resolve) => this.waitQueue.push(resolve));
+    }
+    this.activeCount += 1;
+    try {
+      return await fn();
+    } finally {
+      this.activeCount -= 1;
+      const next = this.waitQueue.shift();
+      if (next) next();
+    }
+  }
+
+  /** Drains the challenge pool / refills via the batch endpoint (v0.2.1) or single mode (v0.2.0). */
+  private async acquireChallenge(): Promise<string> {
+    const popLive = (): string | null => {
+      const now = Date.now();
+      while (this.challengePool.length > 0) {
+        const entry = this.challengePool.shift()!;
+        if (entry.expiresAt > now) return entry.value;
+      }
+      return null;
+    };
+    const first = popLive();
+    if (first) {
+      this.maybePrefetchChallenges();
+      return first;
+    }
+    if (this.challengeBatchSupported !== false) {
+      if (!this.challengePrefetch) this.maybePrefetchChallenges();
+      if (this.challengePrefetch) await this.challengePrefetch.catch(() => undefined);
+      const fromBatch = popLive();
+      if (fromBatch) {
+        this.maybePrefetchChallenges();
+        return fromBatch;
+      }
+    }
+    // Single-challenge mode (older Hub or batch not yet supported).
+    return fetchChallenge(this.hubUrl, this.clientId);
+  }
+
+  private maybePrefetchChallenges(): void {
+    if (this.challengeBatchSupported === false || this.challengePrefetch) return;
+    const now = Date.now();
+    const live = this.challengePool.filter((c) => c.expiresAt > now).length;
+    if (live >= 4) return;
+    this.challengePrefetch = (async () => {
+      const ttlMs = 50_000; // challenge_sec default 60s; keep a safety margin
+      const post = async (count?: number) => {
+        const body = count ? JSON.stringify({ client_id: this.clientId, count }) : JSON.stringify({ client_id: this.clientId });
+        const { data } = await fetchJson<{ challenge?: string; challenges?: string[] }>(
+          `${this.hubUrl}/api/v1/auth/challenge`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body },
+        );
+        return data;
+      };
+      try {
+        if (this.challengeBatchSupported === null) {
+          try {
+            const data = await post(12);
+            if (Array.isArray(data.challenges) && data.challenges.length > 0) {
+              this.challengeBatchSupported = true;
+              const at = Date.now();
+              for (const ch of data.challenges) if (typeof ch === 'string' && ch) this.challengePool.push({ value: ch, expiresAt: at + ttlMs });
+              if (this.challengePool.length === 0 && data.challenge) {
+                this.challengePool.push({ value: data.challenge, expiresAt: at + ttlMs });
+              }
+            } else {
+              // Older Hub ignores `count`/rejects it and returns only {challenge}.
+              this.challengeBatchSupported = false;
+              if (data.challenge) this.challengePool.push({ value: data.challenge, expiresAt: Date.now() + ttlMs });
+            }
+          } catch (err) {
+            // v0.2.0 Hub uses DisallowUnknownFields: {count} -> 400 bad_args. Fall back to single mode once.
+            if (
+              err instanceof HubApiError &&
+              (err.payload.status === 400 || err.payload.status === 404 || err.payload.status === 405) &&
+              !isRateLimited(err)
+            ) {
+              this.challengeBatchSupported = false;
+              const data = await post();
+              if (data.challenge) this.challengePool.push({ value: data.challenge, expiresAt: Date.now() + ttlMs });
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          const data = await post(12);
+          if (Array.isArray(data.challenges) && data.challenges.length > 0) {
+            const at = Date.now();
+            for (const ch of data.challenges) if (typeof ch === 'string' && ch) this.challengePool.push({ value: ch, expiresAt: at + ttlMs });
+          } else if (data.challenge) {
+            this.challengePool.push({ value: data.challenge, expiresAt: Date.now() + ttlMs });
+          }
+        }
+      } catch {
+        // Refill is best effort; acquireChallenge handles a hard failure.
+      } finally {
+        this.challengePrefetch = null;
+      }
+    })();
+  }
+
+  private async signedExecOnce(
+    method: string,
+    uriWithQuery: string,
+    rawBody: string | Uint8Array | ArrayBuffer,
+    needUser: boolean,
+    extraHeaders?: Record<string, string>,
+    contentType?: string,
+  ): Promise<{ data: unknown; headers: Headers; status: number }> {
+    const challenge = await this.acquireChallenge();
+    const clientSig = await signMcphubRequest(
+      this.keys.clientPrivateKey,
+      'client',
+      challenge,
+      method,
+      uriWithQuery,
+      rawBody,
+    );
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.token}`,
+      'X-Challenge': challenge,
+      'X-Client-Signature': clientSig,
+      ...(extraHeaders ?? {}),
+    };
+    if (needUser) {
+      headers['X-User-Signature'] = await signMcphubRequest(
+        this.keys.userPrivateKey,
+        'user',
+        challenge,
+        method,
+        uriWithQuery,
+        rawBody,
+      );
+    }
+    if (contentType && !headers['Content-Type']) headers['Content-Type'] = contentType;
+
+    const fetchBody: BodyInit | undefined =
+      rawBody === ''
+        ? undefined
+        : typeof rawBody === 'string'
+          ? rawBody
+          : rawBody instanceof Uint8Array
+            ? new Uint8Array(rawBody)
+            : rawBody;
+
+    const res = await fetchJson<unknown>(`${this.hubUrl}${uriWithQuery}`, {
+      method,
+      headers,
+      body: fetchBody,
+    });
+    return { ...res, status: 200 };
   }
 
   private async request<T>(
@@ -446,91 +684,110 @@ export class McpHubApiClient implements HubClientAdapter {
       headers?: Record<string, string>;
       needUserSig?: boolean;
       skipAutoReauth?: boolean;
+      /** Skip GET cache / in-flight dedupe (e.g. SSE or fresh reads). */
+      skipCache?: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<{ data: T; headers: Headers }> {
+    const upperMethod = method.toUpperCase();
     const rawBody: string | Uint8Array | ArrayBuffer =
       opts?.binary !== undefined
         ? opts.binary
         : opts?.json !== undefined
           ? JSON.stringify(opts.json)
           : '';
-
-    const upperMethod = method.toUpperCase();
     const isLogout = uriWithQuery === '/api/v1/auth/logout';
     const needUser = opts?.needUserSig ?? (upperMethod !== 'GET' && !isLogout);
+    const contentType =
+      opts?.json !== undefined ? 'application/json' : opts?.binary !== undefined ? 'application/octet-stream' : undefined;
 
-    const execOnce = async () => {
-      const challenge = await fetchChallenge(this.hubUrl, this.clientId);
-      const clientSig = await signMcphubRequest(
-        this.keys.clientPrivateKey,
-        'client',
-        challenge,
-        upperMethod,
-        uriWithQuery,
-        rawBody,
-      );
-      const headers: Record<string, string> = {
-        Authorization: `Bearer ${this.token}`,
-        'X-Challenge': challenge,
-        'X-Client-Signature': clientSig,
-        ...(opts?.headers ?? {}),
-      };
-      if (needUser) {
-        headers['X-User-Signature'] = await signMcphubRequest(
-          this.keys.userPrivateKey,
-          'user',
-          challenge,
-          upperMethod,
-          uriWithQuery,
-          rawBody,
-        );
+    const getKey = `${upperMethod} ${uriWithQuery}`;
+    const useCache = upperMethod === 'GET' && !opts?.skipCache && this.cacheTtlMs > 0;
+    if (useCache) {
+      const hit = this.getCache.get(getKey);
+      if (hit && Date.now() - hit.at < this.cacheTtlMs) {
+        // Preserve the original response headers (e.g. ETag) alongside cached data.
+        return { data: hit.data as T, headers: new Headers(hit.headers) };
       }
-      if (opts?.json !== undefined && !headers['Content-Type']) {
-        headers['Content-Type'] = 'application/json';
-      } else if (opts?.binary !== undefined && !headers['Content-Type']) {
-        headers['Content-Type'] = 'application/octet-stream';
+      const pending = this.getInflight.get(getKey);
+      if (pending) {
+        const res = await pending;
+        return { data: res.data as T, headers: new Headers(res.headers) };
       }
+    }
 
-      const fetchBody: BodyInit | undefined =
-        rawBody === ''
-          ? undefined
-          : typeof rawBody === 'string'
-            ? rawBody
-            : rawBody instanceof Uint8Array
-              ? new Uint8Array(rawBody)
-              : rawBody;
-
-      return fetchJson<T>(`${this.hubUrl}${uriWithQuery}`, {
-        method: upperMethod,
-        headers,
-        body: fetchBody,
-      });
-    };
-
-    try {
-      return await execOnce();
-    } catch (err) {
-      if (
-        err instanceof HubApiError &&
-        err.payload.code === 'reauth_required' &&
-        !opts?.skipAutoReauth &&
-        this.onReauthRequired
-      ) {
-        const ok = await this.onReauthRequired();
-        if (ok) {
-          return execOnce();
+    const run = async (): Promise<{ data: T; headers: Headers }> => {
+      const generation = this.cacheGeneration;
+      let attempt = 1;
+      let reauthedOnce = false;
+      for (;;) {
+        if (opts?.signal?.aborted) {
+          throw new HubApiError({ status: 0, code: 'aborted', message: 'リクエストを中止しました', retryable: false });
+        }
+        try {
+          const res = await this.withSlot(() =>
+            this.signedExecOnce(upperMethod, uriWithQuery, rawBody, needUser, opts?.headers, contentType),
+          );
+          if (useCache && generation === this.cacheGeneration) {
+            this.getCache.set(getKey, { at: Date.now(), data: res.data, headers: new Headers(res.headers) });
+          }
+          if (upperMethod !== 'GET') {
+            this.cacheGeneration += 1;
+            this.getCache.clear();
+          }
+          return { data: res.data as T, headers: new Headers(res.headers) };
+        } catch (err) {
+          // A failed mutation (e.g. 412 precondition_failed) also makes cached GETs stale.
+          if (upperMethod !== 'GET') {
+            this.cacheGeneration += 1;
+            this.getCache.clear();
+          }
+          if (
+            err instanceof HubApiError &&
+            err.payload.code === 'reauth_required' &&
+            !opts?.skipAutoReauth &&
+            this.onReauthRequired &&
+            !reauthedOnce
+          ) {
+            reauthedOnce = true;
+            const ok = await this.onReauthRequired();
+            if (ok) continue;
+          }
+          if (attempt < this.maxTries && isRetryableApiError(err) && !opts?.signal?.aborted) {
+            await this.sleep(this.backoffMs(attempt));
+            attempt += 1;
+            continue;
+          }
+          throw err;
         }
       }
-      throw err;
+    };
+
+    if (useCache) {
+      let tracked: Promise<{ data: unknown; headers: Headers }>;
+      tracked = run()
+        .then((r) => ({ data: r.data as unknown, headers: new Headers(r.headers) }))
+        .finally(() => {
+          if (this.getInflight.get(getKey) === tracked) this.getInflight.delete(getKey);
+        });
+      this.getInflight.set(getKey, tracked);
+      const res = await tracked;
+      return { data: res.data as T, headers: new Headers(res.headers) };
     }
+    return run();
   }
 
   private async signedFetchBlob(
     uri: string,
-    opts?: { skipAutoReauth?: boolean },
+    opts?: { skipAutoReauth?: boolean; signal?: AbortSignal; dedupe?: boolean },
   ): Promise<{ blob: Blob; contentType: string }> {
-    const doFetch = async () => {
-      const challenge = await fetchChallenge(this.hubUrl, this.clientId);
+    const key = `BLOB ${uri}`;
+    if (opts?.dedupe !== false) {
+      const pending = this.inflight.get(key);
+      if (pending) return (await pending) as { blob: Blob; contentType: string };
+    }
+    const doFetchOnce = async (): Promise<{ blob: Blob; contentType: string }> => {
+      const challenge = await this.acquireChallenge();
       const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
       let res: Response;
       try {
@@ -541,8 +798,12 @@ export class McpHubApiClient implements HubClientAdapter {
             'X-Challenge': challenge,
             'X-Client-Signature': clientSig,
           },
+          signal: opts?.signal,
         });
       } catch {
+        if (opts?.signal?.aborted) {
+          throw new HubApiError({ status: 0, code: 'aborted', message: 'リクエストを中止しました', retryable: false });
+        }
         throw new HubApiError({
           status: 0,
           code: 'network_error',
@@ -554,27 +815,56 @@ export class McpHubApiClient implements HubClientAdapter {
       const blob = await res.blob();
       return { blob, contentType: res.headers.get('content-type') || blob.type || '' };
     };
-    try {
-      return await doFetch();
-    } catch (err) {
-      if (
-        err instanceof HubApiError &&
-        err.payload.code === 'reauth_required' &&
-        !opts?.skipAutoReauth &&
-        this.onReauthRequired
-      ) {
-        const ok = await this.onReauthRequired();
-        if (ok) return doFetch();
+
+    const run = async (): Promise<{ blob: Blob; contentType: string }> => {
+      let attempt = 1;
+      let reauthedOnce = false;
+      for (;;) {
+        if (opts?.signal?.aborted) {
+          throw new HubApiError({ status: 0, code: 'aborted', message: 'リクエストを中止しました', retryable: false });
+        }
+        try {
+          return await this.withSlot(doFetchOnce);
+        } catch (err) {
+          if (
+            err instanceof HubApiError &&
+            err.payload.code === 'reauth_required' &&
+            !opts?.skipAutoReauth &&
+            this.onReauthRequired &&
+            !reauthedOnce
+          ) {
+            reauthedOnce = true;
+            const ok = await this.onReauthRequired();
+            if (ok) continue;
+          }
+          if (attempt < this.maxTries && isRetryableApiError(err) && !opts?.signal?.aborted) {
+            await this.sleep(this.backoffMs(attempt));
+            attempt += 1;
+            continue;
+          }
+          throw err;
+        }
       }
-      throw err;
+    };
+
+    const execPromise = run();
+    if (opts?.dedupe !== false) {
+      const tracked = execPromise.finally(() => {
+        if (this.inflight.get(key) === tracked) this.inflight.delete(key);
+      });
+      this.inflight.set(key, tracked as Promise<unknown>);
+      return tracked;
     }
+    return execPromise;
   }
 
   async reauth(): Promise<{ valid_until: string }> {
     const { data } = await this.request<{ valid_until: string }>('POST', '/api/v1/auth/reauth', {
       needUserSig: true,
       skipAutoReauth: true,
+      skipCache: true,
     });
+    if (data?.valid_until) this.noteReauthValidUntil(data.valid_until);
     return data;
   }
 
@@ -730,12 +1020,21 @@ export class McpHubApiClient implements HubClientAdapter {
     };
   }
 
-  async takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult> {
-    const { data } = await this.request<Record<string, unknown>>(
-      'POST',
-      `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot`,
-      { json: {} },
-    );
+  async takeScreenshot(deviceId: string, windowId: string, opts?: { live?: boolean }): Promise<ScreenshotResult> {
+    const uri = `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot`;
+    let data: Record<string, unknown>;
+    const liveBody = opts?.live === true && !this.liveScreenshotUnsupported;
+    try {
+      ({ data } = await this.request<Record<string, unknown>>('POST', uri, { json: liveBody ? { live: true } : {} }));
+    } catch (err) {
+      // If a stricter Hub rejects the optional live hint, retry once without it.
+      if (liveBody && err instanceof HubApiError && (err.payload.status === 400 || err.payload.status === 422)) {
+        this.liveScreenshotUnsupported = true;
+        ({ data } = await this.request<Record<string, unknown>>('POST', uri, { json: {} }));
+      } else {
+        throw err;
+      }
+    }
     if (data.state === 'awaiting_approval') {
       throw new HubApiError({
         status: 202,
@@ -879,6 +1178,8 @@ export class McpHubApiClient implements HubClientAdapter {
     const { data, headers } = await this.request<unknown>(
       'GET',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`,
+      // ETag/sha256 is sent back as If-Match on save, so always read fresh content.
+      { skipCache: true },
     );
     if (data && typeof data === 'object' && !Array.isArray(data)) {
       const obj = data as Record<string, unknown>;
@@ -997,8 +1298,8 @@ export class McpHubApiClient implements HubClientAdapter {
     return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
-  async fetchSharedFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
-    return this.signedFetchBlob(`/api/v1/files/${encodeURIComponent(fileId)}`);
+  async fetchSharedFileBlob(fileId: string, signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }> {
+    return this.signedFetchBlob(`/api/v1/files/${encodeURIComponent(fileId)}`, { signal, dedupe: !signal });
   }
 
   async downloadSharedFile(fileId: string, name: string): Promise<void> {
@@ -1194,6 +1495,9 @@ export class McpHubApiClient implements HubClientAdapter {
     const { data, headers } = await this.request<Grant[]>(
       'GET',
       `/api/admin/principals/${encodeURIComponent(principalId)}/grants`,
+      // Grants use optimistic locking via ETag/If-Match; always read the server's
+      // current ETag (a 412 recovery must not be served a stale cached version).
+      { skipCache: true },
     );
     const headerEtag = normalizeGrantsEtag(headers.get('ETag') ?? headers.get('etag'));
     if (headerEtag) {
@@ -1316,8 +1620,8 @@ export class McpHubApiClient implements HubClientAdapter {
     return data.items ?? [];
   }
 
-  async fetchAdminFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
-    return this.signedFetchBlob(`/api/admin/files/${encodeURIComponent(fileId)}/content`);
+  async fetchAdminFileBlob(fileId: string, signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }> {
+    return this.signedFetchBlob(`/api/admin/files/${encodeURIComponent(fileId)}/content`, { signal, dedupe: !signal });
   }
 
   async downloadAdminFile(fileId: string, name: string): Promise<void> {
@@ -1586,16 +1890,99 @@ export class McpHubApiClient implements HubClientAdapter {
     return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
-  async fetchScreenLogImage(logId: string): Promise<{ blob: Blob; contentType: string }> {
+  async fetchScreenLogImage(logId: string, opts?: { signal?: AbortSignal; dedupe?: boolean }): Promise<{ blob: Blob; contentType: string }> {
     // GET /api/admin/screen/logs/{id}/image is outside wrap() and requires checkOwner
     // (reeauth-valid session + single-use X-Challenge/X-Client-Signature).
-    return this.signedFetchBlob(`/api/admin/screen/logs/${encodeURIComponent(logId)}/image`);
+    return this.signedFetchBlob(`/api/admin/screen/logs/${encodeURIComponent(logId)}/image`, {
+      signal: opts?.signal,
+      dedupe: opts?.dedupe ?? !opts?.signal,
+    });
+  }
+
+  async getDashboard(): Promise<AdminDashboard> {
+    const { data } = await this.request<Partial<AdminDashboard>>('GET', '/api/admin/dashboard');
+    return {
+      counts: data.counts ?? {},
+      active_stops: data.active_stops ?? [],
+      pending_approvals: data.pending_approvals ?? [],
+      devices: data.devices ?? [],
+      pending_pairings: data.pending_pairings ?? [],
+      recent_audit: data.recent_audit ?? [],
+    };
+  }
+
+  // ---- v0.2.1 single-item GETs (throw 404 on older Hubs; callers use isUnsupportedApiError) ----
+
+  async getAdminCall(id: string): Promise<CallItem> {
+    const { data } = await this.request<CallItem>('GET', `/api/admin/calls/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async getAdminApproval(id: string): Promise<ApprovalItem> {
+    const { data } = await this.request<ApprovalItem>('GET', `/api/admin/approvals/${encodeURIComponent(id)}`);
+    return { ...data, state: data.state || 'pending' };
+  }
+
+  async getAdminActivity(id: string): Promise<ActivityItem> {
+    const { data } = await this.request<ActivityItem>('GET', `/api/admin/activity/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async getAdminScreenLog(id: string): Promise<ScreenLogItem> {
+    const { data } = await this.request<ScreenLogItem>('GET', `/api/admin/screen/logs/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async getAdminJob(id: string): Promise<AdminJobItem> {
+    const { data } = await this.request<AdminJobItem>('GET', `/api/admin/jobs/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async getAdminFile(id: string): Promise<AdminFileItem> {
+    const { data } = await this.request<AdminFileItem>('GET', `/api/admin/files/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async getAdminPrincipal(id: string): Promise<Principal> {
+    const { data } = await this.request<Principal>('GET', `/api/admin/principals/${encodeURIComponent(id)}`);
+    return data;
+  }
+
+  async getAdminAiTask(id: string): Promise<AdminAiTaskItem> {
+    const { data } = await this.request<AdminAiTaskItem>('GET', `/api/admin/ai/tasks/${encodeURIComponent(id)}`);
+    return { ...data, id: data.id || id };
+  }
+
+  async getAdminBoardThread(id: string, after = 0): Promise<BoardThreadDetail> {
+    const q = after > 0 ? `?after=${after}` : '';
+    const { data } = await this.request<BoardThreadDetail>(
+      'GET',
+      `/api/admin/board/threads/${encodeURIComponent(id)}${q}`,
+    );
+    return { thread: data.thread, posts: data.posts ?? [], next_after: data.next_after ?? after };
+  }
+
+  async listAuditActionTypes(): Promise<string[]> {
+    const { data } = await this.request<unknown>('GET', '/api/admin/audit/action-types');
+    const obj = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+    const raw = Array.isArray(data)
+      ? (data as unknown[])
+      : Array.isArray(obj.items)
+        ? (obj.items as unknown[])
+        : Array.isArray(obj.actions)
+          ? (obj.actions as unknown[])
+          : Array.isArray(obj.types)
+            ? (obj.types as unknown[])
+            : [];
+    return raw
+      .map((v) => (typeof v === 'string' ? v : typeof (v as { action?: unknown })?.action === 'string' ? String((v as { action: string }).action) : ''))
+      .filter(Boolean);
   }
 
   async streamAdminEvents(params: AdminEventStreamParams): Promise<void> {
     const uri = '/api/admin/events';
     const open = async (): Promise<Response | null> => {
-      const challenge = await fetchChallenge(this.hubUrl, this.clientId);
+      const challenge = await this.acquireChallenge();
       const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
       const headers: Record<string, string> = {
         Authorization: `Bearer ${this.token}`,
@@ -1659,13 +2046,21 @@ export class McpHubApiClient implements HubClientAdapter {
             if (line.startsWith('event:')) eventName = line.slice(6).trim();
             else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
           }
-          if (eventName === 'audit' && dataLines.length > 0) {
+          if (dataLines.length > 0) {
+            let parsed: unknown = null;
+            const joined = dataLines.join('\n');
             try {
-              const parsed = JSON.parse(dataLines.join('\n')) as AuditEntry;
-              if (parsed && typeof parsed.seq === 'number') params.onEvent(parsed);
+              parsed = JSON.parse(joined);
             } catch {
-              // ignore malformed event payloads
+              parsed = joined;
             }
+            if (eventName === 'audit') {
+              const entry = parsed as AuditEntry;
+              if (entry && typeof entry === 'object' && typeof entry.seq === 'number') {
+                params.onEvent?.(entry);
+              }
+            }
+            params.onAnyEvent?.({ event: eventName, data: parsed });
           }
           idx = buffer.indexOf('\n\n');
         }
@@ -1683,7 +2078,7 @@ export class McpHubApiClient implements HubClientAdapter {
       }
     }
     if (!params.signal.aborted) {
-      params.onError?.(new Error('監査イベントストリームが切断されました'));
+      params.onError?.(new Error('イベントストリームが切断されました'));
     }
   }
 

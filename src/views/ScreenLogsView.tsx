@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Eye, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
 import { useHub } from '../context/HubContext';
-import { formatBytes, formatDateTime, formatRelativeTime } from '../lib/rules';
+import { formatBytes, formatDateTime, formatInputActionSummary, formatRelativeTime, isUnsupportedApiError } from '../lib/rules';
+import { getRouteParam, withRouteParams } from '../lib/route';
 import type { Cursor, DeviceInfo, Principal, ScreenLogItem } from '../types/mcphub';
+import { ActionDetailBlock } from '../components/ActionDetailBlock';
 import { EntityName } from '../components/EntityName';
+import { RefLink } from '../components/RefLink';
 import {
   Button,
   EmptyState,
@@ -16,46 +19,108 @@ import {
 } from '../components/ui';
 
 const PAGE_LIMIT = 50;
+const MAX_IMAGE_CACHE = 40;
+
+interface CachedImage {
+  url: string;
+  contentType: string;
+  at: number;
+}
+const imageCache = new Map<string, CachedImage>();
+
+function cacheImage(logId: string, url: string, contentType: string): void {
+  if (imageCache.has(logId)) {
+    const old = imageCache.get(logId)!;
+    if (old.url !== url) URL.revokeObjectURL(old.url);
+    imageCache.delete(logId);
+  }
+  imageCache.set(logId, { url, contentType, at: Date.now() });
+  while (imageCache.size > MAX_IMAGE_CACHE) {
+    const oldestKey = imageCache.keys().next().value as string | undefined;
+    if (!oldestKey) break;
+    const old = imageCache.get(oldestKey);
+    if (old?.url) {
+      try {
+        URL.revokeObjectURL(old.url);
+      } catch {
+        // ignore
+      }
+    }
+    imageCache.delete(oldestKey);
+  }
+}
+
+function describeScreenAction(action: string): string {
+  switch (action) {
+    case 'screenshot':
+      return 'スクリーンショット撮影';
+    case 'click':
+      return 'クリック';
+    case 'batch':
+      return '複数入力（まとめて送信）';
+    case 'input':
+      return '画面入力';
+    case 'keys':
+      return 'キー送信';
+    case 'paste':
+      return '貼り付け';
+    case 'type_keys':
+    case 'type_text':
+    case 'text':
+      return '文字入力';
+    case 'drag':
+      return 'ドラッグ';
+    case 'scroll':
+      return 'スクロール';
+    case 'key_press':
+      return 'キー入力';
+    default:
+      return formatInputActionSummary(action) || action;
+  }
+}
 
 export function ScreenLogsView() {
-  const { client, pushToast, handleError } = useHub();
-  const [items, setItems] = useState<ScreenLogItem[]>([]);
+  const { client, route, navigate, subscribeEvents, allPrincipals, handleError } = useHub();
+  const search = route.search;
+  const initialDevice = getRouteParam(search, 'device');
+  const initialActor = getRouteParam(search, 'actor');
+  const initialImage = getRouteParam(search, 'image');
+  const focusLogId = getRouteParam(search, 'log');
+
+  const [items, setItems] = useState<ScreenLogItem[] | null>(null);
+  const itemsRef = useRef<ScreenLogItem[] | null>(null);
+  itemsRef.current = items;
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [principals, setPrincipals] = useState<Principal[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [nextBefore, setNextBefore] = useState<Cursor | undefined>(undefined);
 
-  const [deviceId, setDeviceId] = useState('');
-  const [actorId, setActorId] = useState('');
-  const [imageFilter, setImageFilter] = useState<'all' | 'with_image' | 'without_image'>('all');
+  const [deviceId, setDeviceId] = useState(initialDevice);
+  const [actorId, setActorId] = useState(initialActor);
+  const [imageFilter, setImageFilter] = useState<'all' | 'with_image' | 'without_image'>(
+    initialImage === 'with' ? 'with_image' : initialImage === 'without' ? 'without_image' : 'all',
+  );
 
   const [previewLog, setPreviewLog] = useState<ScreenLogItem | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const previewUrlRef = useRef<string | null>(null);
-  const previewSeqRef = useRef(0);
+  const previewReqRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
-  const revokePreviewUrl = () => {
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current);
-      previewUrlRef.current = null;
-    }
-    setPreviewUrl(null);
-  };
-
+  // Sync filters to URL
   useEffect(() => {
-    // Revoke any live Blob URL when the view unmounts.
-    return () => {
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current);
-        previewUrlRef.current = null;
-      }
-    };
-  }, []);
+    const next = withRouteParams('/screen-logs', search, {
+      device: deviceId || undefined,
+      actor: actorId || undefined,
+      image: imageFilter === 'with_image' ? 'with' : imageFilter === 'without_image' ? 'without' : undefined,
+    });
+    if (next !== `/screen-logs${search}`) navigate(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deviceId, actorId, imageFilter]);
 
   const buildParams = (before?: Cursor) => ({
     order: 'desc' as const,
@@ -68,7 +133,8 @@ export function ScreenLogsView() {
 
   const load = async () => {
     if (!client) return;
-    setLoading(true);
+    if (!itemsRef.current) setLoading(true);
+    else setRefreshing(true);
     setError(null);
     try {
       const res = await client.listScreenLogs(buildParams());
@@ -79,18 +145,16 @@ export function ScreenLogsView() {
       setError(err instanceof Error ? err.message : '画面操作ログの取得に失敗しました。');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
   useEffect(() => {
     if (!client) return;
-    void Promise.all([
-      client.listDevices().catch(() => [] as DeviceInfo[]),
-      client.listPrincipals().catch(() => [] as Principal[]),
-    ]).then(([dv, pr]) => {
-      setDevices(dv);
-      setPrincipals(pr);
-    });
+    void client
+      .listDevices()
+      .then((dv) => setDevices(dv))
+      .catch(() => setDevices([]));
   }, [client]);
 
   useEffect(() => {
@@ -98,14 +162,35 @@ export function ScreenLogsView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, deviceId, actorId, imageFilter]);
 
+  // Live: refresh on screen_log SSE events (debounced)
+  useEffect(() => {
+    let timer: number | null = null;
+    return (() => {
+      const unsub = subscribeEvents((ev) => {
+        if (ev.event !== 'screen_log' && ev.event !== 'audit') return;
+        if (timer !== null) return;
+        timer = window.setTimeout(() => {
+          timer = null;
+          void load();
+        }, 1500);
+      });
+      return () => {
+        unsub();
+        if (timer !== null) window.clearTimeout(timer);
+      };
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subscribeEvents, deviceId, actorId, imageFilter]);
+
   const loadMore = async () => {
     if (!client || loadingMore || !nextBefore) return;
     setLoadingMore(true);
     try {
       const res = await client.listScreenLogs(buildParams(nextBefore));
       setItems((prev) => {
-        const seen = new Set(prev.map((x) => x.id));
-        return [...prev, ...res.items.filter((x) => !seen.has(x.id))];
+        const base = prev ?? [];
+        const seen = new Set(base.map((x) => x.id));
+        return [...base, ...res.items.filter((x) => !seen.has(x.id))];
       });
       setHasMore(Boolean(res.has_more));
       setNextBefore(res.next_before);
@@ -118,55 +203,157 @@ export function ScreenLogsView() {
 
   const openPreview = async (log: ScreenLogItem) => {
     if (!client || !log.has_image) return;
-    const seq = ++previewSeqRef.current;
-    revokePreviewUrl();
+    const reqId = ++previewReqRef.current;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
     setPreviewLog(log);
     setPreviewError(null);
+
+    const cached = imageCache.get(log.id);
+    if (cached) {
+      setPreviewUrl(cached.url);
+      setPreviewLoading(false);
+      return;
+    }
+
+    setPreviewUrl(null);
     setPreviewLoading(true);
     try {
-      const { blob } = await client.fetchScreenLogImage(log.id);
-      if (seq !== previewSeqRef.current) return; // closed or superseded while fetching
+      const { blob, contentType } = await client.fetchScreenLogImage(log.id, { signal: controller.signal, dedupe: false });
+      if (reqId !== previewReqRef.current || controller.signal.aborted) return;
       const url = URL.createObjectURL(blob);
-      previewUrlRef.current = url;
+      cacheImage(log.id, url, contentType);
       setPreviewUrl(url);
     } catch (err) {
-      if (seq !== previewSeqRef.current) return;
+      if (reqId !== previewReqRef.current || controller.signal.aborted) return;
       const message = err instanceof Error ? err.message : '画像の取得に失敗しました。';
       setPreviewError(message);
       handleError(err, '画面ログ画像の取得に失敗しました');
     } finally {
-      if (seq === previewSeqRef.current) setPreviewLoading(false);
+      if (reqId === previewReqRef.current) setPreviewLoading(false);
     }
   };
 
   const closePreview = () => {
-    previewSeqRef.current += 1;
-    revokePreviewUrl();
+    previewReqRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     setPreviewLog(null);
+    setPreviewUrl(null);
     setPreviewError(null);
     setPreviewLoading(false);
+    if (focusLogId) {
+      const next = withRouteParams('/screen-logs', window.location.search, { log: undefined });
+      navigate(next, { replace: true });
+    }
   };
 
+  // Preload neighbors (prev/next images) into the Blob URL cache in the background.
+  const preloadNeighbor = (log: ScreenLogItem | undefined) => {
+    if (!client || !log || !log.has_image || imageCache.has(log.id)) return;
+    void client
+      .fetchScreenLogImage(log.id, { dedupe: true })
+      .then(({ blob, contentType }) => {
+        if (imageCache.has(log.id)) return;
+        const url = URL.createObjectURL(blob);
+        cacheImage(log.id, url, contentType);
+      })
+      .catch(() => undefined);
+  };
+
+  const imageItems = useMemo(() => (items ?? []).filter((l) => l.has_image), [items]);
+  const previewIndex = previewLog ? imageItems.findIndex((l) => l.id === previewLog.id) : -1;
+  const hasPrev = previewIndex > 0;
+  const hasNext = previewIndex >= 0 && previewIndex < imageItems.length - 1;
+
+  const stepPreview = (delta: -1 | 1) => {
+    if (previewIndex < 0) return;
+    const next = imageItems[previewIndex + delta];
+    if (!next) return;
+    void openPreview(next);
+    const url = withRouteParams('/screen-logs', window.location.search, { log: next.id });
+    navigate(url, { replace: true });
+  };
+
+  // Keyboard Esc / ← / → while preview is open
+  useEffect(() => {
+    if (!previewLog) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closePreview();
+      } else if (e.key === 'ArrowLeft') {
+        if (hasPrev) stepPreview(-1);
+      } else if (e.key === 'ArrowRight') {
+        if (hasNext) stepPreview(1);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewLog, previewIndex, hasPrev, hasNext, imageItems]);
+
+  useEffect(() => {
+    if (!previewLog) return;
+    preloadNeighbor(imageItems[previewIndex - 1]);
+    preloadNeighbor(imageItems[previewIndex + 1]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewIndex, previewLog?.id]);
+
+  // Prefetch images inside the modal for smoother browsing is handled above.
+
+  // Deep link: /screen-logs?log=<id> auto-opens the image preview
+  useEffect(() => {
+    if (!focusLogId || !client) return;
+    if (previewLog?.id === focusLogId) return;
+    const existing = itemsRef.current?.find((l) => l.id === focusLogId);
+    if (existing) {
+      if (existing.has_image) void openPreview(existing);
+      return;
+    }
+    void (async () => {
+      try {
+        const one = await client.getAdminScreenLog(focusLogId);
+        setItems((prev) => (prev ? [one, ...prev.filter((x) => x.id !== one.id)] : [one]));
+        if (one.has_image) void openPreview(one);
+      } catch (err) {
+        if (!isUnsupportedApiError(err)) return;
+        try {
+          const res = await client.listScreenLogs({ order: 'desc', limit: PAGE_LIMIT });
+          setItems(res.items);
+          const hit = res.items.find((l) => l.id === focusLogId);
+          if (hit?.has_image) void openPreview(hit);
+        } catch {
+          // ignore
+        }
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusLogId, client]);
+
   const actorOptions = useMemo(() => {
-    const listed = principals.filter((p) => p.kind !== 'device');
+    const listed: Principal[] = allPrincipals.filter((p) => p.kind !== 'device');
     const seen = new Set(listed.map((p) => p.id));
-    for (const log of items) {
+    for (const log of items ?? []) {
       if (log.actor_id && !seen.has(log.actor_id)) {
         seen.add(log.actor_id);
-        listed.push({ id: log.actor_id, name: log.actor_id, kind: 'ai', disabled: false });
+        listed.push({ id: log.actor_id, name: log.actor_name || log.actor_id, kind: 'ai', disabled: false });
       }
     }
     return listed;
-  }, [principals, items]);
+  }, [allPrincipals, items]);
+
+  const initialLoading = loading && !items;
+  const list = items ?? [];
 
   return (
     <div>
       <PageHeader
         title="画面操作ログ"
-        description="v0.2.0 のスクリーンショット付き画面操作ログ（/api/admin/screen/logs）。撮影画像は本人鍵署名付きの管理API（/image）から都度取得し、Blob URL として表示後に破棄します。"
+        description="PC で行ったスクリーンショット撮影やクリック・キー入力などの画面操作履歴です。画像付きのログはその場で拡大表示できます。"
         actions={
-          <Button variant="secondary" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          <Button variant="secondary" onClick={() => void load()} disabled={loading || refreshing}>
+            <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
             更新
           </Button>
         }
@@ -231,9 +418,9 @@ export function ScreenLogsView() {
       )}
 
       <div className="panel rounded-xl overflow-hidden">
-        {loading ? (
+        {initialLoading ? (
           <SkeletonRows rows={4} />
-        ) : items.length === 0 ? (
+        ) : list.length === 0 ? (
           <EmptyState
             title="画面操作ログはありません"
             description="PC でスクリーンショット撮影またはウィンドウ入力を行うと、ここに履歴が表示されます。"
@@ -244,7 +431,7 @@ export function ScreenLogsView() {
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
                   <th className="px-5 py-3 font-medium">日時</th>
-                  <th className="px-4 py-3 font-medium">操作</th>
+                  <th className="px-4 py-3 font-medium">操作内容</th>
                   <th className="px-4 py-3 font-medium">実行者</th>
                   <th className="px-4 py-3 font-medium">PC / ウィンドウ</th>
                   <th className="px-4 py-3 font-medium">画像</th>
@@ -252,57 +439,76 @@ export function ScreenLogsView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {items.map((log) => (
-                  <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap" title={formatDateTime(log.at)}>
-                      <div>{formatDateTime(log.at)}</div>
-                      <div className="text-[11px]">{formatRelativeTime(log.at)}</div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <span className="font-mono text-xs text-slate-900 dark:text-slate-100">{log.action}</span>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">{log.actor_kind}</div>
-                    </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap">
-                      <EntityName id={log.actor_id} />
-                    </td>
-                    <td className="px-4 py-3 text-xs">
-                      <div>
-                        <EntityName id={log.device_id} />
-                      </div>
-                      <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {log.window_id || '—'}
-                        {log.capture_id ? ` · ${log.capture_id}` : ''}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-xs whitespace-nowrap">
-                      {log.has_image ? (
-                        <div className="space-y-0.5">
-                          <StatusText tone="ok">あり</StatusText>
-                          <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                            {log.width && log.height ? `${log.width}×${log.height}` : ''} {log.size ? `· ${formatBytes(log.size)}` : ''}
-                          </div>
+                {list.map((log) => {
+                  const summary =
+                    log.payload_summary ||
+                    formatInputActionSummary(log.action_detail) ||
+                    describeScreenAction(log.action);
+                  const focused = log.id === focusLogId;
+                  return (
+                    <tr
+                      key={log.id}
+                      id={`screen-log-${log.id}`}
+                      className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                        focused ? 'bg-blue-50/60 dark:bg-blue-950/20' : ''
+                      }`}
+                    >
+                      <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap" title={formatDateTime(log.at)}>
+                        <div>{formatDateTime(log.at)}</div>
+                        <div className="text-[11px]">{formatRelativeTime(log.at)}</div>
+                      </td>
+                      <td className="px-4 py-3 max-w-[260px]">
+                        <div className="text-xs text-slate-900 dark:text-slate-100 break-words">{summary}</div>
+                        {log.action_detail != null && (
+                          <ActionDetailBlock
+                            actionDetail={log.action_detail}
+                            windowTitle={log.window_title}
+                            windowId={log.window_id}
+                            className="mt-1.5 p-2"
+                          />
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        <EntityName id={log.actor_id} fallback={log.actor_name} showKind />
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        <div>
+                          <EntityName id={log.device_id} fallback={log.device_name} />
                         </div>
-                      ) : (
-                        <StatusText tone="muted">なし</StatusText>
-                      )}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      {log.has_image && (
-                        <Button size="sm" variant="secondary" onClick={() => void openPreview(log)}>
-                          <Eye className="w-3.5 h-3.5" />
-                          画像を見る
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 break-words">
+                          {log.window_title || (log.window_id ? `ウィンドウID ${log.window_id}` : '—')}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs whitespace-nowrap">
+                        {log.has_image ? (
+                          <div className="space-y-0.5">
+                            <StatusText tone="ok">あり</StatusText>
+                            <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              {log.width && log.height ? `${log.width}×${log.height}` : ''} {log.size ? `· ${formatBytes(log.size)}` : ''}
+                            </div>
+                          </div>
+                        ) : (
+                          <StatusText tone="muted">なし</StatusText>
+                        )}
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        {log.has_image && (
+                          <Button size="sm" variant="secondary" onClick={() => void openPreview(log)}>
+                            <Eye className="w-3.5 h-3.5" />
+                            画像を見る
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
 
-      {hasMore && !loading && (
+      {hasMore && !initialLoading && (
         <div className="mt-5 flex justify-center">
           <Button variant="secondary" onClick={() => void loadMore()} disabled={loadingMore}>
             {loadingMore ? '読み込み中...' : 'さらに古いログを読み込む'}
@@ -320,24 +526,65 @@ export function ScreenLogsView() {
             className="relative z-10 w-full max-w-5xl max-h-[90vh] overflow-auto rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl p-5 space-y-3"
           >
             <div className="flex items-start justify-between gap-3">
-              <div className="min-w-0">
+              <div className="min-w-0 space-y-1">
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                   <ImageIcon className="w-4 h-4 text-slate-400 shrink-0" />
-                  画面操作ログ画像
+                  {previewLog.payload_summary || formatInputActionSummary(previewLog.action_detail) || describeScreenAction(previewLog.action)}
                 </h2>
-                <p className="mt-1 text-xs font-mono text-slate-500 dark:text-slate-400 break-all">
-                  {previewLog.id} · {previewLog.action} · {formatDateTime(previewLog.at)} · {previewLog.device_id} /{' '}
-                  {previewLog.window_id}
+                <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span>
+                    実行者: <EntityName id={previewLog.actor_id} fallback={previewLog.actor_name} />
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    PC: <EntityName id={previewLog.device_id} fallback={previewLog.device_name} />
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{previewLog.window_title || previewLog.window_id || '—'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums">{formatDateTime(previewLog.at)}</span>
+                </p>
+                {previewLog.action_detail != null && (
+                  <ActionDetailBlock actionDetail={previewLog.action_detail} className="mt-2" />
+                )}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  ログ詳細:{' '}
+                  <RefLink type="screen_log" id={previewLog.id} label="#画面操作ログ" showTypeBadge={false} showCopy />
                 </p>
               </div>
-              <Button size="sm" variant="ghost" onClick={closePreview} aria-label="画像プレビューを閉じる">
-                <X className="w-4 h-4" />
-              </Button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!hasPrev}
+                  onClick={() => stepPreview(-1)}
+                  aria-label="前の画像 (←)"
+                  title="前の画像 (←)"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </Button>
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                  {previewIndex >= 0 ? `${previewIndex + 1} / ${imageItems.length}` : ''}
+                </span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!hasNext}
+                  onClick={() => stepPreview(1)}
+                  aria-label="次の画像 (→)"
+                  title="次の画像 (→)"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </Button>
+                <Button size="sm" variant="ghost" onClick={closePreview} aria-label="画像プレビューを閉じる">
+                  <X className="w-4 h-4" />
+                </Button>
+              </div>
             </div>
 
             {previewLoading ? (
               <div className="py-16 text-center text-sm text-slate-500 dark:text-slate-400">
-                署名付きリクエストで画像を取得中...
+                画像を読み込み中...
               </div>
             ) : previewError ? (
               <ErrorNotice
@@ -354,6 +601,7 @@ export function ScreenLogsView() {
                 />
               </div>
             ) : null}
+            <p className="text-[11px] text-slate-400 dark:text-slate-500">Esc で閉じる · ← / → で前後の画像へ移動</p>
           </div>
         </div>
       )}

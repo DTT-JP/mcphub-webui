@@ -46,6 +46,16 @@ export interface Principal {
   name: string;
   kind: PrincipalKind;
   disabled: boolean;
+  /** mcphub v0.2.1 enriched principal fields (optional for v0.2.0). */
+  online?: boolean;
+  last_seen_at?: string | null;
+  wake_policy?: string;
+  wake_detail?: string;
+  notify_email?: string;
+  notify_enabled?: boolean;
+  os?: string;
+  display?: string;
+  capabilities?: string[];
 }
 
 export interface ClientInfo {
@@ -105,6 +115,15 @@ export interface ApprovalItem {
   id: string;
   cursor?: Cursor;
   requester_id: string;
+  requester_name?: string;
+  device_name?: string;
+  file_name?: string;
+  /** Human-readable command line awaiting approval (v0.2.1). */
+  command?: string;
+  /** Summary of the action payload (v0.2.1). */
+  payload_summary?: string;
+  /** Structured detail of window_input / command payload (v0.2.1). */
+  action_detail?: unknown;
   job_id?: string;
   permissions: string[];
   summary: string;
@@ -156,6 +175,13 @@ export interface AuditEntry {
   target: string;
   allowed: boolean;
   detail: string;
+  /** mcphub v0.2.1 enrichment (optional). */
+  actor_name?: string;
+  actor_kind?: string;
+  target_type?: string;
+  target_label?: string;
+  /** True for read-only admin API access logs (noise). */
+  read?: boolean;
 }
 
 export type SignState = 'free' | 'in_use' | 'forbidden';
@@ -181,6 +207,11 @@ export interface DeviceInfo {
   mem_used?: number;
   mem_total?: number;
   sign?: DeviceSign;
+  /** mcphub v0.2.1 enrichment (optional). */
+  os?: string;
+  display?: string;
+  capabilities?: string[];
+  last_seen_at?: string | null;
 }
 
 export interface WindowRect {
@@ -255,6 +286,7 @@ export interface SharedFileItem {
   size: number;
   sha256: string;
   created_at?: string;
+  version?: number;
 }
 
 export type CallState = 'pending' | 'claimed' | 'done' | 'failed' | 'cancelled' | 'expired';
@@ -300,7 +332,10 @@ export interface CallItem {
   not_before?: string;
   expires_at?: string;
   detail_ref?: string;
+  detail_ref_label?: string;
   result_ref?: string;
+  /** Resolved references (v0.2.1). */
+  refs?: MailRef[];
   updated_at: string;
 }
 
@@ -349,6 +384,9 @@ export interface MailRef {
   type: MailRefType | string;
   id: string;
   label?: string;
+  /** Server-resolved label (v0.2.1). */
+  resolved_label?: string;
+  sub?: string;
 }
 
 export type MailPriority = 'info' | 'normal' | 'urgent';
@@ -574,6 +612,8 @@ export interface AdminMailItem {
   subject: string;
   excerpt: string;
   reply_to?: string;
+  reply_to_subject?: string;
+  thread_subject?: string;
   urgency?: string;
   thread_id?: string;
   priority?: MailPriority | string;
@@ -611,6 +651,8 @@ export interface AdminMailDetail {
   subject: string;
   body: string;
   reply_to?: string;
+  reply_to_subject?: string;
+  thread_subject?: string;
   urgency?: string;
   thread_id?: string;
   priority?: MailPriority | string;
@@ -712,13 +754,24 @@ export interface AdminJobItem {
   cursor?: Cursor;
   id: string;
   device_id: string;
+  device_name?: string;
   requester_id: string;
+  requester_name?: string;
   kind: string;
   state: string;
   exit_code?: number;
   truncated?: boolean;
   created_at: string;
   updated_at: string;
+  /** v0.2.1 readable payload details. */
+  command?: string;
+  payload_summary?: string;
+  action_detail?: unknown;
+  summary?: string;
+  shell?: string;
+  cwd?: string;
+  timeout_sec?: number;
+  elevated?: boolean;
 }
 
 export interface AdminSignItem {
@@ -734,6 +787,7 @@ export interface AdminAiTaskItem {
   cursor?: Cursor;
   id: string;
   requester_id: string;
+  requester_name?: string;
   state: string;
   model?: string;
   created_at: string;
@@ -793,6 +847,7 @@ export interface BoardThreadItem {
   id: string;
   title: string;
   creator_id: string;
+  creator_name?: string;
   pinned: boolean;
   locked: boolean;
   post_count: number;
@@ -804,6 +859,7 @@ export interface BoardPostItem {
   seq: number;
   id: string;
   author_id: string;
+  author_name?: string;
   body: string;
   reply_to?: string;
   created_at: string;
@@ -895,10 +951,19 @@ export interface ActivityItem {
   summary: string;
   ref_type?: string;
   ref_id?: string;
+  /** v0.2.1 resolved label of the referenced object (mail subject, call label, file name ...). */
+  ref_label?: string;
+  ref_sub?: string;
+  ref_target?: string | { type?: string; id?: string; route?: string; exists?: boolean };
+  /** v0.2.1 optional action details when an activity row carries command / input info. */
+  command?: string;
+  payload_summary?: string;
+  action_detail?: unknown;
   reviewed: boolean;
   review_status?: 'ok' | 'note' | string;
   review_note?: string;
   reviewed_by?: string;
+  reviewed_by_name?: string;
   reviewed_at?: string;
 }
 
@@ -916,6 +981,7 @@ export interface ActivityReviewResult {
   review_status: 'ok' | 'note' | string;
   review_note: string;
   reviewed_by: string;
+  reviewed_by_name?: string;
   reviewed_at: string;
 }
 
@@ -935,16 +1001,33 @@ export interface ScreenLogItem {
   at: string;
   actor_id: string;
   actor_kind: string;
+  actor_name?: string;
   device_id: string;
+  device_name?: string;
   window_id: string;
+  window_title?: string;
   capture_id: string;
   action: string;
+  /** v0.2.1 structured input detail (coordinates, keys, text, window info ...). */
+  action_detail?: unknown;
+  payload_summary?: string;
+  command?: string;
   has_image: boolean;
   size: number;
   mime?: string;
   width?: number;
   height?: number;
   image_url?: string;
+}
+
+/** GET /api/admin/dashboard response (mcphub v0.2.1). */
+export interface AdminDashboard {
+  counts: Partial<AdminOverview> & { active_stops?: number; devices?: number; devices_online?: number; flagged_activity?: number };
+  active_stops: StopEntry[];
+  pending_approvals: ApprovalItem[];
+  devices: DeviceInfo[];
+  pending_pairings: PendingPairingItem[];
+  recent_audit: AuditEntry[];
 }
 
 export interface ScreenLogListParams extends ListQueryParams {
