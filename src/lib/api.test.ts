@@ -66,8 +66,8 @@ test('GET in-flight dedupe + short TTL cache + invalidation on mutation', async 
       if (parsed.count) return jsonResponse({ challenges: Array.from({ length: parsed.count }, (_, i) => `ch_${i}`) });
       return jsonResponse({ challenge: 'ch_single' });
     }
-    if (url.endsWith('/api/v1/whoami')) {
-      return jsonResponse({ id: 'p1', name: 'me', kind: 'admin', disabled: false });
+    if (url.endsWith('/api/admin/clients')) {
+      return jsonResponse({ items: [{ id: 'cli_1', name: 'Desktop', created_at: '2026-12-28T00:00:00Z' }] });
     }
     if (url.endsWith('/api/v1/auth/reauth')) {
       return jsonResponse({ valid_until: new Date(Date.now() + 300_000).toISOString() });
@@ -77,13 +77,13 @@ test('GET in-flight dedupe + short TTL cache + invalidation on mutation', async 
   t.after(() => mock.restore());
 
   const client = await makeClient({ cacheTtlMs: 2000 });
-  const [a, b] = await Promise.all([client.getWhoami(), client.getWhoami()]);
-  assert.equal(a.name, 'me');
-  assert.equal(b.name, 'me');
+  const [a, b] = await Promise.all([client.listClients(), client.listClients()]);
+  assert.equal(a[0].name, 'Desktop');
+  assert.equal(b[0].name, 'Desktop');
   // Third call hits the short TTL cache.
-  await client.getWhoami();
-  const whoamiCalls = mock.calls.filter((c) => c.url.endsWith('/api/v1/whoami'));
-  assert.equal(whoamiCalls.length, 1, 'concurrent + cached calls must hit the network only once');
+  await client.listClients();
+  const clientCalls = mock.calls.filter((c) => c.url.endsWith('/api/admin/clients'));
+  assert.equal(clientCalls.length, 1, 'concurrent + cached calls must hit the network only once');
   // Batch challenge pool: one POST with count returned 12 challenges.
   const challengeCalls = mock.calls.filter((c) => c.url.endsWith('/api/v1/auth/challenge'));
   assert.equal(challengeCalls.length, 1);
@@ -91,8 +91,8 @@ test('GET in-flight dedupe + short TTL cache + invalidation on mutation', async 
 
   // A mutation invalidates the GET cache.
   await client.reauth();
-  await client.getWhoami();
-  assert.equal(mock.calls.filter((c) => c.url.endsWith('/api/v1/whoami')).length, 2);
+  await client.listClients();
+  assert.equal(mock.calls.filter((c) => c.url.endsWith('/api/admin/clients')).length, 2);
 });
 
 test('429 rate_limited retries with exponential backoff using a fresh challenge each time', async (t) => {
@@ -229,12 +229,12 @@ test('404 from a v0.2.1-only endpoint is classified as unsupported (no retry); 4
 });
 
 test('GET cache and in-flight dedupe preserve response headers (ETag)', async (t) => {
-  let whoamiCalls = 0;
+  let listCalls = 0;
   const mock = installMockFetch((url) => {
     if (url.endsWith('/api/v1/auth/challenge')) return jsonResponse({ challenge: 'c_hdr' });
-    if (url.endsWith('/api/v1/whoami')) {
-      whoamiCalls += 1;
-      return new Response(JSON.stringify({ id: 'p1', name: 'me', kind: 'admin', disabled: false }), {
+    if (url.endsWith('/api/admin/clients')) {
+      listCalls += 1;
+      return new Response(JSON.stringify({ items: [{ id: 'cli_1', name: 'Desktop', created_at: '2026-12-28T00:00:00Z' }] }), {
         status: 200,
         headers: { 'content-type': 'application/json', ETag: '"7"' },
       });
@@ -247,15 +247,15 @@ test('GET cache and in-flight dedupe preserve response headers (ETag)', async (t
   const raw = client as unknown as {
     request: (method: string, uri: string) => Promise<{ data: unknown; headers: Headers }>;
   };
-  const [a, b] = await Promise.all([raw.request('GET', '/api/v1/whoami'), raw.request('GET', '/api/v1/whoami')]);
+  const [a, b] = await Promise.all([raw.request('GET', '/api/admin/clients'), raw.request('GET', '/api/admin/clients')]);
   assert.equal(a.headers.get('ETag'), '"7"', 'in-flight waiter keeps the original response headers');
   assert.equal(b.headers.get('ETag'), '"7"');
-  const cached = await raw.request('GET', '/api/v1/whoami');
+  const cached = await raw.request('GET', '/api/admin/clients');
   assert.equal(cached.headers.get('ETag'), '"7"', 'TTL cache hit keeps the original response headers');
-  assert.equal(whoamiCalls, 1, 'concurrent + cached callers share one network response');
+  assert.equal(listCalls, 1, 'concurrent + cached callers share one network response');
   // Mutating returned headers must not corrupt the cached copy.
   a.headers.set('ETag', '"tampered"');
-  const again = await raw.request('GET', '/api/v1/whoami');
+  const again = await raw.request('GET', '/api/admin/clients');
   assert.equal(again.headers.get('ETag'), '"7"');
 });
 
@@ -470,4 +470,116 @@ test('client pairing registers an alphanumeric XXXX-XXXX code and polls approval
   const polled = await pollClientPairing({ hubUrl: 'https://hub.test', pairingId: started.id, pollSecret: started.poll_secret });
   assert.equal(polled.status, 'approved');
   assert.equal(polled.client_id, 'cli_new');
+});
+
+test('polling / single-item / dashboard GETs bypass the list cache (#4)', async (t) => {
+  let challengeN = 0;
+  let dashCalls = 0;
+  let jobCalls = 0;
+  let aiCalls = 0;
+  const mock = installMockFetch((url) => {
+    if (url.endsWith('/api/v1/auth/challenge')) {
+      challengeN += 1;
+      return jsonResponse({ challenge: `c_${challengeN}` });
+    }
+    if (url.endsWith('/api/admin/dashboard')) {
+      dashCalls += 1;
+      return jsonResponse({ counts: {}, active_stops: [], pending_approvals: [], devices: [], pending_pairings: [], recent_audit: [] });
+    }
+    if (url.includes('/api/v1/jobs/job1')) {
+      jobCalls += 1;
+      return jsonResponse({ job_id: 'job1', state: 'running' });
+    }
+    if (url.includes('/api/v1/ai/tasks/ai1')) {
+      aiCalls += 1;
+      return jsonResponse({ task_id: 'ai1', state: 'running' });
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 5000 });
+  await client.getDashboard();
+  await client.getDashboard();
+  assert.equal(dashCalls, 2, 'getDashboard is never served from cache');
+
+  // Concurrent polling calls must not share a stale in-flight promise either.
+  await Promise.all([client.getJob('job1'), client.getJob('job1')]);
+  await client.getJob('job1');
+  assert.equal(jobCalls, 3, 'getJob forces skipCache even if a caller passes skipCache:false');
+  await client.getJob('job1', 0, { skipCache: false });
+  assert.equal(jobCalls, 4);
+
+  await Promise.all([client.getAiTask('ai1'), client.getAiTask('ai1')]);
+  await client.getAiTask('ai1');
+  assert.equal(aiCalls, 3, 'getAiTask always hits the network');
+});
+
+test('list collections keep the short TTL cache; skipCache: true bypasses it (#4)', async (t) => {
+  let challengeN = 0;
+  let approvalCalls = 0;
+  const mock = installMockFetch((url) => {
+    if (url.endsWith('/api/v1/auth/challenge')) {
+      challengeN += 1;
+      return jsonResponse({ challenge: `c_${challengeN}` });
+    }
+    if (url.includes('/api/admin/approvals')) {
+      approvalCalls += 1;
+      return jsonResponse({ items: [{ id: 'apr_1', requester_id: 'p1', summary: 's', state: 'pending' }] });
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 5000 });
+  await client.listApprovals({ status: 'all', limit: 200 });
+  await client.listApprovals({ status: 'all', limit: 200 });
+  assert.equal(approvalCalls, 1, 'list collection is cached for first paint / back navigation');
+
+  await client.listApprovals({ status: 'all', limit: 200 }, { skipCache: true });
+  assert.equal(approvalCalls, 2, 'skipCache forces the SSE / polling refetch to the network');
+});
+
+test('invalidate(prefix) evicts only the matching cached list and advances the generation (#4)', async (t) => {
+  let challengeN = 0;
+  const counts: Record<string, number> = { approvals: 0, stops: 0, clients: 0 };
+  const mock = installMockFetch((url) => {
+    if (url.endsWith('/api/v1/auth/challenge')) {
+      challengeN += 1;
+      return jsonResponse({ challenge: `c_${challengeN}` });
+    }
+    if (url.includes('/api/admin/approvals')) {
+      counts.approvals += 1;
+      return jsonResponse({ items: [] });
+    }
+    if (url.includes('/api/admin/stops')) {
+      counts.stops += 1;
+      return jsonResponse({ items: [] });
+    }
+    if (url.includes('/api/admin/clients')) {
+      counts.clients += 1;
+      return jsonResponse({ items: [] });
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 5000 });
+  await Promise.all([client.listApprovals(), client.listStops(), client.listClients()]);
+  assert.deepEqual(counts, { approvals: 1, stops: 1, clients: 1 });
+
+  // SSE `approval` event -> only the approvals list is invalidated.
+  client.invalidate('/api/admin/approvals');
+  await client.listApprovals();
+  assert.equal(counts.approvals, 2);
+  await client.listStops();
+  await client.listClients();
+  assert.equal(counts.stops, 1, 'unmatched cached list stays warm');
+  assert.equal(counts.clients, 1, 'unmatched cached list stays warm');
+
+  // No prefix -> whole cache cleared.
+  client.invalidate();
+  await Promise.all([client.listStops(), client.listClients()]);
+  assert.equal(counts.stops, 2);
+  assert.equal(counts.clients, 2);
 });

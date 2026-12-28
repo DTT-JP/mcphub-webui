@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Paperclip, RefreshCw, Send, StopCircle } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
+import { parseDomainSsePayload } from '../lib/sse';
 import { formatBytes, formatDateTime, isUnsupportedApiError } from '../lib/rules';
 import { getRouteParam } from '../lib/route';
 import { THINKING_LEVELS, type AdminAiTaskItem, type AiModelsResponse, type AiTaskItem, type SharedFileItem, type ThinkingLevel } from '../types/mcphub';
@@ -10,7 +12,7 @@ import { Button, EmptyState, Field, inputClass, PageHeader, SkeletonRows, Status
 const ACTIVE_STATES = ['queued', 'running'];
 
 export function AiTasksView() {
-  const { client, route, pushToast, handleError } = useHub();
+  const { client, route, sseStatus, pushToast, handleError } = useHub();
   const [prompt, setPrompt] = useState('');
   const [model, setModel] = useState('');
   const [purpose, setPurpose] = useState('');
@@ -36,17 +38,18 @@ export function AiTasksView() {
   tasksRef.current = tasks;
 
   // Models + task lists only; shared files are lazy-loaded when the attachment picker opens.
-  const loadMeta = async (opts?: { silent?: boolean }) => {
+  const loadMeta = async (opts?: { silent?: boolean; skipCache?: boolean }) => {
     if (!client) return;
     if (!opts?.silent) {
       if (adminTasksRef.current.length === 0) setLoadingAdmin(true);
       else setRefreshing(true);
     }
+    const cacheOpts = opts?.skipCache ? { skipCache: true } : undefined;
     try {
       const [models, allTasks, mine] = await Promise.all([
         client.listAiModels().catch((err) => (isUnsupportedApiError(err) ? null : Promise.reject(err))),
-        client.listAdminAiTasks({ limit: 100 }).catch((err) => (isUnsupportedApiError(err) ? [] as AdminAiTaskItem[] : Promise.reject(err))),
-        client.listAiTasks({ limit: 50, order: 'desc' }).catch((err) => (isUnsupportedApiError(err) ? null : Promise.reject(err))),
+        client.listAdminAiTasks({ limit: 100 }, cacheOpts).catch((err) => (isUnsupportedApiError(err) ? [] as AdminAiTaskItem[] : Promise.reject(err))),
+        client.listAiTasks({ limit: 50, order: 'desc' }, cacheOpts).catch((err) => (isUnsupportedApiError(err) ? null : Promise.reject(err))),
       ]);
       setModelsInfo(models);
       setAdminTasks(allTasks);
@@ -82,7 +85,8 @@ export function AiTasksView() {
     }
   };
 
-  // Auto-poll while any own/admin task is queued/running (2.5s, paused when tab hidden).
+  // Auto-poll fallback while any own/admin task is queued/running (2.5s, paused when tab hidden).
+  // #19: stopped entirely while the shared SSE stream is connected (a `ai_task` event drives updates).
   const hasRunning = useMemo(
     () =>
       tasks.some((t) => ACTIVE_STATES.includes(t.state)) ||
@@ -92,20 +96,20 @@ export function AiTasksView() {
   );
 
   useEffect(() => {
-    if (!client || !hasRunning) return;
+    if (!client || !hasRunning || sseStatus === 'connected') return;
     let cancelled = false;
     let timer: number | null = null;
+    const schedule = (ms: number) => {
+      if (!cancelled) timer = window.setTimeout(() => void tick(), ms);
+    };
     const tick = async () => {
       if (cancelled) return;
-      if (document.visibilityState === 'hidden') {
-        // auto-pause while hidden
-        timer = window.setTimeout(() => void tick(), 1500);
-        return;
-      }
+      timer = null;
+      if (document.visibilityState === 'hidden') return; // paused while hidden; resume on visibilitychange
       const runningOwn = [...new Set([...tasksRef.current, ...ownTasksRef.current].filter((t) => ACTIVE_STATES.includes(t.state)).map((t) => t.task_id))];
       for (const taskId of runningOwn) {
         try {
-          const updated = await client.getAiTask(taskId);
+          const updated = await client.getAiTask(taskId, { skipCache: true });
           if (cancelled) return;
           setTasks((prev) => prev.map((t) => (t.task_id === taskId ? { ...t, ...updated } : t)));
           setOwnTasks((prev) => prev.map((t) => (t.task_id === taskId ? { ...t, ...updated } : t)));
@@ -116,24 +120,59 @@ export function AiTasksView() {
       // Refresh the admin list if it still has running items
       if (adminTasksRef.current.some((t) => t.state === 'running' || t.state === 'queued')) {
         try {
-          const all = await client.listAdminAiTasks({ limit: 100 });
+          const all = await client.listAdminAiTasks({ limit: 100 }, { skipCache: true });
           if (!cancelled) setAdminTasks(all);
         } catch {
           // ignore
         }
       }
-      if (!cancelled) timer = window.setTimeout(() => void tick(), 2500);
+      schedule(2500);
     };
-    timer = window.setTimeout(() => void tick(), 2500);
+    schedule(2500);
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && !cancelled && timer === null) void tick();
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVis);
       if (timer !== null) window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, hasRunning]);
+  }, [client, hasRunning, sseStatus]);
 
   const ownTasksRef = useRef<AiTaskItem[]>([]);
   ownTasksRef.current = ownTasks;
+
+  // #19: live updates from the shared SSE stream (`ai_task` typed events).
+  useLiveEvents({
+    events: ['ai_task'],
+    debounceMs: 400,
+    reload: (reason, ev) => {
+      if (!client) return;
+      if (reason === 'event' && ev?.event === 'ai_task') {
+        const payload = parseDomainSsePayload(ev.data);
+        if (payload?.id) {
+          const id = payload.id;
+          if (tasksRef.current.some((t) => t.task_id === id) || ownTasksRef.current.some((t) => t.task_id === id)) {
+            void client
+              .getAiTask(id, { skipCache: true })
+              .then((updated) => {
+                setTasks((prev) => prev.map((t) => (t.task_id === id ? { ...t, ...updated } : t)));
+                setOwnTasks((prev) => prev.map((t) => (t.task_id === id ? { ...t, ...updated } : t)));
+              })
+              .catch(() => undefined);
+          }
+          void client
+            .listAdminAiTasks({ limit: 100 }, { skipCache: true })
+            .then((all) => setAdminTasks(all))
+            .catch(() => undefined);
+          return;
+        }
+      }
+      void loadMeta({ silent: true, skipCache: true });
+    },
+  });
 
   // Deep link: /ai?task=<id> -> highlight; fetch single task if it is not in the list yet.
   useEffect(() => {
@@ -145,12 +184,12 @@ export function AiTasksView() {
       return;
     }
     void client
-      .getAiTask(focusTaskId)
+      .getAiTask(focusTaskId, { skipCache: true })
       .then((one) => setTasks((prev) => (prev.some((t) => t.task_id === one.task_id) ? prev : [one, ...prev])))
       .catch((err) => {
         if (!isUnsupportedApiError(err)) return;
         void client
-          .getAdminAiTask(focusTaskId)
+          .getAdminAiTask(focusTaskId, { skipCache: true })
           .then((one) => setAdminTasks((prev) => (prev.some((t) => t.id === one.id) ? prev : [one, ...prev])))
           .catch(() => undefined);
       });
@@ -175,7 +214,7 @@ export function AiTasksView() {
         thinking_level: thinkingLevel || undefined,
         thinking_budget: parsedBudget !== undefined ? Math.round(parsedBudget) : undefined,
       });
-      const initial = await client.getAiTask(task_id).catch(() => ({
+      const initial = await client.getAiTask(task_id, { skipCache: true }).catch(() => ({
         task_id,
         state: 'queued',
         prompt: prompt.trim(),
@@ -200,7 +239,7 @@ export function AiTasksView() {
   const refreshTask = async (taskId: string) => {
     if (!client) return;
     try {
-      const updated = await client.getAiTask(taskId);
+      const updated = await client.getAiTask(taskId, { skipCache: true });
       setTasks((prev) => prev.map((t) => (t.task_id === taskId ? { ...t, ...updated } : t)));
       setOwnTasks((prev) => prev.map((t) => (t.task_id === taskId ? { ...t, ...updated } : t)));
     } catch (err) {
@@ -230,7 +269,7 @@ export function AiTasksView() {
         title="AI タスク"
         description="Hub サーバー側の GEMINI_API_KEY を使って Gemini API タスクを実行し、全主体の実行中タスクの監視・中止とモデル一覧を確認できます。実行中のタスクは自動で状態が更新されます。"
         actions={
-          <Button variant="secondary" onClick={() => void loadMeta()} disabled={loadingAdmin || refreshing}>
+          <Button variant="secondary" onClick={() => void loadMeta({ skipCache: true })} disabled={loadingAdmin || refreshing}>
             <RefreshCw className={`w-4 h-4 ${loadingAdmin || refreshing ? 'animate-spin' : ''}`} />
             更新
           </Button>

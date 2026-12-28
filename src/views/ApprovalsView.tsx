@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, ShieldBan } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
+import { HubApiError } from '../lib/api';
+import { parseDomainSsePayload } from '../lib/sse';
 import {
   formatDateTime,
   formatRelativeTime,
@@ -60,13 +63,13 @@ export function ApprovalsView() {
   };
 
   // stale-while-revalidate: keep previous list rendered while refreshing.
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!itemsRef.current) setLoading(true);
     else setRefreshing(true);
     setError(null);
     try {
-      const list = await client.listApprovals({ status: 'all', limit: 200 });
+      const list = await client.listApprovals({ status: 'all', limit: 200 }, opts);
       setItems(list);
       // Badges come from TTL-cached context call (cheap); directory is already cached too.
       void refreshBadges();
@@ -83,6 +86,35 @@ export function ApprovalsView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
+  // #5 / #19: live updates from the shared SSE stream — react to `approval` (+ `badges`).
+  useLiveEvents({
+    events: ['approval', 'badges'],
+    debounceMs: 400,
+    reload: (reason, ev) => {
+      if (!client) return;
+      if (reason === 'event' && ev?.event === 'approval') {
+        const payload = parseDomainSsePayload(ev.data);
+        if (payload?.id) {
+          // Partial refresh: fetch only the changed approval (skipCache) and merge it.
+          void client
+            .getAdminApproval(payload.id, { skipCache: true })
+            .then((fresh) => {
+              mergeItem(fresh);
+              if (filter === 'history' && historyLoaded) void loadHistory(false, { skipCache: true });
+            })
+            .catch((err) => {
+              if (isUnsupportedApiError(err) || (err instanceof HubApiError && err.payload.status === 404)) {
+                void load({ skipCache: true });
+              }
+            });
+          return;
+        }
+      }
+      void load({ skipCache: true });
+      if (filter === 'history' && historyLoaded) void loadHistory(false, { skipCache: true });
+    },
+  });
+
   // Deep link: /approvals?approval=<id>
   const approvalParam = getRouteParam(route.search, 'approval');
   useEffect(() => {
@@ -95,7 +127,7 @@ export function ApprovalsView() {
     // Fetch the single item (v0.2.1) for fresh state; on 404 fall back to the list/single fetch.
     void (async () => {
       try {
-        const fresh = await client.getAdminApproval(approvalParam);
+        const fresh = await client.getAdminApproval(approvalParam, { skipCache: true });
         mergeItem(fresh);
         setFilter(isApprovalPending(fresh) ? 'pending' : 'all');
       } catch (err) {
@@ -121,18 +153,21 @@ export function ApprovalsView() {
     if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }, [highlightId, filter, items]);
 
-  const loadHistory = async (append = false) => {
+  const loadHistory = async (append = false, opts?: { skipCache?: boolean }) => {
     if (!client || historyLoading || historyLoadingMore) return;
     if (append) setHistoryLoadingMore(true);
     else setHistoryLoading(true);
     setHistoryError(null);
     try {
-      const res = await client.listAudit({
-        order: 'desc',
-        limit: HISTORY_PAGE_LIMIT,
-        action: 'approval.',
-        before: append ? historyBefore : undefined,
-      });
+      const res = await client.listAudit(
+        {
+          order: 'desc',
+          limit: HISTORY_PAGE_LIMIT,
+          action: 'approval.',
+          before: append ? historyBefore : undefined,
+        },
+        opts,
+      );
       setHistoryEntries((prev) => {
         if (!append) return res.items;
         const seen = new Set(prev.map((x) => x.seq));
@@ -184,7 +219,7 @@ export function ApprovalsView() {
       );
       // Try to pull the server's canonical view of the single item (v0.2.1); ignore unsupported/404.
       void client
-        .getAdminApproval(id)
+        .getAdminApproval(id, { skipCache: true })
         .then((fresh) => mergeItem(fresh))
         .catch(() => undefined);
       pushToast({
@@ -264,7 +299,7 @@ export function ApprovalsView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 

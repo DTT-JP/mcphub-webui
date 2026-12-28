@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, MessageSquare, Pin, RefreshCw, Send, ShieldAlert, Trash2, Unlock } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import { HubApiError } from '../lib/api';
+import { parseDomainSsePayload } from '../lib/sse';
 import {
   buildCreateCallPayload,
   filterAuditByPrefixes,
@@ -258,11 +260,11 @@ export function CommsView() {
     [audit],
   );
 
-  const loadMailDetail = async (id: string) => {
+  const loadMailDetail = async (id: string, opts?: { skipCache?: boolean }) => {
     if (!client || !id) return;
     setMailDetailLoading(true);
     try {
-      const detail = await client.getAdminMail(id);
+      const detail = await client.getAdminMail(id, opts);
       setMailDetail(detail);
       // Ensure deep-linked mails that are not in the current page still appear in the list.
       setAdminMail((prev) => {
@@ -303,11 +305,11 @@ export function CommsView() {
     }
   };
 
-  const loadThreadDetail = async (id: string) => {
+  const loadThreadDetail = async (id: string, opts?: { skipCache?: boolean }) => {
     if (!client || !id) return;
     setThreadLoading(true);
     try {
-      const detail = await client.getBoardThread(id, 0);
+      const detail = await client.getBoardThread(id, 0, opts);
       setThreadDetail(detail);
     } catch (err) {
       handleError(err);
@@ -326,17 +328,17 @@ export function CommsView() {
     });
   };
 
-  const loadCalls = async (append = false) => {
+  const loadCalls = async (append = false, opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (append) setLoadingMoreKind('calls');
     try {
       let res;
       try {
-        res = await client.listAdminCalls({ order: 'desc', limit: 50, before: append ? callsNextBefore : undefined });
+        res = await client.listAdminCalls({ order: 'desc', limit: 50, before: append ? callsNextBefore : undefined }, opts);
       } catch (err) {
         if (!isUnsupportedApiError(err)) throw err;
         setV016Fallback(true);
-        res = await client.listCalls({ order: 'desc', limit: 50, before: append ? callsNextBefore : undefined });
+        res = await client.listCalls({ order: 'desc', limit: 50, before: append ? callsNextBefore : undefined }, opts);
       }
       const items = [...(res.items ?? [])].sort((a, b) => b.seq - a.seq);
       applyCalls(items, append);
@@ -350,7 +352,7 @@ export function CommsView() {
     }
   };
 
-  const loadMail = async (append = false) => {
+  const loadMail = async (append = false, opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (append) setLoadingMoreKind('mail');
     try {
@@ -358,14 +360,14 @@ export function CommsView() {
       let more = false;
       let nextBefore: Cursor | undefined;
       try {
-        const res = await client.listAdminMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined });
+        const res = await client.listAdminMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined }, opts);
         items = res.items ?? [];
         more = Boolean(res.has_more);
         nextBefore = res.next_before;
       } catch (err) {
         if (!isUnsupportedApiError(err)) throw err;
         setV016Fallback(true);
-        const legacy = await client.listMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined });
+        const legacy = await client.listMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined }, opts);
         items = legacy.items.map((m) => ({
           seq: m.seq,
           id: m.id,
@@ -408,12 +410,12 @@ export function CommsView() {
     }
   };
 
-  const loadThreads = async (append = false) => {
+  const loadThreads = async (append = false, opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (append) setLoadingMoreKind('board');
     try {
       const res = await client
-        .listBoardThreads({ order: 'desc', limit: 50, before: append ? threadsNextBefore : undefined })
+        .listBoardThreads({ order: 'desc', limit: 50, before: append ? threadsNextBefore : undefined }, opts)
         .catch((err) => {
           if (!isUnsupportedApiError(err)) throw err;
           return { items: [] as BoardThreadItem[], has_more: false, next_before: undefined, next_after: 0 };
@@ -441,17 +443,20 @@ export function CommsView() {
   };
 
   // Audit tab is lazy-loaded only when opened: single descending page + "もっと読み込む".
-  const loadAuditTab = async (append = false) => {
+  const loadAuditTab = async (append = false, opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (append) setLoadingMoreKind('activity');
     else setAuditLoading(true);
     setAuditError(null);
     try {
-      const res = await client.listAudit({
-        order: 'desc',
-        limit: 200,
-        before: append ? auditNextBefore : undefined,
-      });
+      const res = await client.listAudit(
+        {
+          order: 'desc',
+          limit: 200,
+          before: append ? auditNextBefore : undefined,
+        },
+        opts,
+      );
       setAudit((prev) => {
         if (!append) return res.items;
         const seen = new Set(prev.map((x) => x.seq));
@@ -469,23 +474,23 @@ export function CommsView() {
   };
 
   // stale-while-revalidate: only show the skeleton on the very first load.
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!hasInitialLoadedRef.current) setLoading(true);
     setError(null);
     setMailForbidden(false);
     try {
       const [pr, sf] = await Promise.all([
-        client.listPrincipals().catch(() => [] as Principal[]),
-        client.listAdminFiles(0).catch(async (err) => {
+        client.listPrincipals(opts).catch(() => [] as Principal[]),
+        client.listAdminFiles(0, opts).catch(async (err) => {
           if (!isUnsupportedApiError(err)) throw err;
-          const legacy = await client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 }));
+          const legacy = await client.listSharedFiles(0, opts).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 }));
           return legacy.items as SharedFileItem[];
         }),
       ]);
       setPrincipals(pr);
       setSharedFiles(sf);
-      await Promise.all([loadCalls(false), loadMail(false), loadThreads(false)]);
+      await Promise.all([loadCalls(false, opts), loadMail(false, opts), loadThreads(false, opts)]);
       void refreshDirectory();
 
       const validTargets = pr.filter((p) => p.kind !== 'device' && !p.disabled);
@@ -510,6 +515,69 @@ export function CommsView() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // #19: partial refresh per domain event (mail / call / board / file / activity).
+  useLiveEvents({
+    events: ['mail', 'call', 'board', 'file', 'activity', 'audit'],
+    debounceMs: 400,
+    reload: (reason, ev) => {
+      if (!client) return;
+      if (reason === 'event' && ev) {
+        if (ev.event === 'mail') {
+          const payload = parseDomainSsePayload(ev.data);
+          void loadMail(false, { skipCache: true });
+          if (payload?.id) {
+            if (selectedMailId === payload.id) {
+              if (payload.state === 'deleted') {
+                setMailDetail(null);
+                setSelectedMailId('');
+              } else {
+                void loadMailDetail(payload.id, { skipCache: true });
+              }
+            }
+          } else if (selectedMailId) {
+            void loadMailDetail(selectedMailId, { skipCache: true });
+          }
+          return;
+        }
+        if (ev.event === 'call') {
+          void loadCalls(false, { skipCache: true });
+          return;
+        }
+        if (ev.event === 'board') {
+          const payload = parseDomainSsePayload(ev.data);
+          void loadThreads(false, { skipCache: true });
+          if (payload?.id && selectedThreadId === payload.id && payload.state !== 'deleted') {
+            void loadThreadDetail(payload.id, { skipCache: true });
+          } else if (selectedThreadId && payload?.state === 'deleted' && selectedThreadId === payload.id) {
+            setSelectedThreadId('');
+            setThreadDetail(null);
+          } else if (selectedThreadId) {
+            void loadThreadDetail(selectedThreadId, { skipCache: true });
+          }
+          return;
+        }
+        if (ev.event === 'file') {
+          void client
+            .listAdminFiles(0, { skipCache: true })
+            .then((sf) => setSharedFiles(sf))
+            .catch(() => undefined);
+          return;
+        }
+        if ((ev.event === 'activity' || ev.event === 'audit') && auditLoadedRef.current) {
+          void loadAuditTab(false, { skipCache: true });
+          return;
+        }
+      }
+      // reconnect / visibility catch-up: refetch each comms list's latest page (skipCache).
+      void Promise.all([
+        loadCalls(false, { skipCache: true }),
+        loadMail(false, { skipCache: true }),
+        loadThreads(false, { skipCache: true }),
+      ]);
+      if (auditLoadedRef.current) void loadAuditTab(false, { skipCache: true });
+    },
+  });
 
   // Lazy audit tab: fetch the first page only when the tab is opened.
   useEffect(() => {
@@ -536,7 +604,7 @@ export function CommsView() {
     if (!focusMailParam || !client) return;
     setTab('mail');
     setSelectedMailId(focusMailParam);
-    if (!v016Fallback) void loadMailDetail(focusMailParam);
+    if (!v016Fallback) void loadMailDetail(focusMailParam, { skipCache: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusMailParam, client]);
 
@@ -548,7 +616,7 @@ export function CommsView() {
       const hit = prev.find((c) => c.id === focusCallParam);
       if (!hit) {
         void client
-          .getAdminCall(focusCallParam)
+          .getAdminCall(focusCallParam, { skipCache: true })
           .then((one) => {
             setCalls((cur) => (cur.some((c) => c.id === one.id) ? cur : [one, ...cur].sort((a, b) => b.seq - a.seq)));
           })
@@ -564,7 +632,7 @@ export function CommsView() {
     setTab('board');
     setSelectedThreadId(focusThreadParam);
     setFocusPostId(focusPostParam);
-    void loadThreadDetail(focusThreadParam);
+    void loadThreadDetail(focusThreadParam, { skipCache: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusThreadParam, focusPostParam, client]);
 
@@ -613,7 +681,8 @@ export function CommsView() {
       const ok = await grantOwnerPermissions(['call.create', 'mail.use']);
       if (ok) {
         setCallForbidden(false);
-        await load();
+        // #4: targeted refetch of only the resources affected by call.create / mail.use.
+        await Promise.all([loadCalls(false, { skipCache: true }), loadMail(false, { skipCache: true })]);
       }
     } finally {
       setGranting(false);
@@ -655,7 +724,7 @@ export function CommsView() {
             ? `期限: ${formatDateTime(created.expires_at)}`
             : undefined,
       });
-      await loadCalls(false);
+      await loadCalls(false, { skipCache: true });
       void refreshBadges();
     } catch (err) {
       if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
@@ -726,7 +795,7 @@ export function CommsView() {
         ),
       );
       pushToast({ tone: 'info', title: `呼び出しを更新しました（${labelCallState(nextState)}）` });
-      void loadCalls(false);
+      void loadCalls(false, { skipCache: true });
       void refreshBadges();
     } catch (err) {
       handleError(err);
@@ -786,7 +855,10 @@ export function CommsView() {
       setMailReplyTo('');
       setMailRefs([]);
       setMailAttachments([]);
-      await Promise.all([loadMail(false), mailAlsoCall ? loadCalls(false) : Promise.resolve()]);
+      await Promise.all([
+        loadMail(false, { skipCache: true }),
+        mailAlsoCall ? loadCalls(false, { skipCache: true }) : Promise.resolve(),
+      ]);
       void refreshBadges();
     } catch (err) {
       handleError(err);
@@ -826,8 +898,11 @@ export function CommsView() {
       setShowNewThread(false);
       setSelectedThreadId(res.id);
       pushToast({ tone: 'success', title: '掲示板スレッドを作成しました' });
-      await Promise.all([loadThreads(false), res.calls && res.calls.length > 0 ? loadCalls(false) : Promise.resolve()]);
-      await loadThreadDetail(res.id);
+      await Promise.all([
+        loadThreads(false, { skipCache: true }),
+        res.calls && res.calls.length > 0 ? loadCalls(false, { skipCache: true }) : Promise.resolve(),
+      ]);
+      await loadThreadDetail(res.id, { skipCache: true });
     } catch (err) {
       handleError(err);
     }
@@ -849,8 +924,11 @@ export function CommsView() {
         title: '返信を投稿しました',
         detail: res.calls && res.calls.length > 0 ? `通知呼び出し ${res.calls.length}件` : undefined,
       });
-      await loadThreadDetail(selectedThreadId);
-      await Promise.all([loadThreads(false), res.calls && res.calls.length > 0 ? loadCalls(false) : Promise.resolve()]);
+      await loadThreadDetail(selectedThreadId, { skipCache: true });
+      await Promise.all([
+        loadThreads(false, { skipCache: true }),
+        res.calls && res.calls.length > 0 ? loadCalls(false, { skipCache: true }) : Promise.resolve(),
+      ]);
     } catch (err) {
       handleError(err);
     }
@@ -865,7 +943,7 @@ export function CommsView() {
         title: field === 'pinned' ? (!t.pinned ? 'ピン留めしました' : 'ピン留めを解除しました') : !t.locked ? 'スレッドをロックしました' : 'ロックを解除しました',
       });
       setThreads((prev) => prev.map((x) => (x.id === t.id ? { ...x, [field]: !t[field] } : x)));
-      if (selectedThreadId === t.id) await loadThreadDetail(t.id);
+      if (selectedThreadId === t.id) await loadThreadDetail(t.id, { skipCache: true });
     } catch (err) {
       handleError(err);
     }
@@ -899,7 +977,7 @@ export function CommsView() {
         title="呼び出し・メール・掲示板"
         description="全主体の呼び出し一覧（強制取消対応）、全主体メール閲覧・既読確認、メール＋呼び出し同時送信、共有掲示板を管理します。"
         actions={
-          <Button variant="secondary" onClick={() => void load()} disabled={loading}>
+          <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             更新
           </Button>
@@ -928,7 +1006,7 @@ export function CommsView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 

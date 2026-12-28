@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Eye, FilePlus2, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import { HubApiError } from '../lib/api';
 import { sha256Hex } from '../lib/crypto';
 import { formatBytes, formatDateTime, isUnsupportedApiError } from '../lib/rules';
@@ -81,17 +82,17 @@ export function FilesView() {
 
   const loadedOnceRef = useRef(false);
 
-  const loadFiles = async () => {
+  const loadFiles = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     setError(null);
     setForbidden(false);
     try {
       let usedFallback = false;
-      const fileList = await client.listAdminFiles(0).catch(async (err) => {
+      const fileList = await client.listAdminFiles(0, opts).catch(async (err) => {
         // Fall back to /api/v1/files ONLY on genuine unsupported (404/405/501) errors.
         if (!isUnsupportedApiError(err)) throw err;
         usedFallback = true;
-        const legacy = await client.listSharedFiles(0);
+        const legacy = await client.listSharedFiles(0, opts);
         return legacy.items as AdminFileItem[];
       });
       setV016Fallback(usedFallback);
@@ -107,9 +108,9 @@ export function FilesView() {
     }
   };
 
-  const loadUploads = async () => {
+  const loadUploads = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
-    const uploadList = await client.listAdminUploads().catch((err) => {
+    const uploadList = await client.listAdminUploads(opts).catch((err) => {
       if (isUnsupportedApiError(err)) return [] as UploadItem[];
       throw err;
     });
@@ -117,11 +118,11 @@ export function FilesView() {
   };
 
   // stale-while-revalidate: keep previous lists rendered while refreshing.
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!loadedOnceRef.current) setLoading(true);
     try {
-      await Promise.all([loadFiles(), loadUploads().catch(() => undefined)]);
+      await Promise.all([loadFiles(opts), loadUploads(opts).catch(() => undefined)]);
       loadedOnceRef.current = true;
     } finally {
       setLoading(false);
@@ -132,6 +133,19 @@ export function FilesView() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // #19: partial refresh on `file` events (skipCache); uploads new on reconnect/visible.
+  useLiveEvents({
+    events: ['file', 'transfer'],
+    debounceMs: 400,
+    reload: (reason, ev) => {
+      if (reason === 'event' && ev?.event === 'file') {
+        void loadFiles({ skipCache: true });
+        return;
+      }
+      void load({ skipCache: true });
+    },
+  });
 
   // Deep link: /files?file=<id> auto-opens the preview modal.
   const fileParam = getRouteParam(route.search, 'file');
@@ -186,7 +200,7 @@ export function FilesView() {
       setNewTextContent('');
       setShowTextCreate(false);
       pushToast({ tone: 'success', title: '共有テキストファイルを作成しました' });
-      await loadFiles();
+      await loadFiles({ skipCache: true });
     } catch (err) {
       handleError(err);
     } finally {
@@ -237,7 +251,7 @@ export function FilesView() {
       setUploadState({ name: file.name, done: totalParts, total: totalParts, phase: 'SHA-256 照合・確定中...' });
       await client.completeUpload(upload_id, sha256);
       pushToast({ tone: 'success', title: 'アップロードが完了しました', detail: file.name });
-      await Promise.all([loadFiles(), loadUploads().catch(() => undefined)]);
+      await Promise.all([loadFiles({ skipCache: true }), loadUploads({ skipCache: true }).catch(() => undefined)]);
     } catch (err) {
       handleError(err, 'アップロードに失敗しました');
     } finally {
@@ -279,7 +293,7 @@ export function FilesView() {
         }
       }
       setDeleteTarget(null);
-      await loadFiles();
+      await loadFiles({ skipCache: true });
     } catch (err) {
       handleError(err);
     } finally {
@@ -294,7 +308,7 @@ export function FilesView() {
       await client.deleteAdminUpload(deleteUploadTarget.id);
       setDeleteUploadTarget(null);
       pushToast({ tone: 'info', title: '途中のアップロードを削除しました' });
-      await loadUploads();
+      await loadUploads({ skipCache: true });
     } catch (err) {
       handleError(err);
     } finally {
@@ -315,7 +329,7 @@ export function FilesView() {
               onChange={(e) => void handleUploadFile(e)}
               className="hidden"
             />
-            <Button variant="secondary" onClick={() => void load()} disabled={loading}>
+            <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading}>
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
               更新
             </Button>
@@ -434,7 +448,7 @@ export function FilesView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 
@@ -630,7 +644,7 @@ export function FilesView() {
         onDownload={(item) => void handleDownload(item)}
         onSaved={() => {
           pushToast({ tone: 'success', title: '新版として保存しました' });
-          void loadFiles();
+          void loadFiles({ skipCache: true });
         }}
       />
     </div>

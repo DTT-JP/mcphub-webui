@@ -82,7 +82,7 @@ import type {
   WriteTextFileResult,
 } from '../types/mcphub';
 import { ALL_PERMISSIONS, MAIL_PRIORITIES } from '../types/mcphub';
-import { HubApiError, type AdminEventStreamParams, type HubClientAdapter } from './api';
+import { HubApiError, type AdminEventStreamParams, type AdminStreamEvent, type HubClientAdapter } from './api';
 import { bytesToBase64Url, sha256Hex } from './crypto';
 import {
   buildCreateCallPayload,
@@ -163,6 +163,36 @@ export class SandboxHubClient implements HubClientAdapter {
   public readonly hubUrl = 'sandbox://local-preview';
 
   private seq = 120;
+  /** SSE listeners (mirrors /api/admin/events subscribers). */
+  private adminStreamListeners = new Set<(ev: AdminStreamEvent) => void>();
+
+  /** Sandbox keeps no GET cache: nothing to invalidate (API parity with McpHubApiClient #4). */
+  invalidate(_prefix?: string): void {
+    // no-op
+  }
+
+  /** Emits a typed Hub v0.2.2 domain event ({id,state,at}) + fresh badges to open SSE streams. */
+  private emitDomainEvent(event: string, id: string, state: string): void {
+    const payload = { id, state, at: new Date().toISOString() };
+    for (const listener of this.adminStreamListeners) {
+      try {
+        listener({ event, data: payload });
+      } catch {
+        // ignore listener errors
+      }
+    }
+    void this.getBadges()
+      .then((badges) => {
+        for (const listener of this.adminStreamListeners) {
+          try {
+            listener({ event: 'badges', data: badges });
+          } catch {
+            // ignore
+          }
+        }
+      })
+      .catch(() => undefined);
+  }
   private clients: ClientInfo[] = [
     { id: 'cli_desktop01', name: 'Main Browser (Cloudflare Pages)', created_at: agoIso(4320) },
     { id: 'cli_hubctl02', name: 'hubctl (ThinkPad Ubuntu)', created_at: agoIso(1440) },
@@ -782,6 +812,7 @@ export class SandboxHubClient implements HubClientAdapter {
       created_at: new Date().toISOString(),
     });
     this.pushAudit('owner_01', 'pairing.approve', id, true, normalized);
+    this.emitDomainEvent('pairing', pending?.id ?? id, 'approved');
   }
 
   async listApprovals(params?: ApprovalListParams | Cursor) {
@@ -812,6 +843,7 @@ export class SandboxHubClient implements HubClientAdapter {
     );
     this.pushActivity('approval', 'owner_01', id, `承認${decision === 'allow' ? '許可' : '拒否'}: ${id}`, 'approval', id, decision === 'deny', decision === 'deny' ? 'approval_denied' : '');
     this.pushAudit('owner_01', `approval.${decision}`, id, decision === 'allow', reason || (validForSec ? `valid_for=${validForSec}s` : 'once'));
+    this.emitDomainEvent('approval', id, decision === 'allow' ? 'allowed' : 'denied');
   }
 
   async getOAuthRequest(id: string): Promise<OAuthRequestDetail> {
@@ -853,12 +885,14 @@ export class SandboxHubClient implements HubClientAdapter {
     };
     this.stops.unshift(entry);
     this.pushAudit('owner_01', 'stop.add', `${params.scope}:${params.target || '*'}`, true, params.reason || '');
+    this.emitDomainEvent('stop', entry.id, 'created');
     return entry;
   }
 
   async deleteStop(id: string) {
     this.stops = this.stops.filter((s) => s.id !== id);
     this.pushAudit('owner_01', 'stop.delete', id, true, '');
+    this.emitDomainEvent('stop', id, 'deleted');
   }
 
   async listDevices() {
@@ -889,6 +923,7 @@ export class SandboxHubClient implements HubClientAdapter {
     };
     this.devices = this.devices.map((d) => (d.id === deviceId ? { ...d, sign } : d));
     this.pushAudit('owner_01', 'device.sign', deviceId, true, `state=${params.state}`);
+    this.emitDomainEvent('sign', deviceId, params.state);
     return sign;
   }
 
@@ -1201,6 +1236,7 @@ export class SandboxHubClient implements HubClientAdapter {
   async deleteSharedFile(fileId: string) {
     this.sharedFiles = this.sharedFiles.filter((f) => f.id !== fileId);
     this.pushAudit('owner_01', 'file.delete', fileId, true, '');
+    this.emitDomainEvent('file', fileId, 'deleted');
     return {};
   }
 
@@ -1236,6 +1272,7 @@ export class SandboxHubClient implements HubClientAdapter {
     this.sharedFiles.unshift(item);
     this.pendingUploads.delete(uploadId);
     this.pushAudit('owner_01', 'file.upload', item.id, true, item.name);
+    this.emitDomainEvent('file', item.id, 'completed');
     return item;
   }
 
@@ -1290,6 +1327,7 @@ export class SandboxHubClient implements HubClientAdapter {
     this.calls.unshift(item);
     this.pushAudit('owner_01', 'call.create', item.id, true, targetId);
     this.pushActivity('call', 'owner_01', targetId, `呼び出し(${item.kind}/${item.urgency}): ${item.detail_ref ?? ''}`, 'call', item.id);
+    this.emitDomainEvent('call', item.id, 'pending');
     return { id: item.id, call_id: item.id, urgency: item.urgency, expires_at: item.expires_at! };
   }
 
@@ -1330,6 +1368,7 @@ export class SandboxHubClient implements HubClientAdapter {
       return { ...c, updated_at: now };
     });
     this.pushAudit('owner_01', `call.${action}`, id, true, '');
+    if (nextState) this.emitDomainEvent('call', id, nextState);
     const out: Record<string, unknown> = { id };
     if (nextState) out.state = nextState;
     if (claimId) out.claim_id = claimId;
@@ -1388,6 +1427,7 @@ export class SandboxHubClient implements HubClientAdapter {
     });
     this.pushAudit('owner_01', 'mail.send', id, true, `to=${params.to.join(',')}`);
     this.pushActivity('mail', 'owner_01', params.to[0] || '', params.subject || '通知付きメール', 'mail', id);
+    this.emitDomainEvent('mail', id, 'sent');
 
     const nTo = params.notify_to ?? true;
     const nCC = params.notify_cc ?? false;
@@ -1467,6 +1507,7 @@ export class SandboxHubClient implements HubClientAdapter {
     this.ownAiTasks.unshift(item);
     this.adminAiTasksList.unshift({ id: task_id, requester_id: 'owner_01', state: 'succeeded', model, created_at: item.created_at! });
     this.pushAudit('owner_01', 'ai.invoke', task_id, true, `model=${model} think=${thinking} purpose=${params.purpose || ''}`);
+    this.emitDomainEvent('ai_task', task_id, 'succeeded');
     return { task_id, model };
   }
 
@@ -1510,17 +1551,20 @@ export class SandboxHubClient implements HubClientAdapter {
     const p: Principal = { id: randomId(params.kind === 'ai' ? 'ai' : 'dev'), name: params.name, kind: params.kind, disabled: false };
     this.principals.push(p);
     this.pushAudit('owner_01', 'principal.create', p.id, true, params.kind);
+    this.emitDomainEvent('principal', p.id, 'created');
     return p;
   }
 
   async setPrincipalDisabled(id: string, disabled: boolean) {
     this.principals = this.principals.map((p) => (p.id === id ? { ...p, disabled } : p));
     this.pushAudit('owner_01', 'principal.disable', id, true, String(disabled));
+    this.emitDomainEvent('principal', id, disabled ? 'disabled' : 'enabled');
   }
 
   async renamePrincipal(id: string, name: string): Promise<void> {
     this.principals = this.principals.map((p) => (p.id === id ? { ...p, name } : p));
     this.pushAudit('owner_01', 'principal.rename', id, true, '');
+    this.emitDomainEvent('principal', id, 'updated');
   }
 
   async rotateBoardId(principalId: string, params?: BoardRotateParams): Promise<BoardRotateResult> {
@@ -1580,6 +1624,7 @@ export class SandboxHubClient implements HubClientAdapter {
       a.state === 'pending' && (a.requester_id === id || a.device_id === id) ? { ...a, state: 'denied' } : a,
     );
     this.pushAudit('owner_01', 'principal.delete', id, true, `${target.kind} ${target.name}`);
+    this.emitDomainEvent('principal', id, 'deleted');
   }
 
   async issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult> {
@@ -1611,6 +1656,7 @@ export class SandboxHubClient implements HubClientAdapter {
     const nextVer = entry.version + 1;
     this.grantsByPrincipal.set(principalId, { version: nextVer, grants: [...grants] });
     this.pushAudit('owner_01', 'grants.replace', principalId, true, `count=${grants.length}`);
+    this.emitDomainEvent('principal', principalId, 'grants_updated');
     return { etag: `"${nextVer}"`, etagFromHeader: true, grants: [...grants] };
   }
 
@@ -1629,6 +1675,7 @@ export class SandboxHubClient implements HubClientAdapter {
       this.settings[k] = { ...this.settings[k], value: v };
     }
     this.pushAudit('owner_01', 'settings.update', Object.keys(patch).join(','), true, JSON.stringify(patch));
+    this.emitDomainEvent('settings', 'settings', 'updated');
     return this.getSettings();
   }
 
@@ -1756,6 +1803,7 @@ export class SandboxHubClient implements HubClientAdapter {
   async revokeSession(id: string): Promise<void> {
     this.sessions = this.sessions.map((s) => (s.id === id ? { ...s, revoked: true, revoked_at: new Date().toISOString() } : s));
     this.pushAudit('owner_01', 'admin.sessions.delete', id, true, '');
+    this.emitDomainEvent('session', id, 'revoked');
   }
 
   async listOAuthRequests(): Promise<OAuthRequestItem[]> {
@@ -1787,6 +1835,7 @@ export class SandboxHubClient implements HubClientAdapter {
   async adminDeleteSign(deviceId: string): Promise<void> {
     this.devices = this.devices.map((d) => (d.id === deviceId ? { ...d, sign: { state: 'free', set_by: 'owner_01' } } : d));
     this.pushAudit('owner_01', 'admin.signs.delete', deviceId, true, '');
+    this.emitDomainEvent('sign', deviceId, 'cleared');
   }
 
   async listAdminJobs(params?: JobListParams | Cursor): Promise<AdminJobItem[]> {
@@ -1894,6 +1943,7 @@ export class SandboxHubClient implements HubClientAdapter {
     this.sharedFiles.unshift({ seq: ++this.seq, id, owner_id: 'owner_01', name: params.name, size, sha256, created_at: now });
     this.fileVersions.set(id, [{ id, owner_id: 'owner_01', name: params.name, size, sha256, created_at: now, logical_id: id, version: 1, is_latest: true }]);
     this.pushAudit('owner_01', `file.text.${params.mode || 'overwrite'}`, id, true, params.name);
+    this.emitDomainEvent('file', id, 'updated');
     return { id, name: params.name, size, sha256, logical_id: id, version: 1, is_latest: true, created_at: now };
   }
 
@@ -1915,6 +1965,7 @@ export class SandboxHubClient implements HubClientAdapter {
     ]);
     this.sharedFiles = this.sharedFiles.map((f) => (f.id === fileId ? { ...f, size, sha256, created_at: now } : f));
     this.pushAudit('owner_01', `file.text.${params.mode || 'overwrite'}`, newId, true, name);
+    this.emitDomainEvent('file', newId, 'updated');
     return { id: newId, name, size, sha256, logical_id: fileId, version: nextVer, is_latest: true, created_at: now };
   }
 
@@ -1975,6 +2026,7 @@ export class SandboxHubClient implements HubClientAdapter {
   async adminCancelCall(id: string): Promise<void> {
     this.calls = this.calls.map((c) => (c.id === id ? { ...c, state: 'cancelled', updated_at: new Date().toISOString() } : c));
     this.pushAudit('owner_01', 'admin.calls.cancel', id, true, '');
+    this.emitDomainEvent('call', id, 'cancelled');
   }
 
   async listAdminMail(params?: MailListParams | Cursor): Promise<PaginatedResponse<AdminMailItem>> {
@@ -2120,6 +2172,7 @@ export class SandboxHubClient implements HubClientAdapter {
     this.boardPosts.set(id, [{ seq: 1, id: postId, author_id: 'owner_01', body: params.body, created_at: now }]);
     this.pushAudit('owner_01', 'board.thread.create', id, true, params.title);
     this.pushActivity('board', 'owner_01', '', `掲示板スレッド作成: ${params.title.slice(0, 80)}`, 'board_thread', id);
+    this.emitDomainEvent('board', id, 'created');
     const calls = await this.notifyBoardTargets(params.notify_targets, params.urgency, `board:${id}/${postId}`);
     return { id, post_id: postId, calls };
   }
@@ -2152,6 +2205,7 @@ export class SandboxHubClient implements HubClientAdapter {
     );
     this.pushAudit('owner_01', 'board.post.create', postId, true, threadId);
     this.pushActivity('board', 'owner_01', '', `掲示板返信: ${params.body.slice(0, 80)}`, 'board_post', postId);
+    this.emitDomainEvent('board', threadId, 'posted');
     const calls = await this.notifyBoardTargets(params.notify_targets, params.urgency, `board:${threadId}/${postId}`);
     return { id: postId, thread_id: threadId, calls };
   }
@@ -2167,6 +2221,7 @@ export class SandboxHubClient implements HubClientAdapter {
       return { ...t, ...result };
     });
     this.pushAudit('owner_01', 'admin.board.update', id, true, '');
+    this.emitDomainEvent('board', id, 'updated');
     return result;
   }
 
@@ -2174,6 +2229,7 @@ export class SandboxHubClient implements HubClientAdapter {
     this.boardThreads = this.boardThreads.filter((t) => t.id !== id);
     this.boardPosts.delete(id);
     this.pushAudit('owner_01', 'admin.board.delete', id, true, '');
+    this.emitDomainEvent('board', id, 'deleted');
   }
 
   async listAiModels(): Promise<AiModelsResponse> {
@@ -2201,6 +2257,7 @@ export class SandboxHubClient implements HubClientAdapter {
   async adminCancelAiTask(taskId: string): Promise<void> {
     this.adminAiTasksList = this.adminAiTasksList.map((t) => (t.id === taskId ? { ...t, state: 'cancelled' } : t));
     this.pushAudit('owner_01', 'admin.ai.tasks.cancel', taskId, true, '');
+    this.emitDomainEvent('ai_task', taskId, 'cancelled');
   }
 
   async setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void> {
@@ -2320,16 +2377,22 @@ export class SandboxHubClient implements HubClientAdapter {
 
   async streamAdminEvents(params: AdminEventStreamParams): Promise<void> {
     params.onConnected?.();
-    const badges = await this.getBadges();
-    if (!params.signal.aborted) params.onAnyEvent?.({ event: 'badges', data: badges });
-    await new Promise<void>((resolve) => {
-      if (params.signal.aborted) {
-        resolve();
-        return;
-      }
-      const onAbort = () => resolve();
-      params.signal.addEventListener('abort', onAbort, { once: true });
-    });
+    const listener = (ev: AdminStreamEvent) => params.onAnyEvent?.(ev);
+    this.adminStreamListeners.add(listener);
+    try {
+      const badges = await this.getBadges();
+      if (!params.signal.aborted) params.onAnyEvent?.({ event: 'badges', data: badges });
+      await new Promise<void>((resolve) => {
+        if (params.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => resolve();
+        params.signal.addEventListener('abort', onAbort, { once: true });
+      });
+    } finally {
+      this.adminStreamListeners.delete(listener);
+    }
   }
 
   async getDashboard(): Promise<AdminDashboard> {

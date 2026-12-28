@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useHub } from '../context/HubContext';
+import { useLiveEvents } from '../hooks/useLiveEvents';
 import { formatDateTime, formatRelativeTime, isUnsupportedApiError } from '../lib/rules';
 import { getRouteParam } from '../lib/route';
 import type {
@@ -39,24 +40,24 @@ export function ClientsView() {
   const [busy, setBusy] = useState(false);
 
   // Resource-scoped refreshers so mutations only refresh what changed.
-  const loadClients = async () => setClients(await client!.listClients());
-  const loadPairings = async () => setPendingPairings(await client!.listPendingPairings());
-  const loadSessions = async () => setSessions(await client!.listSessions());
-  const loadOAuthRequests = async () => setOauthRequests(await client!.listOAuthRequests());
-  const loadOAuthClients = async () => setOauthClients(await client!.listOAuthClients());
+  const loadClients = async (opts?: { skipCache?: boolean }) => setClients(await client!.listClients(opts));
+  const loadPairings = async (opts?: { skipCache?: boolean }) => setPendingPairings(await client!.listPendingPairings(opts));
+  const loadSessions = async (opts?: { skipCache?: boolean }) => setSessions(await client!.listSessions(opts));
+  const loadOAuthRequests = async (opts?: { skipCache?: boolean }) => setOauthRequests(await client!.listOAuthRequests(opts));
+  const loadOAuthClients = async (opts?: { skipCache?: boolean }) => setOauthClients(await client!.listOAuthClients(opts));
 
   // stale-while-revalidate: keep previous tables rendered while refreshing.
-  const load = async () => {
+  const load = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (!loadedOnceRef.current) setLoading(true);
     setError(null);
     try {
       const [cliList, pairRes, sesRes, oarRes, oacRes] = await Promise.allSettled([
-        client.listClients(),
-        client.listPendingPairings(),
-        client.listSessions(),
-        client.listOAuthRequests(),
-        client.listOAuthClients(),
+        client.listClients(opts),
+        client.listPendingPairings(opts),
+        client.listSessions(opts),
+        client.listOAuthRequests(opts),
+        client.listOAuthClients(opts),
       ]);
 
       if (cliList.status === 'fulfilled') {
@@ -90,24 +91,37 @@ export function ClientsView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
-  // Live refresh for pairing / oauth requests when badges change (debounced).
-  useEffect(() => {
-    let timer: number | null = null;
-    const unsub = subscribeEvents((ev) => {
-      if (ev.event !== 'badges' && ev.event !== 'audit') return;
-      if (timer !== null) return;
-      timer = window.setTimeout(() => {
-        timer = null;
-        void loadPairings().catch(() => undefined);
-        void loadOAuthRequests().catch(() => undefined);
-      }, 2000);
-    });
-    return () => {
-      unsub();
-      if (timer !== null) window.clearTimeout(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subscribeEvents, client]);
+  // #19: live refresh for pairing / session / principal events (partial, skipCache).
+  // `badges` / `audit` remain as a fallback for older Hubs without typed events.
+  useLiveEvents({
+    events: ['pairing', 'principal', 'session', 'badges', 'audit'],
+    debounceMs: 400,
+    reload: (reason, ev) => {
+      if (!client) return;
+      if (reason === 'event' && ev) {
+        if (ev.event === 'pairing') {
+          void loadPairings({ skipCache: true }).catch(() => undefined);
+          void loadClients({ skipCache: true }).catch(() => undefined);
+          return;
+        }
+        if (ev.event === 'session') {
+          void loadSessions({ skipCache: true }).catch(() => undefined);
+          return;
+        }
+        if (ev.event === 'principal') {
+          void loadClients({ skipCache: true }).catch(() => undefined);
+          void loadPairings({ skipCache: true }).catch(() => undefined);
+          return;
+        }
+        // badges / audit (legacy fallback)
+        void loadPairings({ skipCache: true }).catch(() => undefined);
+        void loadOAuthRequests({ skipCache: true }).catch(() => undefined);
+        return;
+      }
+      // reconnect / visibility catch-up: refetch all clients resources (skipCache).
+      void load({ skipCache: true });
+    },
+  });
 
   // Deep link: ?client=<id>
   useEffect(() => {
@@ -128,7 +142,10 @@ export function ClientsView() {
       await client.approvePairing(normalized);
       if (rawCode === pairCode) setPairCode('');
       pushToast({ tone: 'success', title: `ペアリング (${normalized}) を承認しました` });
-      await Promise.all([loadPairings().catch(() => undefined), loadClients().catch(() => undefined)]);
+      await Promise.all([
+        loadPairings({ skipCache: true }).catch(() => undefined),
+        loadClients({ skipCache: true }).catch(() => undefined),
+      ]);
       void refreshDirectory();
     } catch (err) {
       handleError(err);
@@ -146,7 +163,7 @@ export function ClientsView() {
       setRevokeTarget(null);
       setClients((prev) => prev.filter((c) => c.id !== removedId));
       pushToast({ tone: 'info', title: 'クライアントを失効させました' });
-      await loadClients().catch(() => undefined);
+      await loadClients({ skipCache: true }).catch(() => undefined);
     } catch (err) {
       handleError(err);
     } finally {
@@ -163,7 +180,7 @@ export function ClientsView() {
       setRevokeSessionTarget(null);
       setSessions((prev) => prev.filter((s) => s.id !== removedId));
       pushToast({ tone: 'info', title: 'セッションを強制終了しました' });
-      await loadSessions().catch(() => undefined);
+      await loadSessions({ skipCache: true }).catch(() => undefined);
     } catch (err) {
       handleError(err);
     } finally {
@@ -180,7 +197,7 @@ export function ClientsView() {
       setDeleteOAuthTarget(null);
       setOauthClients((prev) => prev.filter((c) => c.id !== removedId));
       pushToast({ tone: 'info', title: 'OAuth クライアントを削除しました' });
-      await loadOAuthClients().catch(() => undefined);
+      await loadOAuthClients({ skipCache: true }).catch(() => undefined);
     } catch (err) {
       handleError(err);
     } finally {
@@ -201,7 +218,7 @@ export function ClientsView() {
         title="クライアント・承認管理"
         description="hubctl approve と同様に新しいブラウザ・端末のペアリングを Web から承認し、登録クライアント・セッション・OAuth 連携を一括管理します。"
         actions={
-          <Button variant="secondary" onClick={() => void load()} disabled={loading}>
+          <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             更新
           </Button>
@@ -239,7 +256,7 @@ export function ClientsView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void load({ skipCache: true })} />
         </div>
       )}
 

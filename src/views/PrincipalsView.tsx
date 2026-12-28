@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveEvents } from '../hooks/useLiveEvents';
+import { parseDomainSsePayload } from '../lib/sse';
 import { AlertTriangle, Monitor, Plus, RefreshCw, RotateCw, Save, Trash2 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
@@ -104,14 +106,14 @@ export function PrincipalsView() {
   const [simDevice, setSimDevice] = useState('');
   const [simPath, setSimPath] = useState('C:/workspace/report.txt');
 
-  const loadPrincipals = async () => {
+  const loadPrincipals = async (opts?: { skipCache?: boolean }) => {
     if (!client) return;
     if (principals.length === 0) setLoading(true);
     setError(null);
     try {
-      const list = await client.listPrincipals();
+      const list = await client.listPrincipals(opts);
       setPrincipals(list);
-      void refreshDirectory();
+      if (!opts?.skipCache) void refreshDirectory();
       const requested = getRouteParam(route.search, 'principal');
       if (list.length > 0) {
         setSelectedId((prev) => {
@@ -144,10 +146,10 @@ export function PrincipalsView() {
     }
   };
 
-  const loadPrincipalTokens = async (principalId: string) => {
+  const loadPrincipalTokens = async (principalId: string, opts?: { skipCache?: boolean }) => {
     if (!client || !principalId) return;
     try {
-      const list = await client.listPrincipalTokens(principalId);
+      const list = await client.listPrincipalTokens(principalId, opts);
       setPrincipalTokens(list);
     } catch {
       setPrincipalTokens([]);
@@ -156,7 +158,54 @@ export function PrincipalsView() {
 
   useEffect(() => {
     void loadPrincipals();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // #19: partial refresh on `principal` events (single-item fetch / targeted reloads).
+  useLiveEvents({
+    events: ['principal', 'session'],
+    debounceMs: 400,
+    reload: (reason, ev) => {
+      if (!client) return;
+      if (reason === 'event' && ev) {
+        if (ev.event === 'session') {
+          if (detailTab === 'tokens' && selectedId) void loadPrincipalTokens(selectedId, { skipCache: true });
+          return;
+        }
+        const payload = parseDomainSsePayload(ev.data);
+        if (payload?.id) {
+          const id = payload.id;
+          if (payload.state === 'created' || payload.state === 'deleted' || !principals.some((p) => p.id === id)) {
+            void loadPrincipals({ skipCache: true });
+            return;
+          }
+          if (payload.state === 'disabled' || payload.state === 'enabled') {
+            void client
+              .getAdminPrincipal(id, { skipCache: true })
+              .then((updated) => setPrincipals((prev) => prev.map((p) => (p.id === id ? { ...p, ...updated } : p))))
+              .catch(() => void loadPrincipals({ skipCache: true }));
+            return;
+          }
+          if (id === selectedId) {
+            if (payload.state === 'grants_updated') void loadGrants(id);
+            if (detailTab === 'tokens' && (payload.state === 'token_created' || payload.state === 'token_revoked')) {
+              void loadPrincipalTokens(id, { skipCache: true });
+            }
+            if (payload.state === 'updated' || payload.state === 'capabilities_updated' || payload.state === 'board_rotated') {
+              void loadPrincipals({ skipCache: true });
+            }
+          }
+          return;
+        }
+      }
+      // reconnect / visibility catch-up: latest principals list + selected grants/tokens.
+      void loadPrincipals({ skipCache: true });
+      if (selectedId) {
+        void loadGrants(selectedId);
+        if (detailTab === 'tokens') void loadPrincipalTokens(selectedId, { skipCache: true });
+      }
+    },
+  });
 
   useEffect(() => {
     const target = principals.find((p) => p.id === selectedId);
@@ -221,8 +270,10 @@ export function PrincipalsView() {
       const created = await client.addPrincipal({ name: newName.trim(), kind: newKind });
       setNewName('');
       pushToast({ tone: 'success', title: '主体を作成しました', detail: created.id });
-      await loadPrincipals();
+      // #4: resource-scoped update — append the created principal instead of a full reload.
+      setPrincipals((prev) => (prev.some((p) => p.id === created.id) ? prev : [...prev, created]));
       setSelectedId(created.id);
+      void refreshDirectory();
     } catch (err) {
       handleError(err);
     }
@@ -233,7 +284,13 @@ export function PrincipalsView() {
     try {
       await client.setPrincipalDisabled(p.id, !p.disabled);
       pushToast({ tone: 'info', title: !p.disabled ? '主体を無効化しました' : '主体を有効化しました' });
-      await loadPrincipals();
+      // #4: update only this principal (single-item GET), falling back to local state on older Hubs.
+      try {
+        const updated = await client.getAdminPrincipal(p.id, { skipCache: true });
+        setPrincipals((prev) => prev.map((x) => (x.id === p.id ? { ...x, ...updated } : x)));
+      } catch {
+        setPrincipals((prev) => prev.map((x) => (x.id === p.id ? { ...x, disabled: !p.disabled } : x)));
+      }
     } catch (err) {
       handleError(err);
     }
@@ -252,7 +309,9 @@ export function PrincipalsView() {
       const removedId = deleteTarget.id;
       setDeleteTarget(null);
       if (selectedId === removedId) setSelectedId('');
-      await loadPrincipals();
+      // #4: drop only the deleted principal locally (no full reload).
+      setPrincipals((prev) => prev.filter((x) => x.id !== removedId));
+      void refreshDirectory();
     } catch (err) {
       handleError(err, '主体の削除に失敗しました');
     } finally {
@@ -331,7 +390,8 @@ export function PrincipalsView() {
     try {
       await client.renamePrincipal(selected.id, renameName.trim());
       pushToast({ tone: 'success', title: '主体名を変更しました', detail: renameName.trim() });
-      await loadPrincipals();
+      // #4: update only the renamed principal in place.
+      setPrincipals((prev) => prev.map((x) => (x.id === selected.id ? { ...x, name: renameName.trim() } : x)));
     } catch (err) {
       handleError(err);
     } finally {
@@ -485,7 +545,7 @@ export function PrincipalsView() {
         title="主体・トークン・権限"
         description="Admin・AI・PC を種別ごとに整理して管理します。PC の画面操作・コマンド・ファイル操作は「PC・画面操作」へ統一しています。"
         actions={
-          <Button variant="secondary" onClick={() => void loadPrincipals()} disabled={loading}>
+          <Button variant="secondary" onClick={() => void loadPrincipals({ skipCache: true })} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             更新
           </Button>
@@ -494,7 +554,7 @@ export function PrincipalsView() {
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void loadPrincipals()} />
+          <ErrorNotice title="読み込み失敗" detail={error} onRetry={() => void loadPrincipals({ skipCache: true })} />
         </div>
       )}
 
