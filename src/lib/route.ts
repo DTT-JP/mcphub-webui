@@ -15,6 +15,20 @@ export function getRouteParam(search: string, key: string): string {
   return parseRouteSearch(search).get(key) ?? '';
 }
 
+/**
+ * Resolves the capture target (window id / "screen") to select when a device
+ * becomes the active selection. A deep link such as
+ * `/devices?device=<id>&window=<wid>` keeps its requested window as long as the
+ * URL still points at the same device; otherwise it falls back (default: "screen").
+ */
+export function resolveDeepLinkedWindow(search: string, deviceId: string, fallback = 'screen'): string {
+  const qs = parseRouteSearch(search);
+  const linkedDevice = qs.get('device') ?? '';
+  const linkedWindow = qs.get('window') ?? '';
+  if (deviceId && linkedWindow && linkedDevice === deviceId) return linkedWindow;
+  return fallback;
+}
+
 /** Builds `path?a=1&b=2` omitting empty/undefined/null params. */
 export function buildRouteUrl(path: string, params?: RouteParams): string {
   const qs = new URLSearchParams();

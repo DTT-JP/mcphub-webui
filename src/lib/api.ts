@@ -461,7 +461,9 @@ export class McpHubApiClient implements HubClientAdapter {
   private readonly maxConcurrent: number;
   private readonly retryBaseMs: number;
   private readonly maxTries: number;
-  private readonly getCache = new Map<string, { at: number; data: unknown }>();
+  private readonly getCache = new Map<string, { at: number; data: unknown; headers: Headers }>();
+  private readonly getInflight = new Map<string, Promise<{ data: unknown; headers: Headers }>>();
+  private cacheGeneration = 0;
   private readonly inflight = new Map<string, Promise<unknown>>();
   private activeCount = 0;
   private readonly waitQueue: Array<() => void> = [];
@@ -704,16 +706,18 @@ export class McpHubApiClient implements HubClientAdapter {
     if (useCache) {
       const hit = this.getCache.get(getKey);
       if (hit && Date.now() - hit.at < this.cacheTtlMs) {
-        return { data: hit.data as T, headers: new Headers() };
+        // Preserve the original response headers (e.g. ETag) alongside cached data.
+        return { data: hit.data as T, headers: new Headers(hit.headers) };
       }
-      const pending = this.inflight.get(getKey);
+      const pending = this.getInflight.get(getKey);
       if (pending) {
-        const data = (await pending) as T;
-        return { data, headers: new Headers() };
+        const res = await pending;
+        return { data: res.data as T, headers: new Headers(res.headers) };
       }
     }
 
     const run = async (): Promise<{ data: T; headers: Headers }> => {
+      const generation = this.cacheGeneration;
       let attempt = 1;
       let reauthedOnce = false;
       for (;;) {
@@ -724,10 +728,20 @@ export class McpHubApiClient implements HubClientAdapter {
           const res = await this.withSlot(() =>
             this.signedExecOnce(upperMethod, uriWithQuery, rawBody, needUser, opts?.headers, contentType),
           );
-          if (useCache) this.getCache.set(getKey, { at: Date.now(), data: res.data });
-          if (upperMethod !== 'GET') this.getCache.clear();
-          return { data: res.data as T, headers: res.headers };
+          if (useCache && generation === this.cacheGeneration) {
+            this.getCache.set(getKey, { at: Date.now(), data: res.data, headers: new Headers(res.headers) });
+          }
+          if (upperMethod !== 'GET') {
+            this.cacheGeneration += 1;
+            this.getCache.clear();
+          }
+          return { data: res.data as T, headers: new Headers(res.headers) };
         } catch (err) {
+          // A failed mutation (e.g. 412 precondition_failed) also makes cached GETs stale.
+          if (upperMethod !== 'GET') {
+            this.cacheGeneration += 1;
+            this.getCache.clear();
+          }
           if (
             err instanceof HubApiError &&
             err.payload.code === 'reauth_required' &&
@@ -750,15 +764,15 @@ export class McpHubApiClient implements HubClientAdapter {
     };
 
     if (useCache) {
-      let tracked: Promise<unknown>;
+      let tracked: Promise<{ data: unknown; headers: Headers }>;
       tracked = run()
-        .then((r) => r.data)
+        .then((r) => ({ data: r.data as unknown, headers: new Headers(r.headers) }))
         .finally(() => {
-          if (this.inflight.get(getKey) === tracked) this.inflight.delete(getKey);
+          if (this.getInflight.get(getKey) === tracked) this.getInflight.delete(getKey);
         });
-      this.inflight.set(getKey, tracked);
-      const data = (await tracked) as T;
-      return { data, headers: new Headers() };
+      this.getInflight.set(getKey, tracked);
+      const res = await tracked;
+      return { data: res.data as T, headers: new Headers(res.headers) };
     }
     return run();
   }
@@ -1164,6 +1178,8 @@ export class McpHubApiClient implements HubClientAdapter {
     const { data, headers } = await this.request<unknown>(
       'GET',
       `/api/v1/devices/${encodeURIComponent(deviceId)}/files${q}`,
+      // ETag/sha256 is sent back as If-Match on save, so always read fresh content.
+      { skipCache: true },
     );
     if (data && typeof data === 'object' && !Array.isArray(data)) {
       const obj = data as Record<string, unknown>;
@@ -1479,6 +1495,9 @@ export class McpHubApiClient implements HubClientAdapter {
     const { data, headers } = await this.request<Grant[]>(
       'GET',
       `/api/admin/principals/${encodeURIComponent(principalId)}/grants`,
+      // Grants use optimistic locking via ETag/If-Match; always read the server's
+      // current ETag (a 412 recovery must not be served a stale cached version).
+      { skipCache: true },
     );
     const headerEtag = normalizeGrantsEtag(headers.get('ETag') ?? headers.get('etag'));
     if (headerEtag) {

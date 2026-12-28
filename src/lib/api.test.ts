@@ -228,6 +228,122 @@ test('404 from a v0.2.1-only endpoint is classified as unsupported (no retry); 4
   assert.equal(dashboardCalls, 1, '404 must not be retried');
 });
 
+test('GET cache and in-flight dedupe preserve response headers (ETag)', async (t) => {
+  let whoamiCalls = 0;
+  const mock = installMockFetch((url) => {
+    if (url.endsWith('/api/v1/auth/challenge')) return jsonResponse({ challenge: 'c_hdr' });
+    if (url.endsWith('/api/v1/whoami')) {
+      whoamiCalls += 1;
+      return new Response(JSON.stringify({ id: 'p1', name: 'me', kind: 'admin', disabled: false }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', ETag: '"7"' },
+      });
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 2000 });
+  const raw = client as unknown as {
+    request: (method: string, uri: string) => Promise<{ data: unknown; headers: Headers }>;
+  };
+  const [a, b] = await Promise.all([raw.request('GET', '/api/v1/whoami'), raw.request('GET', '/api/v1/whoami')]);
+  assert.equal(a.headers.get('ETag'), '"7"', 'in-flight waiter keeps the original response headers');
+  assert.equal(b.headers.get('ETag'), '"7"');
+  const cached = await raw.request('GET', '/api/v1/whoami');
+  assert.equal(cached.headers.get('ETag'), '"7"', 'TTL cache hit keeps the original response headers');
+  assert.equal(whoamiCalls, 1, 'concurrent + cached callers share one network response');
+  // Mutating returned headers must not corrupt the cached copy.
+  a.headers.set('ETag', '"tampered"');
+  const again = await raw.request('GET', '/api/v1/whoami');
+  assert.equal(again.headers.get('ETag'), '"7"');
+});
+
+test('getGrants always reads a fresh ETag from the server (no stale cache on 412 recovery)', async (t) => {
+  let serverEtag = '"3"';
+  let grantGets = 0;
+  const putIfMatch: string[] = [];
+  const mock = installMockFetch((url, init) => {
+    if (url.endsWith('/api/v1/auth/challenge')) return jsonResponse({ challenge: 'c_grants' });
+    if (url.endsWith('/api/admin/principals/p1/grants')) {
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (method === 'GET') {
+        grantGets += 1;
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', ETag: serverEtag },
+        });
+      }
+      if (method === 'PUT') {
+        const h = (init.headers ?? {}) as Record<string, string>;
+        putIfMatch.push(h['If-Match'] ?? '');
+        if (h['If-Match'] !== serverEtag) {
+          return jsonResponse({ code: 'precondition_failed', message: 'etag mismatch' }, 412);
+        }
+        serverEtag = '"5"';
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', ETag: serverEtag },
+        });
+      }
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 2000 });
+  const first = await client.getGrants('p1');
+  assert.equal(first.etag, '"3"');
+  assert.equal(first.etagFromHeader, true);
+  // Even inside the GET-cache TTL, a second load must hit the server again.
+  const second = await client.getGrants('p1');
+  assert.equal(second.etag, '"3"');
+  assert.equal(grantGets, 2);
+
+  // Another admin bumps the version on the server -> our save conflicts (412).
+  serverEtag = '"4"';
+  await assert.rejects(
+    () => client.putGrants('p1', [], second.etag),
+    (err: unknown) => err instanceof HubApiError && err.payload.status === 412,
+  );
+  assert.equal(putIfMatch[0], '"3"');
+  // 412 recovery must see the server's new ETag, not the stale cached one.
+  const latest = await client.getGrants('p1');
+  assert.equal(latest.etag, '"4"');
+  assert.equal(latest.etagFromHeader, true);
+  const saved = await client.putGrants('p1', [], latest.etag);
+  assert.equal(saved.etag, '"5"');
+  assert.equal(putIfMatch[1], '"4"');
+});
+
+test('readDeviceFile bypasses the GET cache so content and sha256 stay fresh', async (t) => {
+  let version = 1;
+  const fileCalls: string[] = [];
+  const mock = installMockFetch((url) => {
+    if (url.endsWith('/api/v1/auth/challenge')) return jsonResponse({ challenge: 'c_file' });
+    if (url.includes('/api/v1/devices/dev1/files')) {
+      fileCalls.push(url);
+      const text = `v${version}`;
+      return jsonResponse({
+        type: 'file',
+        data_base64: Buffer.from(text, 'utf8').toString('base64'),
+        sha256: 'a'.repeat(64),
+        size: text.length,
+      });
+    }
+    return jsonResponse({}, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 2000 });
+  const f1 = await client.readDeviceFile('dev1', 'C:/note.txt');
+  assert.equal(f1.content, 'v1');
+  version = 2;
+  const f2 = await client.readDeviceFile('dev1', 'C:/note.txt');
+  assert.equal(f2.content, 'v2');
+  assert.equal(fileCalls.length, 2, 'each open re-reads from the device');
+});
+
 test('concurrency limiter caps parallel signed requests', async (t) => {
   let active = 0;
   let maxActive = 0;

@@ -8,6 +8,7 @@ import {
   parseDetailRef,
   refRoute,
   refTypeLabel,
+  resolveDeepLinkedWindow,
   withRouteParams,
 } from './route';
 
@@ -73,4 +74,15 @@ test('parseDetailRef parses legacy `type:id` detail references', () => {
   assert.equal(parseDetailRef('just_an_opaque_id'), null);
   assert.equal(parseDetailRef(''), null);
   assert.equal(parseDetailRef(null), null);
+});
+
+test('resolveDeepLinkedWindow keeps ?window=<wid> only when the URL targets the selected device', () => {
+  assert.equal(resolveDeepLinkedWindow('?device=pc_1&window=hwnd_42', 'pc_1'), 'hwnd_42');
+  assert.equal(resolveDeepLinkedWindow('device=pc_1&window=screen:all', 'pc_1'), 'screen:all');
+  assert.equal(resolveDeepLinkedWindow('?device=pc_1&window=hwnd_42', 'pc_2'), 'screen');
+  assert.equal(resolveDeepLinkedWindow('?device=pc_1', 'pc_1'), 'screen');
+  assert.equal(resolveDeepLinkedWindow('?window=hwnd_42', 'pc_1'), 'screen');
+  assert.equal(resolveDeepLinkedWindow('', 'pc_1'), 'screen');
+  assert.equal(resolveDeepLinkedWindow('?device=pc_1&window=hwnd_42', 'pc_1', 'fallback'), 'hwnd_42');
+  assert.equal(resolveDeepLinkedWindow('?device=other&window=hwnd_42', 'pc_1', 'fallback'), 'fallback');
 });

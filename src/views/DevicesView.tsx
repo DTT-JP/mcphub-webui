@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -30,7 +30,7 @@ import {
   parseCapabilitiesInput,
   validateWindowTextInput,
 } from '../lib/rules';
-import { getRouteParam, withRouteParams } from '../lib/route';
+import { getRouteParam, resolveDeepLinkedWindow, withRouteParams } from '../lib/route';
 import {
   ALL_PERMISSIONS,
   DEVICE_DISPLAY_OPTIONS,
@@ -200,6 +200,20 @@ export function DevicesView() {
   const [liveLastUpdated, setLiveLastUpdated] = useState<number | null>(null);
   const [liveErrorCount, setLiveErrorCount] = useState(0);
   const liveConsecutiveErrorsRef = useRef(0);
+
+  // Clears the last live frame and releases its Blob URL (if any).
+  const clearLiveFrame = useCallback(() => {
+    const last = liveFrameRef.current?.url;
+    if (last && last.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(last);
+      } catch {
+        // ignore
+      }
+    }
+    liveFrameRef.current = null;
+    setLiveFrame(null);
+  }, []);
 
   // ---- Lazy loaded shared files (only when the file-pull picker opens) ----
   const [sharedFilesLoaded, setSharedFilesLoaded] = useState(false);
@@ -425,7 +439,10 @@ export function DevicesView() {
     let cancelled = false;
     setCapture(null);
     setWindows([]);
-    setSelectedWindowId('screen');
+    // Keep `?window=<wid>` from a deep link when it targets the selected device.
+    // Otherwise this reset would replace it with "screen" right after the device
+    // list loads (and the URL-sync effects would then overwrite the deep link).
+    setSelectedWindowId(resolveDeepLinkedWindow(route.search, selectedId));
     setLastClickCoord(null);
     setElements([]);
     setBatchActions([]);
@@ -609,6 +626,18 @@ export function DevicesView() {
     });
   }, [subscribeEvents, client]);
 
+  // Clear the displayed capture / live frame whenever the capture target changes so the
+  // previous device/window's screenshot never stays visible (e.g. while the new target is
+  // offline or its live frames keep failing).
+  useEffect(() => {
+    clearLiveFrame();
+    setCapture(null);
+    setLastClickCoord(null);
+    setLiveFps(0);
+    setLiveLatencyMs(0);
+    setLiveLastUpdated(null);
+  }, [selectedId, selectedWindowId, clearLiveFrame]);
+
   // ---- Live screen monitoring (double-buffered, single-flight, auto-pause when hidden) ----
   useEffect(() => {
     if (!client || !selectedId || !selectedWindowId || liveIntervalMs === 0) return;
@@ -745,21 +774,12 @@ export function DevicesView() {
   useEffect(() => {
     if (liveIntervalMs !== 0) return;
     liveSessionRef.current += 1;
-    const last = liveFrameRef.current?.url;
-    if (last && last.startsWith('blob:')) {
-      try {
-        URL.revokeObjectURL(last);
-      } catch {
-        // ignore
-      }
-    }
-    liveFrameRef.current = null;
-    setLiveFrame(null);
+    clearLiveFrame();
     setLivePaused(false);
     setLiveFps(0);
     setLiveLatencyMs(0);
     setLiveLastUpdated(null);
-  }, [liveIntervalMs]);
+  }, [liveIntervalMs, clearLiveFrame]);
 
   useEffect(() => {
     return () => {
@@ -1315,6 +1335,9 @@ export function DevicesView() {
   };
 
   const signWarning = currentSign?.warning || selectedDevice?.warning;
+  // Never render a frame that belongs to a different capture target than the current one.
+  const shownLiveFrame = liveFrame && liveFrame.capture.window_id === selectedWindowId ? liveFrame : null;
+  const shownCapture = capture && capture.window_id === selectedWindowId ? capture : null;
 
   return (
     <div>
@@ -1840,23 +1863,23 @@ export function DevicesView() {
                   </p>
                 )}
 
-                {capture || liveFrame ? (
+                {shownCapture || shownLiveFrame ? (
                   <div className="space-y-2">
                     <div className="overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950">
                       <img
-                        src={liveFrame?.url || capture?.image_url || ''}
-                        alt={`撮影対象 ${(liveFrame?.capture ?? capture)?.window_id ?? selectedWindowId} のスクリーンショット`}
+                        src={shownLiveFrame?.url || shownCapture?.image_url || ''}
+                        alt={`撮影対象 ${(shownLiveFrame?.capture ?? shownCapture)?.window_id ?? selectedWindowId} のスクリーンショット`}
                         onClick={(e) => void handleImageClick(e)}
                         className={`w-full h-auto block ${
-                          isScreenTarget((liveFrame?.capture ?? capture)?.window_id ?? selectedWindowId) ? 'cursor-default' : 'cursor-crosshair'
+                          isScreenTarget((shownLiveFrame?.capture ?? shownCapture)?.window_id ?? selectedWindowId) ? 'cursor-default' : 'cursor-crosshair'
                         }`}
                         referrerPolicy="no-referrer"
                       />
                     </div>
-                    {capture && (
+                    {shownCapture && (
                       <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 break-words">
-                        target: {capture.window_id} · capture_id: {capture.capture_id} · {capture.width}×{capture.height} px
-                        {capture.dpi ? ` · ${capture.dpi} DPI` : ''}
+                        target: {shownCapture.window_id} · capture_id: {shownCapture.capture_id} · {shownCapture.width}×{shownCapture.height} px
+                        {shownCapture.dpi ? ` · ${shownCapture.dpi} DPI` : ''}
                         {liveIntervalMs > 0 ? ` · ライブ ${liveFps.toFixed(1)} fps` : ''}
                         {lastClickCoord ? ` · 直前クリック (${lastClickCoord.x}, ${lastClickCoord.y})` : ''}
                       </p>
