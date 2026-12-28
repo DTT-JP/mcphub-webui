@@ -1,5 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowUp, Camera, FolderOpen, Monitor, Play, RefreshCw, ShieldAlert, Square } from 'lucide-react';
+import {
+  ArrowUp,
+  Camera,
+  ClipboardCopy,
+  ClipboardPaste,
+  FolderOpen,
+  ListTree,
+  Monitor,
+  Play,
+  RefreshCw,
+  Save,
+  ShieldAlert,
+  Square,
+} from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { base64ToText } from '../lib/crypto';
 import {
@@ -11,20 +24,27 @@ import {
   isValidWindowsPath,
   normalizeSha256IfMatch,
   parentWindowsPath,
+  parseCapabilitiesInput,
   validateWindowTextInput,
 } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
+  DEVICE_DISPLAY_OPTIONS,
+  DEVICE_OS_OPTIONS,
   type AdminJobItem,
   type AdminSignItem,
+  type DeviceCapabilities,
+  type DeviceDisplay,
   type DeviceFileEntry,
   type DeviceInfo,
+  type DeviceOS,
   type DeviceSign,
   type DeviceTransferItem,
   type JobStatus,
   type ScreenshotResult,
   type SharedFileItem,
   type SignState,
+  type UIElement,
   type WindowInfo,
   type WindowInputMode,
 } from '../types/mcphub';
@@ -49,6 +69,17 @@ function parseKeysInput(raw: string): string[] {
     .split('+')
     .map((part) => part.trim())
     .filter(Boolean);
+}
+
+function flattenUiElements(items: UIElement[], depth = 0): Array<UIElement & { depth: number }> {
+  const out: Array<UIElement & { depth: number }> = [];
+  for (const el of items) {
+    out.push({ ...el, depth });
+    if (el.children && el.children.length > 0) {
+      out.push(...flattenUiElements(el.children, depth + 1));
+    }
+  }
+  return out;
 }
 
 export function DevicesView() {
@@ -89,9 +120,42 @@ export function DevicesView() {
   const [lastClickCoord, setLastClickCoord] = useState<{ x: number; y: number } | null>(null);
   const [busyScreen, setBusyScreen] = useState(false);
 
+  // v0.2.0 clipboard, UI elements, extended input batch & move/resize
+  const [clipboardText, setClipboardText] = useState('');
+  const [clipboardLoading, setClipboardLoading] = useState(false);
+  const [clipboardSaving, setClipboardSaving] = useState(false);
+  const [elements, setElements] = useState<UIElement[]>([]);
+  const [elementsLoading, setElementsLoading] = useState(false);
+  const [coordMode, setCoordMode] = useState<'pixel' | 'normalized'>('pixel');
+  const [draftAction, setDraftAction] = useState<string>('click');
+  const [draftButton, setDraftButton] = useState<'left' | 'right' | 'middle'>('left');
+  const [draftX, setDraftX] = useState('');
+  const [draftY, setDraftY] = useState('');
+  const [draftDx, setDraftDx] = useState('');
+  const [draftDy, setDraftDy] = useState('');
+  const [draftKey, setDraftKey] = useState('');
+  const [draftText, setDraftText] = useState('');
+  const [draftMs, setDraftMs] = useState('200');
+  const [draftScale, setDraftScale] = useState('1.2');
+  const [draftSystemName, setDraftSystemName] = useState('home');
+  const [batchActions, setBatchActions] = useState<Array<Record<string, unknown>>>([]);
+  const [sendingBatch, setSendingBatch] = useState(false);
+  const [moveX, setMoveX] = useState('');
+  const [moveY, setMoveY] = useState('');
+  const [resizeW, setResizeW] = useState('');
+  const [resizeH, setResizeH] = useState('');
+
+  // v0.2.0 device capabilities (os/display/capabilities)
+  const [capabilitiesByDevice, setCapabilitiesByDevice] = useState<Record<string, DeviceCapabilities>>({});
+  const [capOs, setCapOs] = useState<DeviceOS>('');
+  const [capDisplay, setCapDisplay] = useState<DeviceDisplay>('');
+  const [capInput, setCapInput] = useState('');
+  const [savingCaps, setSavingCaps] = useState(false);
+
   // Command runner
   const [command, setCommand] = useState('');
   const [cwd, setCwd] = useState('');
+  const [commandSummary, setCommandSummary] = useState('');
   const [elevated, setElevated] = useState(false);
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [jobOutputText, setJobOutputText] = useState('');
@@ -166,12 +230,20 @@ export function DevicesView() {
     setLoading(true);
     setError(null);
     try {
-      const [list, sf] = await Promise.all([
+      const [list, sf, briefing] = await Promise.all([
         client.listDevices(),
         client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 })),
+        client.getBriefing().catch(() => null),
       ]);
       setDevices(list);
       setSharedFiles(sf.items);
+      if (briefing) {
+        const nextCaps: Record<string, DeviceCapabilities> = {};
+        for (const bd of briefing.devices) {
+          nextCaps[bd.id] = { os: bd.os, display: bd.display, capabilities: bd.capabilities };
+        }
+        setCapabilitiesByDevice(nextCaps);
+      }
       await refreshDirectory();
       if (list.length > 0) {
         const requestedDevice = new URLSearchParams(route.search).get('device');
@@ -202,6 +274,19 @@ export function DevicesView() {
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
   const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
+
+  useEffect(() => {
+    const caps = capabilitiesByDevice[selectedId];
+    if (caps) {
+      setCapOs(caps.os as DeviceOS);
+      setCapDisplay(caps.display as DeviceDisplay);
+      setCapInput(caps.capabilities.join(', '));
+    } else {
+      setCapOs('');
+      setCapDisplay('');
+      setCapInput('');
+    }
+  }, [selectedId, capabilitiesByDevice]);
 
   const hiddenDevices = useMemo(() => {
     const visibleIds = new Set(devices.map((d) => d.id));
@@ -238,6 +323,9 @@ export function DevicesView() {
     setWindows([]);
     setSelectedWindowId('screen');
     setLastClickCoord(null);
+    setElements([]);
+    setBatchActions([]);
+    setClipboardText('');
     void client
       .getSign(selectedId)
       .then((sign) => {
@@ -439,6 +527,290 @@ export function DevicesView() {
     }
   };
 
+  const handleMoveWindow = async () => {
+    if (!client || !selectedId || !selectedWindowId || isScreenCaptureTarget) return;
+    const x = Number(moveX);
+    const y = Number(moveY);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      pushToast({ tone: 'warning', title: '移動先の x / y を数値で入力してください' });
+      return;
+    }
+    try {
+      await client.setWindowState(selectedId, selectedWindowId, { action: 'move', x: Math.round(x), y: Math.round(y) });
+      pushToast({ tone: 'success', title: `ウィンドウ移動 (${Math.round(x)}, ${Math.round(y)}) を送信しました` });
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleResizeWindow = async () => {
+    if (!client || !selectedId || !selectedWindowId || isScreenCaptureTarget) return;
+    const width = Number(resizeW);
+    const height = Number(resizeH);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      pushToast({ tone: 'warning', title: 'サイズ width / height を正の数値で入力してください' });
+      return;
+    }
+    try {
+      await client.setWindowState(selectedId, selectedWindowId, {
+        action: 'resize',
+        width: Math.round(width),
+        height: Math.round(height),
+      });
+      pushToast({ tone: 'success', title: `ウィンドウサイズ (${Math.round(width)}×${Math.round(height)}) を送信しました` });
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const handleGetClipboard = async () => {
+    if (!client || !selectedId) return;
+    setClipboardLoading(true);
+    try {
+      const res = await client.getClipboard(selectedId);
+      if (typeof res.text === 'string') {
+        setClipboardText(res.text);
+        pushToast({ tone: 'success', title: 'クリップボードを取得しました', detail: `${res.text.length} 文字` });
+      } else if (res.job_id) {
+        pushToast({
+          tone: 'info',
+          title: 'クリップボード取得を投入しました（処理中）',
+          detail: `job_id: ${res.job_id} / state: ${res.state ?? 'queued'}`,
+        });
+      }
+    } catch (err) {
+      handleError(err, 'クリップボードの取得に失敗しました');
+    } finally {
+      setClipboardLoading(false);
+    }
+  };
+
+  const handleSetClipboard = async () => {
+    if (!client || !selectedId) return;
+    setClipboardSaving(true);
+    try {
+      const res = await client.setClipboard(selectedId, clipboardText);
+      if (res.job_id) {
+        pushToast({
+          tone: 'info',
+          title: 'クリップボード設定を投入しました',
+          detail: `job_id: ${res.job_id} / state: ${res.state ?? 'queued'}`,
+        });
+      } else {
+        pushToast({ tone: 'success', title: 'PC のクリップボードに設定しました', detail: `${clipboardText.length} 文字` });
+      }
+    } catch (err) {
+      handleError(err, 'クリップボードの設定に失敗しました');
+    } finally {
+      setClipboardSaving(false);
+    }
+  };
+
+  const handleLoadElements = async () => {
+    if (!client || !selectedId || !selectedWindowId || isScreenCaptureTarget) return;
+    setElementsLoading(true);
+    try {
+      const res = await client.getWindowElements(selectedId, selectedWindowId);
+      if (Array.isArray(res)) {
+        const flat = flattenUiElements(res);
+        setElements(flat);
+        pushToast({ tone: 'info', title: `${flat.length} 件の UI 要素を取得しました` });
+      } else if (res.job_id) {
+        setElements([]);
+        pushToast({
+          tone: 'info',
+          title: 'UI 要素ツリー取得を投入しました（処理中）',
+          detail: `job_id: ${res.job_id}`,
+        });
+      }
+    } catch (err) {
+      handleError(err, 'UI 要素ツリーの取得に失敗しました');
+    } finally {
+      setElementsLoading(false);
+    }
+  };
+
+  const handleClickElement = async (el: UIElement) => {
+    if (!client || !selectedId || !selectedWindowId || isScreenCaptureTarget) return;
+    if (!el.enabled) {
+      pushToast({ tone: 'warning', title: 'この UI 要素は無効化されています' });
+      return;
+    }
+    if (!capture?.capture_id || capture.window_id !== selectedWindowId) {
+      pushToast({
+        tone: 'warning',
+        title: '先に対象ウィンドウを原寸撮影してください',
+        detail: 'Hub v0.2.0 の click には capture_id が必要です（要素中心座標へクリックします）。',
+      });
+      return;
+    }
+    const bx = capture.rect?.x ?? 0;
+    const by = capture.rect?.y ?? 0;
+    const cx = el.center?.x;
+    const cy = el.center?.y;
+    if (typeof cx !== 'number' || typeof cy !== 'number') {
+      pushToast({ tone: 'warning', title: 'この要素には center 座標がありません' });
+      return;
+    }
+    try {
+      await client.sendWindowInput(selectedId, selectedWindowId, {
+        capture_id: capture.capture_id,
+        action: 'click',
+        button: 'left',
+        at: { x: Math.max(0, Math.round(cx - bx)), y: Math.max(0, Math.round(cy - by)) },
+      });
+      pushToast({
+        tone: 'success',
+        title: `要素「${el.name || el.id}」をクリックしました`,
+        detail: `(${Math.round(cx - bx)}, ${Math.round(cy - by)}) · role=${el.role}`,
+      });
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const appendBatchAction = () => {
+    const act: Record<string, unknown> = { action: draftAction };
+    if (draftAction === 'click' || draftAction === 'double_click' || draftAction === 'right_click' || draftAction === 'tap' || draftAction === 'double_tap' || draftAction === 'long_press' || draftAction === 'mouse_move') {
+      const x = Number(draftX);
+      const y = Number(draftY);
+      if (!draftX.trim() || !draftY.trim() || !Number.isFinite(x) || !Number.isFinite(y)) {
+        pushToast({ tone: 'warning', title: 'x / y 座標を数値で入力してください' });
+        return;
+      }
+      act.x = Math.round(x);
+      act.y = Math.round(y);
+      if (draftAction === 'click' || draftAction === 'double_click' || draftAction === 'right_click') act.button = draftButton;
+      if (draftAction === 'long_press') act.duration_ms = Math.max(50, Math.min(30000, Number(draftMs) || 600));
+    } else if (draftAction === 'mouse_move_rel') {
+      const dx = Number(draftDx);
+      const dy = Number(draftDy);
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+        pushToast({ tone: 'warning', title: 'dx / dy を数値で入力してください' });
+        return;
+      }
+      act.dx = Math.round(dx);
+      act.dy = Math.round(dy);
+    } else if (draftAction === 'scroll') {
+      const dy = Math.round(Number(draftDy) || 0);
+      const dx = Math.round(Number(draftDx) || 0);
+      if (dx === 0 && dy === 0) {
+        pushToast({ tone: 'warning', title: 'スクロール量 dx / dy のどちらかを指定してください（-100〜100）' });
+        return;
+      }
+      act.delta_x = Math.max(-100, Math.min(100, dx));
+      act.delta_y = Math.max(-100, Math.min(100, dy));
+    } else if (draftAction === 'key_down' || draftAction === 'key_up' || draftAction === 'key_press') {
+      if (!draftKey.trim()) {
+        pushToast({ tone: 'warning', title: 'キーを入力してください（例: w, Ctrl+C）' });
+        return;
+      }
+      const keys = draftKey.split('+').map((k) => k.trim()).filter(Boolean);
+      if (keys.length === 1) act.key = keys[0];
+      else act.keys = keys;
+    } else if (draftAction === 'type_text' || draftAction === 'paste') {
+      if (!draftText) {
+        pushToast({ tone: 'warning', title: 'テキストを入力してください' });
+        return;
+      }
+      act.text = draftText;
+    } else if (draftAction === 'system_action') {
+      act.name = draftSystemName;
+    } else if (draftAction === 'wait') {
+      const ms = Number(draftMs);
+      if (!Number.isFinite(ms) || ms < 0 || ms > 10000) {
+        pushToast({ tone: 'warning', title: '待機 ms は 0〜10000 で指定してください' });
+        return;
+      }
+      act.ms = Math.round(ms);
+    } else if (draftAction === 'swipe') {
+      const x = Number(draftX);
+      const y = Number(draftY);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        pushToast({ tone: 'warning', title: '始点 x / y を数値で入力してください' });
+        return;
+      }
+      act.x1 = Math.round(x);
+      act.y1 = Math.round(y);
+      const x2 = Number(draftX) + Number(draftDx);
+      const y2 = Number(draftY) + Number(draftDy);
+      act.x2 = Math.round(Number.isFinite(x2) ? x2 : 0);
+      act.y2 = Math.round(Number.isFinite(y2) ? y2 : 0);
+      act.to = { x: act.x2, y: act.y2 };
+      act.duration_ms = Math.max(0, Math.min(30000, Number(draftMs) || 200));
+    } else if (draftAction === 'pinch') {
+      const scale = Number(draftScale);
+      if (!Number.isFinite(scale) || scale <= 0) {
+        pushToast({ tone: 'warning', title: 'scale は正の数値で入力してください（例: 1.2 拡大 / 0.8 縮小）' });
+        return;
+      }
+      act.scale = scale;
+    }
+    setBatchActions((prev) => (prev.length >= 100 ? prev : [...prev, act]));
+  };
+
+  const sendBatchActions = async () => {
+    if (!client || !selectedId || !selectedWindowId) return;
+    if (batchActions.length === 0) {
+      pushToast({ tone: 'warning', title: '送信するアクションを追加してください' });
+      return;
+    }
+    const needsCapture = batchActions.some(
+      (a) => !['mouse_move_rel', 'key_down', 'key_up', 'key_press', 'type_text', 'paste', 'system_action', 'wait'].includes(String(a.action)),
+    );
+    if (needsCapture && (!capture?.capture_id || capture.window_id !== selectedWindowId)) {
+      pushToast({
+        tone: 'warning',
+        title: '先に対象ウィンドウを原寸撮影してください',
+        detail: '座標指定アクションを含む場合は capture_id が必要です。',
+      });
+      return;
+    }
+    setSendingBatch(true);
+    try {
+      const payload: Record<string, unknown> = {
+        coord_mode: coordMode,
+        actions: batchActions,
+      };
+      if (capture?.capture_id && capture.window_id === selectedWindowId) {
+        payload.capture_id = capture.capture_id;
+      }
+      await client.sendWindowInput(selectedId, selectedWindowId, payload);
+      pushToast({ tone: 'success', title: `${batchActions.length} 件のアクションをまとめて送信しました` });
+      setBatchActions([]);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setSendingBatch(false);
+    }
+  };
+
+  const handleSaveCapabilities = async () => {
+    if (!client || !selectedId) return;
+    const parsed = parseCapabilitiesInput(capInput);
+    if (!parsed.ok) {
+      pushToast({ tone: 'warning', title: '入力内容を確認してください', detail: parsed.error });
+      return;
+    }
+    setSavingCaps(true);
+    try {
+      const saved = await client.setDeviceCapabilities(selectedId, {
+        os: capOs,
+        display: capDisplay,
+        capabilities: parsed.capabilities,
+      });
+      setCapabilitiesByDevice((prev) => ({
+        ...prev,
+        [selectedId]: { os: saved.os, display: saved.display, capabilities: saved.capabilities },
+      }));
+      pushToast({ tone: 'success', title: 'PC ケイパビリティを保存しました' });
+    } catch (err) {
+      handleError(err, 'ケイパビリティの保存に失敗しました');
+    } finally {
+      setSavingCaps(false);
+    }
+  };
+
   const handleRunCommand = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!client || !selectedId || !command.trim()) return;
@@ -449,6 +821,7 @@ export function DevicesView() {
         command: command.trim(),
         cwd: cwd.trim() || undefined,
         elevated,
+        summary: commandSummary.trim() || undefined,
       });
       setActiveJob(job);
       const text = (job.output ?? []).map((o) => base64ToText(o.data)).join('');
@@ -924,6 +1297,53 @@ export function DevicesView() {
                   </div>
                 </div>
 
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                  <span className="font-medium">移動:</span>
+                  <input
+                    type="number"
+                    aria-label="移動先 x"
+                    value={moveX}
+                    disabled={isScreenCaptureTarget}
+                    onChange={(e) => setMoveX(e.target.value)}
+                    placeholder="x"
+                    className="w-20 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                  />
+                  <input
+                    type="number"
+                    aria-label="移動先 y"
+                    value={moveY}
+                    disabled={isScreenCaptureTarget}
+                    onChange={(e) => setMoveY(e.target.value)}
+                    placeholder="y"
+                    className="w-20 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                  />
+                  <Button size="sm" variant="secondary" disabled={isScreenCaptureTarget || !moveX || !moveY} onClick={() => void handleMoveWindow()}>
+                    移動
+                  </Button>
+                  <span className="font-medium ml-2">サイズ:</span>
+                  <input
+                    type="number"
+                    aria-label="幅"
+                    value={resizeW}
+                    disabled={isScreenCaptureTarget}
+                    onChange={(e) => setResizeW(e.target.value)}
+                    placeholder="w"
+                    className="w-20 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                  />
+                  <input
+                    type="number"
+                    aria-label="高さ"
+                    value={resizeH}
+                    disabled={isScreenCaptureTarget}
+                    onChange={(e) => setResizeH(e.target.value)}
+                    placeholder="h"
+                    className="w-20 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono text-xs text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                  />
+                  <Button size="sm" variant="secondary" disabled={isScreenCaptureTarget || !resizeW || !resizeH} onClick={() => void handleResizeWindow()}>
+                    リサイズ
+                  </Button>
+                </div>
+
                 {isScreenCaptureTarget && (
                   <p className="text-xs text-slate-600 dark:text-slate-400 rounded-lg bg-slate-100 dark:bg-slate-800/70 px-3 py-2">
                     画面全体の撮影（{selectedWindowId}）は閲覧専用です。クリック・文字入力・ウィンドウ操作を行う場合は、左のウィンドウ一覧から対象ウィンドウを選択してください。
@@ -1042,6 +1462,239 @@ export function DevicesView() {
                     </div>
                   </div>
                 </div>
+
+                {/* v0.2.0 クリップボード取得・設定 */}
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                      <ClipboardCopy className="w-4 h-4 text-slate-400" />
+                      クリップボード（端末の共有テキスト）
+                    </h3>
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button size="sm" variant="secondary" disabled={!selectedId || clipboardLoading} onClick={() => void handleGetClipboard()}>
+                        <ClipboardCopy className="w-3.5 h-3.5" />
+                        {clipboardLoading ? '取得中...' : 'PC から取得 (clipboard_get)'}
+                      </Button>
+                      <Button size="sm" variant="primary" disabled={!selectedId || clipboardSaving} onClick={() => void handleSetClipboard()}>
+                        <ClipboardPaste className="w-3.5 h-3.5" />
+                        {clipboardSaving ? '設定中...' : 'PC へ設定 (clipboard_set)'}
+                      </Button>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={2}
+                    aria-label="クリップボードの内容"
+                    value={clipboardText}
+                    onChange={(e) => setClipboardText(e.target.value)}
+                    placeholder="PC のクリップボード内容（最大 256KB）。取得した内容を編集して設定し直すこともできます。"
+                    className={`${textareaClass} font-mono text-xs`}
+                  />
+                </div>
+
+                {/* v0.2.0 UI 要素ツリー */}
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                      <ListTree className="w-4 h-4 text-slate-400" />
+                      UI 要素ツリー（window_elements）
+                    </h3>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={!selectedWindowId || isScreenCaptureTarget || elementsLoading}
+                      onClick={() => void handleLoadElements()}
+                    >
+                      <ListTree className="w-3.5 h-3.5" />
+                      {elementsLoading ? '取得中...' : '要素を取得'}
+                    </Button>
+                  </div>
+                  {isScreenCaptureTarget ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      ウィンドウを選択すると要素ツリーを取得できます（画面全体はウィンドウ単位の要素を持ちません）。
+                    </p>
+                  ) : elements.length === 0 ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      未取得。「要素を取得」を押すと、選択中ウィンドウのボタン・入力欄などを構造化表示します（画像不要・低トークン）。
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                      {elements.map((el) => (
+                        <li
+                          key={el.id}
+                          className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                          style={{ paddingLeft: `${12 + ((el as UIElement & { depth?: number }).depth ?? 0) * 16}px` }}
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                              {el.name || '(名称なし)'}{' '}
+                              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">[{el.role}]</span>
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              id={el.id}
+                              {el.center ? ` · center=(${el.center.x}, ${el.center.y})` : ''}
+                              {el.bounds ? ` · ${el.bounds.width}×${el.bounds.height}` : ''}
+                              {el.enabled ? '' : ' · 無効'}
+                              {el.focused ? ' · フォーカス' : ''}
+                            </p>
+                          </div>
+                          <Button size="sm" variant="secondary" disabled={!el.enabled || !capture} onClick={() => void handleClickElement(el)}>
+                            クリック
+                          </Button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {/* v0.2.0 拡張入力（actions 配列・coord_mode） */}
+                <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      拡張入力（actions 配列 / coord_mode: pixel・normalized）
+                    </h3>
+                    <select
+                      aria-label="座標モード"
+                      value={coordMode}
+                      onChange={(e) => setCoordMode(e.target.value as 'pixel' | 'normalized')}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 min-h-[36px]"
+                    >
+                      <option value="pixel">pixel（0..px）</option>
+                      <option value="normalized">normalized（0..1000）</option>
+                    </select>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    複数アクションを1回のリクエストで実行します（最大100件・合計待機60秒）。相対マウス移動・押下/解放分離・タッチ再現・システムアクション・待機に対応。座標指定を含む場合は原寸撮影済みの capture_id が必要です。
+                  </p>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2 items-end">
+                    <div>
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-action">アクション</label>
+                      <select
+                        id="batch-action"
+                        value={draftAction}
+                        onChange={(e) => setDraftAction(e.target.value)}
+                        className={`${inputClass} font-mono text-xs min-h-[36px]`}
+                      >
+                        <option value="click">click</option>
+                        <option value="double_click">double_click</option>
+                        <option value="right_click">right_click</option>
+                        <option value="scroll">scroll</option>
+                        <option value="mouse_move">mouse_move</option>
+                        <option value="mouse_move_rel">mouse_move_rel</option>
+                        <option value="mouse_down">mouse_down</option>
+                        <option value="mouse_up">mouse_up</option>
+                        <option value="key_down">key_down</option>
+                        <option value="key_up">key_up</option>
+                        <option value="key_press">key_press</option>
+                        <option value="type_text">type_text</option>
+                        <option value="paste">paste</option>
+                        <option value="tap">tap</option>
+                        <option value="double_tap">double_tap</option>
+                        <option value="long_press">long_press</option>
+                        <option value="swipe">swipe</option>
+                        <option value="pinch">pinch</option>
+                        <option value="system_action">system_action</option>
+                        <option value="wait">wait</option>
+                      </select>
+                    </div>
+                    {(draftAction === 'click' || draftAction === 'double_click' || draftAction === 'right_click' || draftAction === 'tap' || draftAction === 'double_tap' || draftAction === 'long_press' || draftAction === 'mouse_move' || draftAction === 'swipe') && (
+                      <>
+                        <div>
+                          <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-x">x</label>
+                          <input id="batch-x" type="number" value={draftX} onChange={(e) => setDraftX(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`} placeholder="0" />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-y">y</label>
+                          <input id="batch-y" type="number" value={draftY} onChange={(e) => setDraftY(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`} placeholder="0" />
+                        </div>
+                      </>
+                    )}
+                    {(draftAction === 'mouse_move_rel' || draftAction === 'scroll' || draftAction === 'swipe') && (
+                      <>
+                        <div>
+                          <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-dx">dx</label>
+                          <input id="batch-dx" type="number" value={draftDx} onChange={(e) => setDraftDx(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`} placeholder="0" />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-dy">dy</label>
+                          <input id="batch-dy" type="number" value={draftDy} onChange={(e) => setDraftDy(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`} placeholder="0" />
+                        </div>
+                      </>
+                    )}
+                    {(draftAction === 'key_down' || draftAction === 'key_up' || draftAction === 'key_press') && (
+                      <div className="col-span-2">
+                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-key">キー（例: w / Ctrl+C）</label>
+                        <input id="batch-key" type="text" value={draftKey} onChange={(e) => setDraftKey(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`} placeholder="w" />
+                      </div>
+                    )}
+                    {(draftAction === 'type_text' || draftAction === 'paste') && (
+                      <div className="col-span-2 md:col-span-3">
+                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-text">テキスト</label>
+                        <input id="batch-text" type="text" value={draftText} onChange={(e) => setDraftText(e.target.value)} className={`${inputClass} text-xs min-h-[36px]`} placeholder="送信する文字列" />
+                      </div>
+                    )}
+                    {draftAction === 'system_action' && (
+                      <div className="col-span-2">
+                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-sys">システムアクション</label>
+                        <select id="batch-sys" value={draftSystemName} onChange={(e) => setDraftSystemName(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`}>
+                          {['home', 'back', 'recents', 'overview', 'volume_up', 'volume_down', 'power'].map((n) => (
+                            <option key={n} value={n}>{n}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    {draftAction === 'pinch' && (
+                      <div>
+                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-scale">scale（1より大=拡大, 小=縮小）</label>
+                        <input id="batch-scale" type="number" step="0.1" min="0.1" value={draftScale} onChange={(e) => setDraftScale(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`} placeholder="1.2" />
+                      </div>
+                    )}
+                    {(draftAction === 'wait' || draftAction === 'long_press' || draftAction === 'swipe') && (
+                      <div>
+                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-ms">ms</label>
+                        <input id="batch-ms" type="number" value={draftMs} onChange={(e) => setDraftMs(e.target.value)} className={`${inputClass} font-mono text-xs min-h-[36px]`} placeholder="200" />
+                      </div>
+                    )}
+                    {(draftAction === 'click' || draftAction === 'double_click' || draftAction === 'right_click' || draftAction === 'mouse_down' || draftAction === 'mouse_up') && (
+                      <div>
+                        <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" htmlFor="batch-btn">ボタン</label>
+                        <select id="batch-btn" value={draftButton} onChange={(e) => setDraftButton(e.target.value as 'left' | 'right' | 'middle')} className={`${inputClass} text-xs min-h-[36px]`}>
+                          <option value="left">left</option>
+                          <option value="right">right</option>
+                          <option value="middle">middle</option>
+                        </select>
+                      </div>
+                    )}
+                    <Button size="sm" variant="secondary" onClick={() => appendBatchAction()} disabled={batchActions.length >= 100}>
+                      + アクション追加
+                    </Button>
+                  </div>
+
+                  {batchActions.length > 0 && (
+                    <ul className="space-y-1.5">
+                      {batchActions.map((act, idx) => (
+                        <li key={idx} className="flex items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 px-2.5 py-1.5 text-[11px] font-mono">
+                          <span className="truncate">{idx + 1}. {JSON.stringify(act)}</span>
+                          <button
+                            type="button"
+                            aria-label={`アクション${idx + 1}を削除`}
+                            onClick={() => setBatchActions((prev) => prev.filter((_, i) => i !== idx))}
+                            className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 shrink-0"
+                          >
+                            削除
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="flex justify-end gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => setBatchActions([])} disabled={batchActions.length === 0 || sendingBatch}>
+                      クリア
+                    </Button>
+                    <Button size="sm" variant="primary" onClick={() => void sendBatchActions()} disabled={batchActions.length === 0 || sendingBatch}>
+                      {sendingBatch ? '送信中...' : `まとめて送信 (${batchActions.length})`}
+                    </Button>
+                  </div>
+                </div>
               </section>
             </div>
           )}
@@ -1072,6 +1725,21 @@ export function DevicesView() {
                         onChange={(e) => setCwd(e.target.value)}
                         placeholder="C:/workspace"
                         className={`${inputClass} font-mono`}
+                      />
+                    </Field>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                  <div className="md:col-span-6">
+                    <Field label="要約・理由（任意・承認待ち/監査用）" htmlFor="cmd-summary">
+                      <input
+                        id="cmd-summary"
+                        type="text"
+                        value={commandSummary}
+                        onChange={(e) => setCommandSummary(e.target.value)}
+                        placeholder="例: ビルドの確認"
+                        className={inputClass}
                       />
                     </Field>
                   </div>
@@ -1296,6 +1964,72 @@ export function DevicesView() {
                   最新状態を取得
                 </Button>
               </div>
+
+              <section className="panel rounded-xl p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      PC ケイパビリティ（{selectedDevice ? <EntityName id={selectedDevice.id} fallback={selectedDevice.name} staticOnly /> : 'PC未選択'}）
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      PUT /api/admin/principals/{'{id}'}/capabilities。AI の briefing が参照する os / display / capabilities を設定します。
+                    </p>
+                  </div>
+                  <Button size="sm" variant="primary" disabled={!selectedId || savingCaps} onClick={() => void handleSaveCapabilities()}>
+                    <Save className="w-3.5 h-3.5" />
+                    {savingCaps ? '保存中...' : '保存'}
+                  </Button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                  <div className="md:col-span-3">
+                    <Field label="OS" htmlFor="cap-os">
+                      <select
+                        id="cap-os"
+                        value={capOs}
+                        onChange={(e) => setCapOs(e.target.value as DeviceOS)}
+                        className={`${inputClass} font-mono text-xs`}
+                        disabled={!selectedId || selectedDevice?.kind === 'ai'}
+                      >
+                        {DEVICE_OS_OPTIONS.map((o) => (
+                          <option key={o} value={o}>{o || '（未設定）'}</option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                  <div className="md:col-span-3">
+                    <Field label="画面環境 (display)" htmlFor="cap-display">
+                      <select
+                        id="cap-display"
+                        value={capDisplay}
+                        onChange={(e) => setCapDisplay(e.target.value as DeviceDisplay)}
+                        className={`${inputClass} font-mono text-xs`}
+                        disabled={!selectedId}
+                      >
+                        {DEVICE_DISPLAY_OPTIONS.map((d) => (
+                          <option key={d} value={d}>{d || '（未設定）'}</option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                  <div className="md:col-span-6">
+                    <Field
+                      label="ケイパビリティ（カンマ/空白区切り・最大32件）"
+                      htmlFor="cap-list"
+                      hint="英小文字・数字・_ . - の1〜64文字。例: screenshot, input, command, files, clipboard"
+                    >
+                      <input
+                        id="cap-list"
+                        type="text"
+                        value={capInput}
+                        onChange={(e) => setCapInput(e.target.value)}
+                        placeholder="screenshot, input, command, files, clipboard"
+                        className={`${inputClass} font-mono text-xs`}
+                        disabled={!selectedId}
+                      />
+                    </Field>
+                  </div>
+                </div>
+              </section>
 
               <section className="panel rounded-xl overflow-hidden">
                 <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">

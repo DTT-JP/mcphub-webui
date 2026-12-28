@@ -1,5 +1,13 @@
 import type {
+  AccessCheckRequest,
+  AccessCheckResult,
+  ActivityItem,
+  ActivityListParams,
+  ActivityReviewResult,
   AdminAiTaskItem,
+  AdminAiTaskListParams,
+  AiTaskListParams,
+  AdminBadges,
   AdminFileItem,
   AdminJobItem,
   AdminMailDetail,
@@ -10,29 +18,54 @@ import type {
   AiTaskItem,
   ApiErrorPayload,
   ApprovalItem,
+  ApprovalListParams,
   AuditEntry,
+  AuditListParams,
+  BoardListParams,
+  BoardRotateParams,
+  BoardRotateResult,
   BoardThreadDetail,
   BoardThreadItem,
+  BriefingResponse,
   CallItem,
+  CallListParams,
   ClientInfo,
+  ClipboardJobResponse,
+  CreateCallResult,
+  CreatedCall,
+  Cursor,
+  DeviceCapabilities,
   DeviceFileEntry,
   DeviceInfo,
   DeviceSign,
   DeviceTransferItem,
   DirectoryEntry,
+  FileListParams,
   FileVersionItem,
   Grant,
+  GuideDetail,
+  GuideSummary,
   IssuedTokenResult,
+  JobListParams,
   JobStatus,
+  ListEnvelope,
+  ListQueryParams,
   MailAndCallResult,
   MailItem,
+  MailListParams,
   OAuthClientInfo,
+  OAuthDecisionResult,
   OAuthRequestDetail,
   OAuthRequestItem,
   PaginatedResponse,
   PendingPairingItem,
   Principal,
+  ScreenLogItem,
+  ScreenLogListParams,
   ScreenshotResult,
+  SendMailAndCallParams,
+  SendMailParams,
+  SendMailResult,
   SettingsMap,
   SharedFileItem,
   SignState,
@@ -43,11 +76,19 @@ import type {
   UploadItem,
   VersionedGrants,
   WhoamiInfo,
+  WindowElementsResponse,
   WindowInfo,
   WriteTextFileResult,
 } from '../types/mcphub';
 import { base64ToText, REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
-import { joinWindowsPath, nextNumericEtag, normalizeGrantsEtag, normalizeSha256IfMatch } from './rules';
+import {
+  buildListQuery,
+  getOAuthRedirectUri,
+  joinWindowsPath,
+  nextNumericEtag,
+  normalizeGrantsEtag,
+  normalizeSha256IfMatch,
+} from './rules';
 
 export class HubApiError extends Error {
   public readonly payload: ApiErrorPayload;
@@ -56,6 +97,14 @@ export class HubApiError extends Error {
     this.name = 'HubApiError';
     this.payload = payload;
   }
+}
+
+export interface AdminEventStreamParams {
+  signal: AbortSignal;
+  lastEventId?: number;
+  onEvent: (entry: AuditEntry) => void;
+  onConnected?: () => void;
+  onError?: (err: Error) => void;
 }
 
 export interface HubClientAdapter {
@@ -70,6 +119,7 @@ export interface HubClientAdapter {
 
   // Overview (v0.1.6)
   getAdminOverview(): Promise<AdminOverview>;
+  getBadges(): Promise<AdminBadges>;
 
   // Clients, pairing, sessions (v0.1.6)
   listClients(): Promise<ClientInfo[]>;
@@ -80,13 +130,13 @@ export interface HubClientAdapter {
   revokeSession(id: string): Promise<void>;
 
   // Approvals
-  listApprovals(): Promise<ApprovalItem[]>;
-  decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number): Promise<void>;
+  listApprovals(params?: ApprovalListParams | Cursor): Promise<ApprovalItem[]>;
+  decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number, reason?: string): Promise<void>;
 
   // OAuth consent & management (v0.1.6)
   listOAuthRequests(): Promise<OAuthRequestItem[]>;
   getOAuthRequest(id: string): Promise<OAuthRequestDetail>;
-  decideOAuth(id: string, decision: 'allow' | 'deny'): Promise<{ redirect_url: string }>;
+  decideOAuth(id: string, decision: 'allow' | 'deny'): Promise<OAuthDecisionResult>;
   listOAuthClients(): Promise<OAuthClientInfo[]>;
   deleteOAuthClient(id: string): Promise<void>;
 
@@ -101,14 +151,14 @@ export interface HubClientAdapter {
   putSign(deviceId: string, params: { state: SignState; reason?: string; ttl_sec?: number }): Promise<DeviceSign>;
   listAdminSigns(): Promise<AdminSignItem[]>;
   adminDeleteSign(deviceId: string): Promise<void>;
-  listAdminJobs(): Promise<AdminJobItem[]>;
+  listAdminJobs(params?: JobListParams | Cursor): Promise<AdminJobItem[]>;
   adminCancelJob(jobId: string): Promise<void>;
   getDeviceTransfers(deviceId: string): Promise<DeviceTransferItem[]>;
   listWindows(deviceId: string): Promise<{ job_id?: string; windows: WindowInfo[]; state?: string }>;
   takeScreenshot(deviceId: string, windowId: string): Promise<ScreenshotResult>;
   sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
   setWindowState(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
-  createCommandJob(deviceId: string, params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number }): Promise<JobStatus>;
+  createCommandJob(deviceId: string, params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number; wait_sec?: number; summary?: string; reason?: string }): Promise<JobStatus>;
   getJob(jobId: string, after?: number): Promise<JobStatus>;
   cancelJob(jobId: string): Promise<void>;
   listDeviceFiles(deviceId: string, path: string): Promise<DeviceFileEntry[]>;
@@ -117,10 +167,14 @@ export interface HubClientAdapter {
   deleteDeviceFile(deviceId: string, path: string): Promise<{ approval_id?: string }>;
   filePush(deviceId: string, path: string, name?: string): Promise<JobStatus>;
   filePull(deviceId: string, fileId: string, path: string, ifMatch?: string): Promise<JobStatus>;
+  getClipboard(deviceId: string): Promise<ClipboardJobResponse>;
+  setClipboard(deviceId: string, text: string): Promise<ClipboardJobResponse>;
+  getWindowElements(deviceId: string, windowId: string): Promise<WindowElementsResponse>;
+  setDeviceCapabilities(principalId: string, params: DeviceCapabilities): Promise<DeviceCapabilities & { id: string }>;
 
   // Shared files, admin files, versions, text edit & uploads (v0.1.6)
-  listSharedFiles(after?: number): Promise<PaginatedResponse<SharedFileItem>>;
-  listAdminFiles(after?: number): Promise<AdminFileItem[]>;
+  listSharedFiles(params?: FileListParams | Cursor): Promise<PaginatedResponse<SharedFileItem>>;
+  listAdminFiles(after?: Cursor): Promise<AdminFileItem[]>;
   fetchSharedFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }>;
   fetchAdminFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }>;
   downloadSharedFile(fileId: string, name: string): Promise<void>;
@@ -137,39 +191,43 @@ export interface HubClientAdapter {
   uploadPart(uploadId: string, partNum: number, chunk: Uint8Array): Promise<void>;
   completeUpload(uploadId: string, sha256: string): Promise<SharedFileItem>;
 
-  // Calls, mail, admin comms & board threads (v0.1.6)
-  listCalls(after?: number): Promise<PaginatedResponse<CallItem>>;
-  listAdminCalls(after?: number): Promise<PaginatedResponse<CallItem>>;
+  // Calls, mail, admin comms & board threads (v0.1.6 / v0.1.8)
+  listCalls(params?: CallListParams | Cursor): Promise<PaginatedResponse<CallItem>>;
+  listAdminCalls(params?: CallListParams | Cursor): Promise<PaginatedResponse<CallItem>>;
   adminCancelCall(id: string): Promise<void>;
   getBoard(boardId: string): Promise<CallItem[]>;
-  createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }>;
+  createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<CreateCallResult>;
   actCall(id: string, action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel', body?: Record<string, unknown>): Promise<Record<string, unknown>>;
-  listMail(after?: number): Promise<PaginatedResponse<MailItem>>;
-  listAdminMail(after?: number): Promise<PaginatedResponse<AdminMailItem>>;
+  listMail(params?: MailListParams | Cursor): Promise<PaginatedResponse<MailItem>>;
+  getMail(id: string): Promise<MailItem>;
+  listAdminMail(params?: MailListParams | Cursor): Promise<PaginatedResponse<AdminMailItem>>;
   getAdminMail(id: string): Promise<AdminMailDetail>;
-  sendMail(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string }): Promise<{ id: string }>;
-  sendMailAndCall(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string; not_before?: string; expires_at?: string; detail_ref?: string }): Promise<MailAndCallResult>;
-  listBoardThreads(after?: number): Promise<PaginatedResponse<BoardThreadItem>>;
+  sendMail(params: SendMailParams): Promise<SendMailResult>;
+  sendMailAndCall(params: SendMailAndCallParams): Promise<MailAndCallResult>;
+  listBoardThreads(params?: BoardListParams | Cursor): Promise<PaginatedResponse<BoardThreadItem>>;
   getBoardThread(id: string, after?: number): Promise<BoardThreadDetail>;
-  createBoardThread(params: { title: string; body: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; post_id: string }>;
-  createBoardPost(threadId: string, params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; thread_id: string }>;
+  createBoardThread(params: { title: string; body: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; post_id: string; calls?: CreatedCall[] }>;
+  createBoardPost(threadId: string, params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; thread_id: string; calls?: CreatedCall[] }>;
   adminUpdateBoardThread(id: string, params: { pinned?: boolean; locked?: boolean }): Promise<{ id: string; pinned: boolean; locked: boolean }>;
   adminDeleteBoardThread(id: string): Promise<void>;
 
-  // AI tasks & models (v0.1.6)
+  // AI tasks & models (v0.1.6 / v0.2.0)
   listAiModels(): Promise<AiModelsResponse>;
-  listAdminAiTasks(): Promise<AdminAiTaskItem[]>;
+  listAiTasks(params?: AiTaskListParams | Cursor): Promise<ListEnvelope<AiTaskItem>>;
+  listAdminAiTasks(params?: AdminAiTaskListParams | Cursor): Promise<AdminAiTaskItem[]>;
   adminCancelAiTask(taskId: string): Promise<void>;
-  createAiTask(params: { prompt: string; file_ids?: string[]; model?: string }): Promise<{ task_id: string; model?: string }>;
+  createAiTask(params: { prompt: string; file_ids?: string[]; model?: string; purpose?: string; thinking_level?: string; thinking_budget?: number }): Promise<{ task_id: string; model?: string }>;
   getAiTask(taskId: string): Promise<AiTaskItem>;
 
-  // Principals, tokens, notify/wake, grants (v0.1.6)
+  // Principals, tokens, notify/wake, grants, capabilities & board rotation (v0.2.0)
   listPrincipals(): Promise<Principal[]>;
   addPrincipal(params: { name: string; kind: 'ai' | 'device' }): Promise<Principal>;
   setPrincipalDisabled(id: string, disabled: boolean): Promise<void>;
+  renamePrincipal(id: string, name: string): Promise<void>;
   setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void>;
   setPrincipalWake(id: string, params: { wake_policy?: string; wake_detail?: string }): Promise<void>;
   deletePrincipal(id: string): Promise<void>;
+  rotateBoardId(principalId: string, params?: BoardRotateParams): Promise<BoardRotateResult>;
   listAdminTokens(): Promise<TokenInfo[]>;
   listPrincipalTokens(principalId: string): Promise<TokenInfo[]>;
   issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult>;
@@ -177,10 +235,21 @@ export interface HubClientAdapter {
   getGrants(principalId: string): Promise<VersionedGrants>;
   putGrants(principalId: string, grants: Grant[], ifMatch: string): Promise<VersionedGrants>;
 
-  // Settings & audit
+  // Settings & audit (v0.1.8 list params)
   getSettings(): Promise<SettingsMap>;
   putSettings(patch: Record<string, number>): Promise<SettingsMap>;
-  listAudit(after?: number): Promise<PaginatedResponse<AuditEntry>>;
+  listAudit(params?: AuditListParams | Cursor): Promise<PaginatedResponse<AuditEntry>>;
+
+  // v0.1.8 / v0.2.0 — monitoring timeline, screen logs, briefing, guides & access pre-check
+  listActivity(params?: ActivityListParams | Cursor): Promise<ListEnvelope<ActivityItem>>;
+  reviewActivity(id: string, params: { status: 'ok' | 'note'; note?: string }): Promise<ActivityReviewResult>;
+  listScreenLogs(params?: ScreenLogListParams | Cursor): Promise<ListEnvelope<ScreenLogItem>>;
+  fetchScreenLogImage(logId: string): Promise<{ blob: Blob; contentType: string }>;
+  streamAdminEvents(params: AdminEventStreamParams): Promise<void>;
+  getBriefing(): Promise<BriefingResponse>;
+  checkAccess(params: AccessCheckRequest): Promise<AccessCheckResult>;
+  listGuides(): Promise<GuideSummary[]>;
+  getGuide(id: string): Promise<GuideDetail>;
 }
 
 async function parseError(res: Response): Promise<HubApiError> {
@@ -197,6 +266,21 @@ async function parseError(res: Response): Promise<HubApiError> {
     retryable: body.retryable ?? (res.status === 429 || res.status >= 500),
     required_permission: body.required_permission,
   });
+}
+
+function appendQuery(baseQuery: string, extra: Record<string, string | number | boolean | undefined | null>): string {
+  const params = new URLSearchParams(baseQuery.startsWith('?') ? baseQuery.slice(1) : baseQuery);
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === undefined || v === null || v === '') continue;
+    params.set(k, typeof v === 'boolean' ? (v ? 'true' : 'false') : String(v));
+  }
+  const q = params.toString();
+  return q ? `?${q}` : '';
+}
+
+function cursorOf(params?: ListQueryParams | Cursor): Cursor {
+  if (typeof params === 'number' || typeof params === 'string') return params;
+  return params?.after ?? 0;
 }
 
 async function fetchJson<T>(url: string, init: RequestInit): Promise<{ data: T; headers: Headers }> {
@@ -441,6 +525,51 @@ export class McpHubApiClient implements HubClientAdapter {
     }
   }
 
+  private async signedFetchBlob(
+    uri: string,
+    opts?: { skipAutoReauth?: boolean },
+  ): Promise<{ blob: Blob; contentType: string }> {
+    const doFetch = async () => {
+      const challenge = await fetchChallenge(this.hubUrl, this.clientId);
+      const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
+      let res: Response;
+      try {
+        res = await fetch(`${this.hubUrl}${uri}`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            'X-Challenge': challenge,
+            'X-Client-Signature': clientSig,
+          },
+        });
+      } catch {
+        throw new HubApiError({
+          status: 0,
+          code: 'network_error',
+          message: 'Hub へ接続できませんでした',
+          retryable: true,
+        });
+      }
+      if (!res.ok) throw await parseError(res);
+      const blob = await res.blob();
+      return { blob, contentType: res.headers.get('content-type') || blob.type || '' };
+    };
+    try {
+      return await doFetch();
+    } catch (err) {
+      if (
+        err instanceof HubApiError &&
+        err.payload.code === 'reauth_required' &&
+        !opts?.skipAutoReauth &&
+        this.onReauthRequired
+      ) {
+        const ok = await this.onReauthRequired();
+        if (ok) return doFetch();
+      }
+      throw err;
+    }
+  }
+
   async reauth(): Promise<{ valid_until: string }> {
     const { data } = await this.request<{ valid_until: string }>('POST', '/api/v1/auth/reauth', {
       needUserSig: true,
@@ -466,18 +595,26 @@ export class McpHubApiClient implements HubClientAdapter {
     await this.request<void>('POST', '/api/admin/pairing/approve', { json: { code: code.trim() } });
   }
 
-  async listApprovals(): Promise<ApprovalItem[]> {
-    const { data } = await this.request<{ items: ApprovalItem[] }>('GET', '/api/admin/approvals');
-    // mcphub GET /api/admin/approvals always queries WHERE state='pending' and omits `state`.
+  async listApprovals(params?: ApprovalListParams | Cursor): Promise<ApprovalItem[]> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      status: obj?.status,
+      state: obj?.state,
+      from: obj?.from,
+      risk: obj?.risk,
+    });
+    const { data } = await this.request<{ items: ApprovalItem[] }>('GET', `/api/admin/approvals${qs}`);
+    // Older Hubs omitted `state` for the pending-only list; v0.2.0 always returns it.
     return (data.items ?? []).map((item) => ({
       ...item,
       state: item.state || 'pending',
     }));
   }
 
-  async decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number): Promise<void> {
+  async decideApproval(id: string, decision: 'allow' | 'deny', validForSec?: number, reason?: string): Promise<void> {
     const body: Record<string, unknown> = { decision };
     if (decision === 'allow' && validForSec && validForSec > 0) body.valid_for_sec = validForSec;
+    if (reason && reason.trim()) body.reason = reason.trim();
     await this.request<void>('POST', `/api/admin/approvals/${encodeURIComponent(id)}`, { json: body });
   }
 
@@ -486,11 +623,22 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async decideOAuth(id: string, decision: 'allow' | 'deny'): Promise<{ redirect_url: string }> {
-    const { data } = await this.request<{ redirect_url: string }>('POST', `/api/admin/oauth/requests/${encodeURIComponent(id)}`, {
-      json: { decision },
-    });
-    return data;
+  async decideOAuth(id: string, decision: 'allow' | 'deny'): Promise<OAuthDecisionResult> {
+    const { data } = await this.request<{ redirect_uri?: string; principal_id?: string }>(
+      'POST',
+      `/api/admin/oauth/requests/${encodeURIComponent(id)}`,
+      { json: { decision } },
+    );
+    // mcphub internal/hub/oauth.go:327 returns {"redirect_uri": "...", "principal_id": "..."}.
+    const redirectUri = getOAuthRedirectUri(data);
+    if (!redirectUri) {
+      throw new HubApiError({
+        status: 502,
+        code: 'bad_response',
+        message: 'Hub の OAuth 応答に redirect_uri が含まれていませんでした。',
+      });
+    }
+    return { redirect_uri: redirectUri, principal_id: data.principal_id };
   }
 
   async listStops(): Promise<StopEntry[]> {
@@ -661,7 +809,15 @@ export class McpHubApiClient implements HubClientAdapter {
 
   async createCommandJob(
     deviceId: string,
-    params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number },
+    params: {
+      command: string;
+      cwd?: string;
+      elevated?: boolean;
+      timeout_sec?: number;
+      wait_sec?: number;
+      summary?: string;
+      reason?: string;
+    },
   ): Promise<JobStatus> {
     const { data } = await this.request<JobStatus>(
       'POST',
@@ -793,27 +949,56 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async listSharedFiles(after = 0): Promise<PaginatedResponse<SharedFileItem>> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<PaginatedResponse<SharedFileItem>>('GET', `/api/v1/files${q}`);
-    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  async getClipboard(deviceId: string): Promise<ClipboardJobResponse> {
+    const { data } = await this.request<ClipboardJobResponse>(
+      'GET',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/clipboard`,
+    );
+    return data ?? {};
+  }
+
+  async setClipboard(deviceId: string, text: string): Promise<ClipboardJobResponse> {
+    const { data } = await this.request<ClipboardJobResponse>(
+      'PUT',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/clipboard`,
+      { json: { text } },
+    );
+    return data ?? {};
+  }
+
+  async getWindowElements(deviceId: string, windowId: string): Promise<WindowElementsResponse> {
+    const { data } = await this.request<WindowElementsResponse>(
+      'GET',
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/elements`,
+    );
+    return data;
+  }
+
+  async setDeviceCapabilities(
+    principalId: string,
+    params: DeviceCapabilities,
+  ): Promise<DeviceCapabilities & { id: string }> {
+    const { data } = await this.request<DeviceCapabilities & { id: string }>(
+      'PUT',
+      `/api/admin/principals/${encodeURIComponent(principalId)}/capabilities`,
+      { json: { os: params.os, display: params.display, capabilities: params.capabilities } },
+    );
+    return data;
+  }
+
+  async listSharedFiles(params?: FileListParams | Cursor): Promise<PaginatedResponse<SharedFileItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      include_history: obj?.include_history,
+      owner: obj?.owner,
+      tag: obj?.tag,
+    });
+    const { data } = await this.request<PaginatedResponse<SharedFileItem>>('GET', `/api/v1/files${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
   async fetchSharedFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
-    const uri = `/api/v1/files/${encodeURIComponent(fileId)}`;
-    const challenge = await fetchChallenge(this.hubUrl, this.clientId);
-    const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
-    const res = await fetch(`${this.hubUrl}${uri}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        'X-Challenge': challenge,
-        'X-Client-Signature': clientSig,
-      },
-    });
-    if (!res.ok) throw await parseError(res);
-    const blob = await res.blob();
-    return { blob, contentType: res.headers.get('content-type') || blob.type || '' };
+    return this.signedFetchBlob(`/api/v1/files/${encodeURIComponent(fileId)}`);
   }
 
   async downloadSharedFile(fileId: string, name: string): Promise<void> {
@@ -868,10 +1053,14 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async listCalls(after = 0): Promise<PaginatedResponse<CallItem>> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/v1/calls${q}`);
-    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  async listCalls(params?: CallListParams | Cursor): Promise<PaginatedResponse<CallItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      status: obj?.status,
+      unread_only: obj?.unread_only,
+    });
+    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/v1/calls${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
   async getBoard(boardId: string): Promise<CallItem[]> {
@@ -883,8 +1072,8 @@ export class McpHubApiClient implements HubClientAdapter {
     return data.items ?? [];
   }
 
-  async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<{ id: string; expires_at: string }> {
-    const { data } = await this.request<{ id: string; expires_at: string }>('POST', '/api/v1/calls', { json: params });
+  async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<CreateCallResult> {
+    const { data } = await this.request<CreateCallResult>('POST', '/api/v1/calls', { json: params });
     return data;
   }
 
@@ -901,25 +1090,59 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async listMail(after = 0): Promise<PaginatedResponse<MailItem>> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<PaginatedResponse<MailItem>>('GET', `/api/v1/mail${q}`);
-    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  async listMail(params?: MailListParams | Cursor): Promise<PaginatedResponse<MailItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      box: obj?.box,
+      thread_id: obj?.thread_id,
+      unread_only: obj?.unread_only,
+    });
+    const { data } = await this.request<PaginatedResponse<MailItem>>('GET', `/api/v1/mail${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
-  async sendMail(params: { to: string[]; subject: string; body: string; attachment_ids?: string[]; reply_to?: string; urgency?: string }): Promise<{ id: string }> {
-    const { data } = await this.request<{ id: string }>('POST', '/api/v1/mail', { json: params });
+  async getMail(id: string): Promise<MailItem> {
+    const { data } = await this.request<MailItem>('GET', `/api/v1/mail/${encodeURIComponent(id)}`);
     return data;
   }
 
-  async createAiTask(params: { prompt: string; file_ids?: string[]; model?: string }): Promise<{ task_id: string }> {
-    const { data } = await this.request<{ task_id: string }>('POST', '/api/v1/ai/tasks', { json: params });
+  async sendMail(params: SendMailParams): Promise<SendMailResult> {
+    const { data } = await this.request<Partial<SendMailResult>>('POST', '/api/v1/mail', { json: params });
+    return {
+      ...data,
+      id: data.id || data.mail_id || '',
+      calls: data.calls ?? [],
+    };
+  }
+
+  async createAiTask(params: {
+    prompt: string;
+    file_ids?: string[];
+    model?: string;
+    purpose?: string;
+    thinking_level?: string;
+    thinking_budget?: number;
+  }): Promise<{ task_id: string; model?: string }> {
+    const { data } = await this.request<{ task_id: string; model?: string }>('POST', '/api/v1/ai/tasks', { json: params });
     return data;
+  }
+
+  async listAiTasks(params?: AiTaskListParams | Cursor): Promise<ListEnvelope<AiTaskItem>> {
+    const qs = buildListQuery(params);
+    const { data } = await this.request<ListEnvelope<AiTaskItem>>('GET', `/api/v1/ai/tasks${qs}`);
+    return {
+      ...data,
+      items: (data.items ?? []).map((item) => ({
+        ...item,
+        task_id: item.task_id || item.id || '',
+      })),
+      next_after: data.next_after ?? cursorOf(params),
+    };
   }
 
   async getAiTask(taskId: string): Promise<AiTaskItem> {
     const { data } = await this.request<AiTaskItem>('GET', `/api/v1/ai/tasks/${encodeURIComponent(taskId)}`);
-    return data;
+    return { ...data, task_id: data.task_id || data.id || taskId };
   }
 
   async listPrincipals(): Promise<Principal[]> {
@@ -934,6 +1157,19 @@ export class McpHubApiClient implements HubClientAdapter {
 
   async setPrincipalDisabled(id: string, disabled: boolean): Promise<void> {
     await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}`, { json: { disabled } });
+  }
+
+  async renamePrincipal(id: string, name: string): Promise<void> {
+    await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}`, { json: { name } });
+  }
+
+  async rotateBoardId(principalId: string, params?: BoardRotateParams): Promise<BoardRotateResult> {
+    const { data } = await this.request<BoardRotateResult>(
+      'POST',
+      `/api/admin/principals/${encodeURIComponent(principalId)}/board/rotate`,
+      { json: params ?? {} },
+    );
+    return data;
   }
 
   async deletePrincipal(id: string): Promise<void> {
@@ -1003,6 +1239,18 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
+  async getBadges(): Promise<AdminBadges> {
+    const { data } = await this.request<Partial<AdminBadges>>('GET', '/api/admin/badges');
+    return {
+      pending_approvals: Number(data.pending_approvals ?? 0),
+      pending_pairings: Number(data.pending_pairings ?? 0),
+      pending_oauth: Number(data.pending_oauth ?? 0),
+      unread_calls: Number(data.unread_calls ?? 0),
+      flagged_activity: Number(data.flagged_activity ?? 0),
+      active_stops: Number(data.active_stops ?? 0),
+    };
+  }
+
   async listPendingPairings(): Promise<PendingPairingItem[]> {
     const { data } = await this.request<{ items: PendingPairingItem[] }>('GET', '/api/admin/pairing/pending');
     return data.items ?? [];
@@ -1040,8 +1288,13 @@ export class McpHubApiClient implements HubClientAdapter {
     await this.request<void>('DELETE', `/api/admin/signs/${encodeURIComponent(deviceId)}`);
   }
 
-  async listAdminJobs(): Promise<AdminJobItem[]> {
-    const { data } = await this.request<{ items: AdminJobItem[] }>('GET', '/api/admin/jobs');
+  async listAdminJobs(params?: JobListParams | Cursor): Promise<AdminJobItem[]> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      device_id: obj?.device_id,
+      status: obj?.status,
+    });
+    const { data } = await this.request<{ items: AdminJobItem[] }>('GET', `/api/admin/jobs${qs}`);
     return data.items ?? [];
   }
 
@@ -1057,27 +1310,14 @@ export class McpHubApiClient implements HubClientAdapter {
     return data.items ?? [];
   }
 
-  async listAdminFiles(after = 0): Promise<AdminFileItem[]> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<{ items: AdminFileItem[] }>('GET', `/api/admin/files${q}`);
+  async listAdminFiles(after: Cursor = 0): Promise<AdminFileItem[]> {
+    const qs = buildListQuery(after);
+    const { data } = await this.request<{ items: AdminFileItem[] }>('GET', `/api/admin/files${qs}`);
     return data.items ?? [];
   }
 
   async fetchAdminFileBlob(fileId: string): Promise<{ blob: Blob; contentType: string }> {
-    const uri = `/api/admin/files/${encodeURIComponent(fileId)}/content`;
-    const challenge = await fetchChallenge(this.hubUrl, this.clientId);
-    const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
-    const res = await fetch(`${this.hubUrl}${uri}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        'X-Challenge': challenge,
-        'X-Client-Signature': clientSig,
-      },
-    });
-    if (!res.ok) throw await parseError(res);
-    const blob = await res.blob();
-    return { blob, contentType: res.headers.get('content-type') || blob.type || '' };
+    return this.signedFetchBlob(`/api/admin/files/${encodeURIComponent(fileId)}/content`);
   }
 
   async downloadAdminFile(fileId: string, name: string): Promise<void> {
@@ -1135,20 +1375,31 @@ export class McpHubApiClient implements HubClientAdapter {
     await this.request<void>('DELETE', `/api/admin/uploads/${encodeURIComponent(uploadId)}`);
   }
 
-  async listAdminCalls(after = 0): Promise<PaginatedResponse<CallItem>> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/admin/calls${q}`);
-    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  async listAdminCalls(params?: CallListParams | Cursor): Promise<PaginatedResponse<CallItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      status: obj?.status,
+      from: obj?.from,
+      to: obj?.to,
+    });
+    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/admin/calls${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
   async adminCancelCall(id: string): Promise<void> {
     await this.request<void>('POST', `/api/admin/calls/${encodeURIComponent(id)}/cancel`);
   }
 
-  async listAdminMail(after = 0): Promise<PaginatedResponse<AdminMailItem>> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<PaginatedResponse<AdminMailItem>>('GET', `/api/admin/mail${q}`);
-    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  async listAdminMail(params?: MailListParams | Cursor): Promise<PaginatedResponse<AdminMailItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      from: obj?.from,
+      to: obj?.to,
+      thread_id: obj?.thread_id,
+      ai_to_ai: obj?.ai_to_ai,
+    });
+    const { data } = await this.request<PaginatedResponse<AdminMailItem>>('GET', `/api/admin/mail${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
   async getAdminMail(id: string): Promise<AdminMailDetail> {
@@ -1156,25 +1407,25 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async sendMailAndCall(params: {
-    to: string[];
-    subject: string;
-    body: string;
-    attachment_ids?: string[];
-    reply_to?: string;
-    urgency?: string;
-    not_before?: string;
-    expires_at?: string;
-    detail_ref?: string;
-  }): Promise<MailAndCallResult> {
-    const { data } = await this.request<MailAndCallResult>('POST', '/api/v1/mail-and-call', { json: params });
-    return data;
+  async sendMailAndCall(params: SendMailAndCallParams): Promise<MailAndCallResult> {
+    // Defensive: the Hub decoder rejects unknown fields and /mail-and-call has no `create_call`.
+    const { create_call: _unused, ...body } = params as SendMailParams;
+    const { data } = await this.request<Partial<MailAndCallResult>>('POST', '/api/v1/mail-and-call', { json: body });
+    return {
+      ...data,
+      id: data.id || data.mail_id || '',
+      calls: data.calls ?? [],
+    };
   }
 
-  async listBoardThreads(after = 0): Promise<PaginatedResponse<BoardThreadItem>> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<PaginatedResponse<BoardThreadItem>>('GET', `/api/v1/board/threads${q}`);
-    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  async listBoardThreads(params?: BoardListParams | Cursor): Promise<PaginatedResponse<BoardThreadItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      pinned: obj?.pinned,
+      author: obj?.author,
+    });
+    const { data } = await this.request<PaginatedResponse<BoardThreadItem>>('GET', `/api/v1/board/threads${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
   }
 
   async getBoardThread(id: string, after = 0): Promise<BoardThreadDetail> {
@@ -1191,18 +1442,20 @@ export class McpHubApiClient implements HubClientAdapter {
     body: string;
     notify_targets?: string[];
     urgency?: string;
-  }): Promise<{ id: string; post_id: string }> {
-    const { data } = await this.request<{ id: string; post_id: string }>('POST', '/api/v1/board/threads', {
-      json: params,
-    });
+  }): Promise<{ id: string; post_id: string; calls?: CreatedCall[] }> {
+    const { data } = await this.request<{ id: string; post_id: string; calls?: CreatedCall[] }>(
+      'POST',
+      '/api/v1/board/threads',
+      { json: params },
+    );
     return data;
   }
 
   async createBoardPost(
     threadId: string,
     params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string },
-  ): Promise<{ id: string; thread_id: string }> {
-    const { data } = await this.request<{ id: string; thread_id: string }>(
+  ): Promise<{ id: string; thread_id: string; calls?: CreatedCall[] }> {
+    const { data } = await this.request<{ id: string; thread_id: string; calls?: CreatedCall[] }>(
       'POST',
       `/api/v1/board/threads/${encodeURIComponent(threadId)}/posts`,
       { json: params },
@@ -1235,8 +1488,14 @@ export class McpHubApiClient implements HubClientAdapter {
     };
   }
 
-  async listAdminAiTasks(): Promise<AdminAiTaskItem[]> {
-    const { data } = await this.request<{ items: AdminAiTaskItem[] }>('GET', '/api/admin/ai/tasks');
+  async listAdminAiTasks(params?: AdminAiTaskListParams | Cursor): Promise<AdminAiTaskItem[]> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      principal: obj?.principal,
+      status: obj?.status,
+      model: obj?.model,
+    });
+    const { data } = await this.request<{ items: AdminAiTaskItem[] }>('GET', `/api/admin/ai/tasks${qs}`);
     return data.items ?? [];
   }
 
@@ -1275,9 +1534,195 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async listAudit(after = 0): Promise<PaginatedResponse<AuditEntry>> {
-    const q = after > 0 ? `?after=${after}` : '';
-    const { data } = await this.request<PaginatedResponse<AuditEntry>>('GET', `/api/admin/audit${q}`);
-    return { items: data.items ?? [], next_after: data.next_after ?? after };
+  async listAudit(params?: AuditListParams | Cursor): Promise<PaginatedResponse<AuditEntry>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      actor: obj?.actor,
+      action: obj?.action,
+      target: obj?.target,
+      result: obj?.result,
+      allowed: obj?.allowed,
+      from: obj?.from,
+      to: obj?.to,
+    });
+    const { data } = await this.request<PaginatedResponse<AuditEntry>>('GET', `/api/admin/audit${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
+  }
+
+  // ---- v0.1.8 / v0.2.0 monitoring, briefing, screen logs, guides & access check ----
+
+  async listActivity(params?: ActivityListParams | Cursor): Promise<ListEnvelope<ActivityItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      kind: obj?.kind,
+      only_ai_to_ai: obj?.only_ai_to_ai,
+      flagged: obj?.flagged,
+      actor: obj?.actor,
+      target: obj?.target,
+    });
+    const { data } = await this.request<ListEnvelope<ActivityItem>>('GET', `/api/admin/activity${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
+  }
+
+  async reviewActivity(id: string, params: { status: 'ok' | 'note'; note?: string }): Promise<ActivityReviewResult> {
+    const body: { status: 'ok' | 'note'; note?: string } = { status: params.status };
+    if (params.note !== undefined) body.note = params.note;
+    const { data } = await this.request<ActivityReviewResult>(
+      'POST',
+      `/api/admin/activity/${encodeURIComponent(id)}/review`,
+      { json: body },
+    );
+    return data;
+  }
+
+  async listScreenLogs(params?: ScreenLogListParams | Cursor): Promise<ListEnvelope<ScreenLogItem>> {
+    const obj = params && typeof params === 'object' ? params : undefined;
+    const qs = appendQuery(buildListQuery(params), {
+      device_id: obj?.device_id,
+      actor_id: obj?.actor_id,
+      has_image: obj?.has_image,
+    });
+    const { data } = await this.request<ListEnvelope<ScreenLogItem>>('GET', `/api/admin/screen/logs${qs}`);
+    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
+  }
+
+  async fetchScreenLogImage(logId: string): Promise<{ blob: Blob; contentType: string }> {
+    // GET /api/admin/screen/logs/{id}/image is outside wrap() and requires checkOwner
+    // (reeauth-valid session + single-use X-Challenge/X-Client-Signature).
+    return this.signedFetchBlob(`/api/admin/screen/logs/${encodeURIComponent(logId)}/image`);
+  }
+
+  async streamAdminEvents(params: AdminEventStreamParams): Promise<void> {
+    const uri = '/api/admin/events';
+    const open = async (): Promise<Response | null> => {
+      const challenge = await fetchChallenge(this.hubUrl, this.clientId);
+      const clientSig = await signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'GET', uri, '');
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${this.token}`,
+        'X-Challenge': challenge,
+        'X-Client-Signature': clientSig,
+        Accept: 'text/event-stream',
+      };
+      if (typeof params.lastEventId === 'number' && params.lastEventId > 0) {
+        headers['Last-Event-ID'] = String(params.lastEventId);
+      }
+      try {
+        return await fetch(`${this.hubUrl}${uri}`, { method: 'GET', headers, signal: params.signal });
+      } catch {
+        if (params.signal.aborted) return null;
+        throw new HubApiError({
+          status: 0,
+          code: 'network_error',
+          message: 'Hub へ接続できませんでした',
+          retryable: true,
+        });
+      }
+    };
+
+    let res = await open();
+    if (!res) return;
+    if (res.status === 403 && !params.signal.aborted && this.onReauthRequired) {
+      let reauthRequired = false;
+      try {
+        const body = (await res.clone().json()) as Partial<ApiErrorPayload>;
+        reauthRequired = body.code === 'reauth_required';
+      } catch {
+        // not a JSON error body
+      }
+      if (reauthRequired) {
+        const ok = await this.onReauthRequired();
+        if (ok && !params.signal.aborted) {
+          res = await open();
+          if (!res) return;
+        }
+      }
+    }
+    if (!res.ok) throw await parseError(res);
+    params.onConnected?.();
+    const reader = res.body?.getReader();
+    if (!reader) return;
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (!params.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx = buffer.indexOf('\n\n');
+        while (idx >= 0) {
+          const rawEvent = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of rawEvent.split(/\r?\n/)) {
+            if (!line || line.startsWith(':')) continue;
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+          }
+          if (eventName === 'audit' && dataLines.length > 0) {
+            try {
+              const parsed = JSON.parse(dataLines.join('\n')) as AuditEntry;
+              if (parsed && typeof parsed.seq === 'number') params.onEvent(parsed);
+            } catch {
+              // ignore malformed event payloads
+            }
+          }
+          idx = buffer.indexOf('\n\n');
+        }
+      }
+    } catch (err) {
+      if (!params.signal.aborted) {
+        params.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+      return;
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // reader already closed
+      }
+    }
+    if (!params.signal.aborted) {
+      params.onError?.(new Error('監査イベントストリームが切断されました'));
+    }
+  }
+
+  async getBriefing(): Promise<BriefingResponse> {
+    const { data } = await this.request<Partial<BriefingResponse>>('GET', '/api/v1/briefing');
+    return {
+      me: {
+        id: data.me?.id ?? '',
+        name: data.me?.name ?? '',
+        kind: data.me?.kind ?? 'admin',
+        board_id: data.me?.board_id,
+      },
+      unread_calls: Number(data.unread_calls ?? 0),
+      unread_mail: Number(data.unread_mail ?? 0),
+      devices: data.devices ?? [],
+      active_stops: data.active_stops ?? [],
+      permissions_summary: {
+        allow: data.permissions_summary?.allow ?? [],
+        approve: data.permissions_summary?.approve ?? [],
+        deny: data.permissions_summary?.deny ?? [],
+      },
+    };
+  }
+
+  async checkAccess(params: AccessCheckRequest): Promise<AccessCheckResult> {
+    const body: Record<string, string> = { permission: params.permission };
+    if (params.device_id) body.device_id = params.device_id;
+    if (params.path) body.path = params.path;
+    const { data } = await this.request<AccessCheckResult>('POST', '/api/v1/access/check', { json: body });
+    return data;
+  }
+
+  async listGuides(): Promise<GuideSummary[]> {
+    const { data } = await this.request<{ items: GuideSummary[] }>('GET', '/api/v1/guides');
+    return data.items ?? [];
+  }
+
+  async getGuide(id: string): Promise<GuideDetail> {
+    const { data } = await this.request<GuideDetail>('GET', `/api/v1/guides/${encodeURIComponent(id)}`);
+    return data;
   }
 }

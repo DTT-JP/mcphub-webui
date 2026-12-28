@@ -21,6 +21,7 @@ export function ApprovalsView() {
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [filter, setFilter] = useState<'pending' | 'all' | 'history'>('pending');
   const [ttlChoice, setTtlChoice] = useState<Record<string, string>>({});
+  const [decisionReason, setDecisionReason] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -33,8 +34,8 @@ export function ApprovalsView() {
     setError(null);
     try {
       const [list, auditRes] = await Promise.all([
-        client.listApprovals(),
-        fetchAllLatestAudit((after) => client.listAudit(after)).catch(() => ({
+        client.listApprovals({ status: 'all', limit: 200 }),
+        fetchAllLatestAudit((after) => client.listAudit({ order: 'asc', limit: 200, after })).catch(() => ({
           items: [] as AuditEntry[],
           nextAfter: 0,
           pagesLoaded: 0,
@@ -61,11 +62,17 @@ export function ApprovalsView() {
     try {
       const rawSec = ttlChoice[id] || '0';
       const validSec = decision === 'allow' && Number(rawSec) > 0 ? Number(rawSec) : undefined;
-      await client.decideApproval(id, decision, validSec);
+      const reason = (decisionReason[id] || '').trim() || undefined;
+      await client.decideApproval(id, decision, validSec, reason);
       pushToast({
         tone: decision === 'allow' ? 'success' : 'info',
         title: decision === 'allow' ? '承認しました' : '拒否しました',
         detail: validSec ? `有効期限 ${validSec}秒` : '今回のみ',
+      });
+      setDecisionReason((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
       });
       await load();
     } catch (err) {
@@ -124,7 +131,7 @@ export function ApprovalsView() {
           onChange={setFilter}
           options={[
             { value: 'pending', label: '待機中', count: pendingCount },
-            { value: 'all', label: '取得済み一覧', count: items.length },
+            { value: 'all', label: 'すべての承認（API）', count: items.length },
             { value: 'history', label: '履歴（全主体・監査）', count: auditEntries.length },
           ]}
         />
@@ -202,9 +209,19 @@ export function ApprovalsView() {
               {visible.map((item) => {
                 const isPending = isApprovalPending(item);
                 const tone =
-                  item.state === 'allowed' ? 'ok' : item.state === 'denied' ? 'error' : 'warn';
+                  item.state === 'allowed'
+                    ? 'ok'
+                    : item.state === 'denied' || item.state === 'expired'
+                      ? 'error'
+                      : 'warn';
                 const label =
-                  item.state === 'allowed' ? '許可済' : item.state === 'denied' ? '拒否済' : '承認待ち';
+                  item.state === 'allowed'
+                    ? '許可済'
+                    : item.state === 'denied'
+                      ? '拒否済'
+                      : item.state === 'expired'
+                        ? '期限切れ'
+                        : '承認待ち';
                 return (
                   <li key={item.id} className="p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                     <div className="min-w-0 space-y-1">
@@ -214,10 +231,29 @@ export function ApprovalsView() {
                         <span className="font-mono">{item.id}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono">{item.permissions.join(', ')}</span>
+                        {item.risk && (
+                          <StatusText
+                            tone={item.risk === 'high' || item.risk === 'critical' ? 'error' : item.risk === 'medium' ? 'warn' : 'muted'}
+                          >
+                            risk:{item.risk}
+                          </StatusText>
+                        )}
                       </div>
                       <p className="text-sm font-medium text-slate-900 dark:text-slate-100 break-words">
                         {item.summary}
                       </p>
+                      {item.reason && (
+                        <p className="text-xs text-slate-600 dark:text-slate-300 break-words">
+                          依頼理由: {item.reason}
+                        </p>
+                      )}
+                      {!isPending && item.decided_by && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400 break-words">
+                          判定者: <EntityName id={item.decided_by} />
+                          {item.decided_at ? ` · ${formatDateTime(item.decided_at)}` : ''}
+                          {item.decision_reason ? ` · 理由: ${item.decision_reason}` : ''}
+                        </p>
+                      )}
                       <p className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                         <span>
                           依頼元: <EntityName id={item.requester_id} />
@@ -255,6 +291,15 @@ export function ApprovalsView() {
 
                     {isPending && (
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <input
+                          type="text"
+                          aria-label={`${item.id} の判定理由（任意）`}
+                          value={decisionReason[item.id] ?? ''}
+                          onChange={(e) => setDecisionReason((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                          placeholder="判定理由（任意・500文字）"
+                          maxLength={500}
+                          className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] w-44 shrink-0"
+                        />
                         <select
                           aria-label={`${item.id} の許可期間`}
                           value={ttlChoice[item.id] ?? '0'}

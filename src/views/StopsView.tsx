@@ -56,6 +56,18 @@ export function StopsView() {
       pushToast({ tone: 'warning', title: '停止対象を指定してください' });
       return;
     }
+    if (scope === 'device' && !principals.some((p) => p.id === target.trim() && p.kind === 'device')) {
+      pushToast({ tone: 'warning', title: 'PC別の停止には登録済みの PC 主体を指定してください' });
+      return;
+    }
+    if (scope === 'principal' && !principals.some((p) => p.id === target.trim())) {
+      pushToast({ tone: 'warning', title: '主体別の停止には登録済みの主体を指定してください' });
+      return;
+    }
+    if (scope === 'permission' && !(ALL_PERMISSIONS as readonly string[]).includes(target.trim())) {
+      pushToast({ tone: 'warning', title: '権限別の停止には既知の権限名を指定してください' });
+      return;
+    }
     setSubmitting(true);
     try {
       await client.addStop({

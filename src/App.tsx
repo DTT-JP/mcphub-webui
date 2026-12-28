@@ -11,6 +11,9 @@ import { OAuthConsentView } from './components/OAuthConsentView';
 import { ReauthModal } from './components/ReauthModal';
 import { ToastHost } from './components/ToastHost';
 import { OverviewView } from './views/OverviewView';
+import { ActivityView } from './views/ActivityView';
+import { ScreenLogsView } from './views/ScreenLogsView';
+import { BriefingView } from './views/BriefingView';
 import { ApprovalsView } from './views/ApprovalsView';
 import { StopsView } from './views/StopsView';
 import { DevicesView } from './views/DevicesView';
@@ -38,6 +41,15 @@ function RouterContent() {
   switch (route.path) {
     case '/':
       view = <OverviewView />;
+      break;
+    case '/activity':
+      view = <ActivityView />;
+      break;
+    case '/screen-logs':
+      view = <ScreenLogsView />;
+      break;
+    case '/briefing':
+      view = <BriefingView />;
       break;
     case '/oauth':
       view = <OAuthConsentView />;

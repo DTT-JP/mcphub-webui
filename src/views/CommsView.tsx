@@ -6,6 +6,9 @@ import { buildCreateCallPayload, fetchAllLatestAudit, filterAuditByPrefixes, for
 import {
   CALL_KIND_LABELS,
   CALL_KINDS,
+  MAIL_PRIORITIES,
+  MAIL_REF_TYPES,
+  MAIL_STATUS_TAGS,
   URGENCY_OPTIONS,
   type AdminMailDetail,
   type AdminMailItem,
@@ -14,6 +17,9 @@ import {
   type BoardThreadItem,
   type CallItem,
   type CallKind,
+  type MailPriority,
+  type MailRef,
+  type MailStatusTag,
   type Principal,
   type SharedFileItem,
   type Urgency,
@@ -61,13 +67,25 @@ export function CommsView() {
   const [callUrgency, setCallUrgency] = useState<Urgency>('normal');
   const [callKind, setCallKind] = useState<CallKind>('task');
   const [callDetailRef, setCallDetailRef] = useState('');
+  const [callStatusFilter, setCallStatusFilter] = useState<string>('all');
+  const [callQuery, setCallQuery] = useState('');
 
-  // Send mail / mail-and-call form
+  // Send mail / mail-and-call form (v0.1.8 cc/bcc/priority/status_tag/notify/refs/thread)
   const [selectedMailId, setSelectedMailId] = useState('');
   const [mailTo, setMailTo] = useState('');
+  const [mailCc, setMailCc] = useState('');
+  const [mailBcc, setMailBcc] = useState('');
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
   const [mailUrgency, setMailUrgency] = useState<Urgency>('normal');
+  const [mailPriority, setMailPriority] = useState<MailPriority>('normal');
+  const [mailStatusTag, setMailStatusTag] = useState<MailStatusTag>('');
+  const [mailNotifyTo, setMailNotifyTo] = useState(true);
+  const [mailNotifyCc, setMailNotifyCc] = useState(false);
+  const [mailNotifyBcc, setMailNotifyBcc] = useState(false);
+  const [mailThreadId, setMailThreadId] = useState('');
+  const [mailReplyTo, setMailReplyTo] = useState('');
+  const [mailRefs, setMailRefs] = useState<MailRef[]>([]);
   const [mailAlsoCall, setMailAlsoCall] = useState(true);
   const [mailAttachments, setMailAttachments] = useState<string[]>([]);
 
@@ -75,7 +93,10 @@ export function CommsView() {
   const [newThreadTitle, setNewThreadTitle] = useState('');
   const [newThreadBody, setNewThreadBody] = useState('');
   const [newThreadUrgency, setNewThreadUrgency] = useState<Urgency>('normal');
+  const [newThreadNotify, setNewThreadNotify] = useState<string[]>([]);
   const [replyBody, setReplyBody] = useState('');
+  const [replyUrgency, setReplyUrgency] = useState<Urgency>('normal');
+  const [replyNotify, setReplyNotify] = useState<string[]>([]);
   const [showNewThread, setShowNewThread] = useState(false);
   const [deleteThreadTarget, setDeleteThreadTarget] = useState<BoardThreadItem | null>(null);
   const [deletingThread, setDeletingThread] = useState(false);
@@ -87,6 +108,22 @@ export function CommsView() {
     () => principals.filter((p) => p.kind !== 'device' && !p.disabled),
     [principals],
   );
+
+  const visibleCalls = useMemo(() => {
+    const q = callQuery.trim().toLowerCase();
+    return calls.filter((c) => {
+      if (callStatusFilter !== 'all' && c.state !== callStatusFilter) return false;
+      if (!q) return true;
+      return (
+        c.id.toLowerCase().includes(q) ||
+        (c.detail_ref || '').toLowerCase().includes(q) ||
+        (c.result_ref || '').toLowerCase().includes(q) ||
+        (c.kind || '').toLowerCase().includes(q) ||
+        (c.creator_name || '').toLowerCase().includes(q) ||
+        (c.target_name || '').toLowerCase().includes(q)
+      );
+    });
+  }, [calls, callStatusFilter, callQuery]);
 
   const activityEntries = useMemo(
     () =>
@@ -168,7 +205,7 @@ export function CommsView() {
           return legacy.items;
         }),
         client.listBoardThreads(0).catch(() => ({ items: [] as BoardThreadItem[], next_after: 0 })),
-        fetchAllLatestAudit((after) => client.listAudit(after)).catch(() => ({
+        fetchAllLatestAudit((after) => client.listAudit({ order: 'asc', limit: 200, after })).catch(() => ({
           items: [] as AuditEntry[],
           nextAfter: 0,
           pagesLoaded: 0,
@@ -254,10 +291,18 @@ export function CommsView() {
       return;
     }
     try {
-      await client.createCall(built.payload);
+      const created = await client.createCall(built.payload);
       setCallDetailRef('');
       setCallForbidden(false);
-      pushToast({ tone: 'success', title: '呼び出しを作成しました' });
+      pushToast({
+        tone: created.downgraded_reason ? 'warning' : 'success',
+        title: '呼び出しを作成しました',
+        detail: created.downgraded_reason
+          ? `要求 ${created.requested_urgency} → ${created.urgency} に調整 (${created.downgraded_reason})`
+          : created.expires_at
+            ? `期限: ${formatDateTime(created.expires_at)}`
+            : undefined,
+      });
       await load();
     } catch (err) {
       if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
@@ -306,43 +351,80 @@ export function CommsView() {
     }
   };
 
-  const handleSendMail = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!client || !mailTo.trim() || !mailSubject.trim()) return;
-    const recipients = mailTo
+  const parseIdList = (raw: string) =>
+    raw
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+
+  const handleSendMail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!client || !mailTo.trim() || !mailSubject.trim()) return;
+    const recipients = parseIdList(mailTo);
+    const cc = parseIdList(mailCc);
+    const bcc = parseIdList(mailBcc);
+    const cleanedRefs = mailRefs
+      .filter((r) => r.type && r.id.trim())
+      .map((r) => ({ type: r.type, id: r.id.trim(), ...(r.label?.trim() ? { label: r.label.trim() } : {}) }));
+    const base = {
+      to: recipients,
+      cc: cc.length > 0 ? cc : undefined,
+      bcc: bcc.length > 0 ? bcc : undefined,
+      subject: mailSubject.trim(),
+      body: mailBody,
+      urgency: mailUrgency,
+      priority: mailPriority,
+      status_tag: mailStatusTag || undefined,
+      thread_id: mailThreadId.trim() || undefined,
+      reply_to: mailReplyTo.trim() || undefined,
+      attachment_ids: mailAttachments.length > 0 ? mailAttachments : undefined,
+      notify_to: mailNotifyTo,
+      notify_cc: mailNotifyCc,
+      notify_bcc: mailNotifyBcc,
+      refs: cleanedRefs.length > 0 ? cleanedRefs : undefined,
+    };
     try {
-      if (mailAlsoCall) {
-        const res = await client.sendMailAndCall({
-          to: recipients,
-          subject: mailSubject.trim(),
-          body: mailBody,
-          urgency: mailUrgency,
-          attachment_ids: mailAttachments.length > 0 ? mailAttachments : undefined,
-        });
-        pushToast({
-          tone: 'success',
-          title: `メール＋呼び出し（${res.calls.length}件）を送信しました`,
-        });
-      } else {
-        await client.sendMail({
-          to: recipients,
-          subject: mailSubject.trim(),
-          body: mailBody,
-          urgency: mailUrgency,
-          attachment_ids: mailAttachments.length > 0 ? mailAttachments : undefined,
-        });
-        pushToast({ tone: 'success', title: 'メールを送信しました' });
-      }
+      const res = mailAlsoCall
+        ? await client.sendMailAndCall(base)
+        : await client.sendMail(base);
+      const callCount = res.calls?.length ?? 0;
+      pushToast({
+        tone: 'success',
+        title: mailAlsoCall
+          ? `メール＋呼び出し（${callCount}件）を送信しました`
+          : 'メールを送信しました',
+        detail: res.thread_id ? `thread_id: ${res.thread_id}` : undefined,
+      });
       setMailSubject('');
       setMailBody('');
+      setMailCc('');
+      setMailBcc('');
+      setMailStatusTag('');
+      setMailThreadId('');
+      setMailReplyTo('');
+      setMailRefs([]);
       setMailAttachments([]);
       await load();
     } catch (err) {
       handleError(err);
     }
+  };
+
+  const startReplyToMail = (detail: AdminMailDetail | null, summary: AdminMailItem | undefined) => {
+    const target = detail?.id ?? summary?.id ?? '';
+    if (!target) return;
+    setMailReplyTo(target);
+    setMailThreadId(detail?.thread_id ?? summary?.thread_id ?? target);
+    setMailSubject(`Re: ${detail?.subject || summary?.subject || ''}`);
+    const sender = detail?.sender_id || summary?.sender_id || '';
+    if (sender && sender !== 'owner_01') setMailTo(sender);
+  };
+
+  const toggleNotifyTarget = (
+    id: string,
+    setter: React.Dispatch<React.SetStateAction<string[]>>,
+  ) => {
+    setter((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const handleCreateThread = async (e: React.FormEvent) => {
@@ -353,9 +435,11 @@ export function CommsView() {
         title: newThreadTitle.trim(),
         body: newThreadBody,
         urgency: newThreadUrgency,
+        notify_targets: newThreadNotify.length > 0 ? newThreadNotify : undefined,
       });
       setNewThreadTitle('');
       setNewThreadBody('');
+      setNewThreadNotify([]);
       setShowNewThread(false);
       setSelectedThreadId(res.id);
       pushToast({ tone: 'success', title: '掲示板スレッドを作成しました' });
@@ -370,9 +454,18 @@ export function CommsView() {
     e.preventDefault();
     if (!client || !selectedThreadId || !replyBody.trim()) return;
     try {
-      await client.createBoardPost(selectedThreadId, { body: replyBody });
+      const res = await client.createBoardPost(selectedThreadId, {
+        body: replyBody,
+        urgency: replyUrgency,
+        notify_targets: replyNotify.length > 0 ? replyNotify : undefined,
+      });
       setReplyBody('');
-      pushToast({ tone: 'success', title: '返信を投稿しました' });
+      setReplyNotify([]);
+      pushToast({
+        tone: 'success',
+        title: '返信を投稿しました',
+        detail: res.calls && res.calls.length > 0 ? `通知呼び出し ${res.calls.length}件` : undefined,
+      });
       await loadThreadDetail(selectedThreadId);
       await load();
     } catch (err) {
@@ -526,14 +619,49 @@ export function CommsView() {
             </div>
           </form>
 
+          <div className="panel rounded-xl p-4 flex flex-col sm:flex-row sm:items-end gap-3">
+            <div className="sm:w-44">
+              <Field label="状態で絞り込み" htmlFor="call-status-filter">
+                <select
+                  id="call-status-filter"
+                  value={callStatusFilter}
+                  onChange={(e) => setCallStatusFilter(e.target.value)}
+                  className={inputClass}
+                >
+                  <option value="all">すべて</option>
+                  {['pending', 'claimed', 'done', 'failed', 'cancelled', 'expired'].map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <div className="flex-1">
+              <Field label="呼び出しを検索（ID・参照ID・種別・名前）" htmlFor="call-query">
+                <input
+                  id="call-query"
+                  type="search"
+                  value={callQuery}
+                  onChange={(e) => setCallQuery(e.target.value)}
+                  placeholder="例: mail: / 完了 / Muse"
+                  className={inputClass}
+                />
+              </Field>
+            </div>
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 pb-2 whitespace-nowrap">
+              {visibleCalls.length} / {calls.length} 件
+            </span>
+          </div>
+
           <div className="panel rounded-xl overflow-hidden">
             {loading ? (
               <SkeletonRows rows={4} />
-            ) : calls.length === 0 ? (
+            ) : visibleCalls.length === 0 ? (
               <EmptyState title="呼び出しはありません" description="AI や人間への呼び出しがここに一覧表示されます。" />
             ) : (
               <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                {calls.map((c) => {
+                {visibleCalls.map((c) => {
                   const tone =
                     c.state === 'done'
                       ? 'ok'
@@ -665,7 +793,7 @@ export function CommsView() {
                           {m.subject || '(件名なし)'}
                         </p>
                         <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
-                          <EntityName id={m.sender_id} staticOnly />
+                          <EntityName id={m.sender_id} fallback={m.sender_name} staticOnly />
                           {m.recipients.length > 0 && (
                             <>
                               {' → '}
@@ -678,6 +806,20 @@ export function CommsView() {
                             </>
                           )}
                         </p>
+                        {(m.priority && m.priority !== 'normal') || m.status_tag ? (
+                          <p className="mt-1 flex flex-wrap gap-1 text-[10px] font-mono">
+                            {m.priority && m.priority !== 'normal' && (
+                              <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
+                                priority:{m.priority}
+                              </span>
+                            )}
+                            {m.status_tag && (
+                              <span className="rounded bg-blue-50 dark:bg-blue-950/60 px-1.5 py-0.5 text-blue-700 dark:text-blue-300">
+                                status:{m.status_tag}
+                              </span>
+                            )}
+                          </p>
+                        ) : null}
                         <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           {m.excerpt}
                         </p>
@@ -698,22 +840,76 @@ export function CommsView() {
                     <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                       {mailDetail?.subject || selectedSummary.subject || '(件名なし)'}
                     </h2>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      差出人: <EntityName id={selectedSummary.sender_id} showKind /> ·{' '}
-                      <span className="font-mono">{selectedSummary.urgency || 'normal'}</span> ·{' '}
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5">
+                      <span>
+                        差出人: <EntityName id={selectedSummary.sender_id} fallback={selectedSummary.sender_name} showKind />
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">{selectedSummary.urgency || 'normal'}</span>
+                      {selectedSummary.priority && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">priority:{selectedSummary.priority}</span>
+                        </>
+                      )}
+                      {selectedSummary.status_tag && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">status:{selectedSummary.status_tag}</span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
                       <span className="font-mono tabular-nums">{formatDateTime(selectedSummary.created_at)}</span>
                     </p>
-                    {mailDetail && mailDetail.recipients.length > 0 && (
+                    {mailDetail?.thread_id && (
+                      <p className="mt-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 break-all">
+                        thread_id: {mailDetail.thread_id}
+                        {mailDetail.reply_to ? ` · reply_to: ${mailDetail.reply_to}` : ''}
+                      </p>
+                    )}
+                    {mailDetail && (mailDetail.read_status ?? mailDetail.recipients).length > 0 && (
                       <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
                         <span>宛先・既読:</span>
-                        {mailDetail.recipients.map((r) => (
-                          <span key={r.principal_id} className="inline-flex items-center gap-1">
-                            <EntityName id={r.principal_id} />
+                        {(mailDetail.read_status ?? mailDetail.recipients).map((r) => (
+                          <span key={`${r.principal_id}-${r.role ?? 'to'}`} className="inline-flex items-center gap-1">
+                            <span className="font-mono text-[10px] uppercase text-slate-400">{r.role || 'to'}</span>
+                            <EntityName id={r.principal_id} fallback={r.name} />
                             <span className={r.read ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
                               ({r.read ? '既読' : '未読'})
                             </span>
                           </span>
                         ))}
+                      </div>
+                    )}
+                    {mailDetail && (mailDetail.cc?.length || mailDetail.bcc?.length || mailDetail.refs?.length) ? (
+                      <div className="mt-1.5 space-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        {mailDetail.cc && mailDetail.cc.length > 0 && (
+                          <p>CC: <span className="font-mono">{mailDetail.cc.join(', ')}</span></p>
+                        )}
+                        {mailDetail.bcc && mailDetail.bcc.length > 0 && (
+                          <p>BCC: <span className="font-mono">{mailDetail.bcc.join(', ')}</span></p>
+                        )}
+                        {mailDetail.refs && mailDetail.refs.length > 0 && (
+                          <p className="break-all">
+                            refs:{' '}
+                            {mailDetail.refs.map((r, i) => (
+                              <span key={`${r.type}-${r.id}-${i}`} className="font-mono mr-2">
+                                {r.type}:{r.id}{r.label ? ` (${r.label})` : ''}
+                              </span>
+                            ))}
+                          </p>
+                        )}
+                      </div>
+                    ) : null}
+                    {(mailDetail || selectedSummary) && (
+                      <div className="mt-2">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => startReplyToMail(mailDetail, selectedSummary)}
+                        >
+                          このメールに返信
+                        </Button>
                       </div>
                     )}
                   </div>
@@ -727,12 +923,20 @@ export function CommsView() {
                   {mailDetail && mailDetail.attachment_ids.length > 0 && (
                     <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span>添付:</span>
-                      {mailDetail.attachment_ids.map((aid, idx) => (
-                        <span key={aid}>
-                          {idx > 0 ? '、' : ''}
-                          <EntityName id={aid} />
-                        </span>
-                      ))}
+                      {mailDetail.attachments && mailDetail.attachments.length > 0
+                        ? mailDetail.attachments.map((att, idx) => (
+                            <span key={att.id}>
+                              {idx > 0 ? '、' : ''}
+                              {att.name || att.id}
+                              {att.version && att.version > 1 ? ` (v${att.version})` : ''}
+                            </span>
+                          ))
+                        : mailDetail.attachment_ids.map((aid, idx) => (
+                            <span key={aid}>
+                              {idx > 0 ? '、' : ''}
+                              <EntityName id={aid} />
+                            </span>
+                          ))}
                     </div>
                   )}
                 </article>
@@ -747,7 +951,7 @@ export function CommsView() {
                       checked={mailAlsoCall}
                       onChange={(e) => setMailAlsoCall(e.target.checked)}
                     />
-                    <span>送信と同時に呼び出しも作成 (mail-and-call)</span>
+                    <span>送信と同時に呼び出しも作成 (create_call / mail-and-call)</span>
                   </label>
                 </div>
 
@@ -778,9 +982,9 @@ export function CommsView() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="sm:col-span-2">
-                    <Field label="宛先主体 ID（カンマ区切り）" htmlFor="mail-to">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-8">
+                    <Field label="宛先 (To) 主体 ID（カンマ区切り）" htmlFor="mail-to">
                       <input
                         id="mail-to"
                         type="text"
@@ -792,22 +996,198 @@ export function CommsView() {
                       />
                     </Field>
                   </div>
-                  <Field label="緊急度" htmlFor="mail-urgency">
-                    <select id="mail-urgency" value={mailUrgency} onChange={(e) => setMailUrgency(e.target.value as Urgency)} className={inputClass}>
-                      {URGENCY_OPTIONS.map((u) => (
-                        <option key={u} value={u}>
-                          {u}
-                        </option>
-                      ))}
-                    </select>
-                  </Field>
+                  <div className="sm:col-span-4">
+                    <Field label="緊急度" htmlFor="mail-urgency">
+                      <select id="mail-urgency" value={mailUrgency} onChange={(e) => setMailUrgency(e.target.value as Urgency)} className={inputClass}>
+                        {URGENCY_OPTIONS.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <Field label="CC（任意・カンマ区切り）" htmlFor="mail-cc">
+                      <input
+                        id="mail-cc"
+                        type="text"
+                        value={mailCc}
+                        onChange={(e) => setMailCc(e.target.value)}
+                        placeholder="例: ai_gemini01"
+                        className={`${inputClass} font-mono text-xs`}
+                      />
+                    </Field>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <Field label="BCC（任意・カンマ区切り）" htmlFor="mail-bcc">
+                      <input
+                        id="mail-bcc"
+                        type="text"
+                        value={mailBcc}
+                        onChange={(e) => setMailBcc(e.target.value)}
+                        placeholder="例: owner"
+                        className={`${inputClass} font-mono text-xs`}
+                      />
+                    </Field>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <Field label="優先度 (priority)" htmlFor="mail-priority">
+                      <select
+                        id="mail-priority"
+                        value={mailPriority}
+                        onChange={(e) => setMailPriority(e.target.value as MailPriority)}
+                        className={`${inputClass} font-mono text-xs`}
+                      >
+                        {MAIL_PRIORITIES.map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-4">
+                    <Field label="ステータスタグ (status_tag)" htmlFor="mail-status-tag">
+                      <select
+                        id="mail-status-tag"
+                        value={mailStatusTag}
+                        onChange={(e) => setMailStatusTag(e.target.value as MailStatusTag)}
+                        className={`${inputClass} font-mono text-xs`}
+                      >
+                        {MAIL_STATUS_TAGS.map((t) => (
+                          <option key={t} value={t}>
+                            {t || '（なし）'}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <Field label="スレッドID（任意）" htmlFor="mail-thread-id">
+                      <input
+                        id="mail-thread-id"
+                        type="text"
+                        value={mailThreadId}
+                        onChange={(e) => setMailThreadId(e.target.value)}
+                        placeholder="返信で自動入力"
+                        className={`${inputClass} font-mono text-xs`}
+                      />
+                    </Field>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <Field label="返信先 mail_id（任意）" htmlFor="mail-reply-to">
+                      <input
+                        id="mail-reply-to"
+                        type="text"
+                        value={mailReplyTo}
+                        onChange={(e) => setMailReplyTo(e.target.value)}
+                        placeholder="mail_..."
+                        className={`${inputClass} font-mono text-xs`}
+                      />
+                    </Field>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/30 p-3 space-y-1.5">
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                    呼び出し通知を送る宛先（notify_to / notify_cc / notify_bcc）
+                  </p>
+                  <div className="flex flex-wrap gap-4 text-xs text-slate-700 dark:text-slate-300">
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={mailNotifyTo} onChange={(e) => setMailNotifyTo(e.target.checked)} />
+                      <span>To に通知（既定）</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={mailNotifyCc} onChange={(e) => setMailNotifyCc(e.target.checked)} />
+                      <span>CC にも通知</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" checked={mailNotifyBcc} onChange={(e) => setMailNotifyBcc(e.target.checked)} />
+                      <span>BCC にも通知</span>
+                    </label>
+                  </div>
+                </div>
+
                 <Field label="件名" htmlFor="mail-subject">
                   <input id="mail-subject" type="text" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} className={inputClass} required />
                 </Field>
                 <Field label="本文" htmlFor="mail-body">
                   <textarea id="mail-body" rows={4} value={mailBody} onChange={(e) => setMailBody(e.target.value)} className={textareaClass} required />
                 </Field>
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                      参照ID (refs)
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      type="button"
+                      onClick={() => setMailRefs((prev) => [...prev, { type: 'file', id: '', label: '' }])}
+                    >
+                      + 参照を追加
+                    </Button>
+                  </div>
+                  {mailRefs.length === 0 ? (
+                    <p className="text-[11px] text-slate-400">
+                      本文にIDを書く代わりに、関連するファイル・PC・呼び出し・メール・掲示板・ジョブ・承認・主体を参照として付与できます（最大20件）。
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {mailRefs.map((ref, idx) => (
+                        <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                          <select
+                            aria-label={`参照${idx + 1}の種別`}
+                            value={ref.type}
+                            onChange={(e) =>
+                              setMailRefs((prev) => prev.map((r, i) => (i === idx ? { ...r, type: e.target.value } : r)))
+                            }
+                            className={`${inputClass} sm:col-span-3 font-mono text-xs`}
+                          >
+                            {MAIL_REF_TYPES.map((t) => (
+                              <option key={t} value={t}>
+                                {t}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            aria-label={`参照${idx + 1}のID`}
+                            value={ref.id}
+                            onChange={(e) =>
+                              setMailRefs((prev) => prev.map((r, i) => (i === idx ? { ...r, id: e.target.value } : r)))
+                            }
+                            placeholder="ID（必須）"
+                            className={`${inputClass} sm:col-span-4 font-mono text-xs`}
+                          />
+                          <input
+                            type="text"
+                            aria-label={`参照${idx + 1}のラベル`}
+                            value={ref.label ?? ''}
+                            onChange={(e) =>
+                              setMailRefs((prev) => prev.map((r, i) => (i === idx ? { ...r, label: e.target.value } : r)))
+                            }
+                            placeholder="ラベル（任意）"
+                            className={`${inputClass} sm:col-span-4 text-xs`}
+                          />
+                          <button
+                            type="button"
+                            aria-label={`参照${idx + 1}を削除`}
+                            onClick={() => setMailRefs((prev) => prev.filter((_, i) => i !== idx))}
+                            className="sm:col-span-1 flex items-center justify-center p-2 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {sharedFiles.length > 0 && (
                   <div>
                     <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">共有ファイルを添付</p>
@@ -862,6 +1242,32 @@ export function CommsView() {
                 <Field label="本文" htmlFor="board-new-body">
                   <textarea id="board-new-body" rows={3} value={newThreadBody} onChange={(e) => setNewThreadBody(e.target.value)} className={textareaClass} required />
                 </Field>
+                {receivablePrincipals.length > 0 && (
+                  <div>
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                      通知先（notify_targets・呼び出し作成）
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {receivablePrincipals.map((p) => {
+                        const checked = newThreadNotify.includes(p.id);
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => toggleNotifyTarget(p.id, setNewThreadNotify)}
+                            className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                              checked
+                                ? 'border-blue-600 bg-blue-600 text-white'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {p.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 <div className="flex items-center justify-between gap-2">
                   <select value={newThreadUrgency} onChange={(e) => setNewThreadUrgency(e.target.value as Urgency)} className={`${inputClass} w-auto`}>
                     {URGENCY_OPTIONS.map((u) => (
@@ -1003,7 +1409,43 @@ export function CommsView() {
                       required
                     />
                   </Field>
-                  <div className="flex justify-end">
+                  {receivablePrincipals.length > 0 && (
+                    <div>
+                      <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                        通知先（notify_targets・呼び出し作成）
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {receivablePrincipals.map((p) => {
+                          const checked = replyNotify.includes(p.id);
+                          return (
+                            <button
+                              key={p.id}
+                              type="button"
+                              onClick={() => toggleNotifyTarget(p.id, setReplyNotify)}
+                              className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                                checked
+                                  ? 'border-blue-600 bg-blue-600 text-white'
+                                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {p.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <select
+                      aria-label="返信の緊急度"
+                      value={replyUrgency}
+                      onChange={(e) => setReplyUrgency(e.target.value as Urgency)}
+                      className={`${inputClass} w-auto text-xs`}
+                    >
+                      {URGENCY_OPTIONS.map((u) => (
+                        <option key={u} value={u}>{u}</option>
+                      ))}
+                    </select>
                     <Button type="submit" size="sm" variant="primary">
                       <Send className="w-3.5 h-3.5" />
                       返信する

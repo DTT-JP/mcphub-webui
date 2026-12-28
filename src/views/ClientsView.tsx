@@ -28,6 +28,7 @@ export function ClientsView() {
   const [v016Unsupported, setV016Unsupported] = useState(false);
 
   const [pairCode, setPairCode] = useState('');
+  const [rowCodes, setRowCodes] = useState<Record<string, string>>({});
   const [approvingCode, setApprovingCode] = useState<string | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ClientInfo | null>(null);
   const [revokeSessionTarget, setRevokeSessionTarget] = useState<TokenInfo | null>(null);
@@ -202,7 +203,7 @@ export function ClientsView() {
                   承認待ちのペアリング一覧
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  新しいブラウザや hubctl から届いた承認リクエストです。CLI なしでここからワンクリック承認できます。
+                  新しいブラウザや hubctl から届いた承認リクエストです。Hub の /api/admin/pairing/pending は申請ID（codes.id）のみを返し8文字の承認コードは返さないため、承認コードは端末（クライアントアプリ / hubctl）に表示されたものを入力してください。
                 </p>
               </div>
               <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
@@ -223,7 +224,7 @@ export function ClientsView() {
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
                       <th className="px-5 py-3 font-medium">端末名</th>
-                      <th className="px-4 py-3 font-medium">承認コード</th>
+                      <th className="px-4 py-3 font-medium">申請ID</th>
                       <th className="px-4 py-3 font-medium">有効期限</th>
                       <th className="px-5 py-3 font-medium text-right">操作</th>
                     </tr>
@@ -232,22 +233,36 @@ export function ClientsView() {
                     {pendingPairings.map((p) => (
                       <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                         <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100">{p.name}</td>
-                        <td className="px-4 py-3 font-mono text-xs tracking-wider text-slate-700 dark:text-slate-300">
+                        <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400 break-all">
                           {p.id}
                         </td>
                         <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap" title={formatDateTime(p.expires_at)}>
                           {formatRelativeTime(p.expires_at)}
                         </td>
-                        <td className="px-5 py-3 text-right">
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            disabled={approvingCode !== null}
-                            onClick={() => void approveCode(p.id)}
-                          >
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            {approvingCode === p.id.toUpperCase() ? '承認中...' : '承認'}
-                          </Button>
+                        <td className="px-5 py-3">
+                          <div className="flex items-center justify-end gap-2">
+                            <input
+                              type="text"
+                              aria-label={`${p.name} の8文字承認コード`}
+                              value={rowCodes[p.id] ?? ''}
+                              onChange={(e) => setRowCodes((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                              placeholder="8文字の承認コード"
+                              maxLength={16}
+                              className="w-36 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-mono uppercase tracking-wider text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px]"
+                            />
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={
+                                approvingCode !== null ||
+                                (rowCodes[p.id] ?? '').replace(/[-\s]/g, '').length !== 8
+                              }
+                              onClick={() => void approveCode(rowCodes[p.id] ?? '')}
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              {approvingCode === (rowCodes[p.id] ?? '').trim().toUpperCase() ? '承認中...' : '承認'}
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -268,7 +283,7 @@ export function ClientsView() {
               <Field
                 label="承認コードを直接入力（hubctl approve 相当）"
                 htmlFor="pairing-code-input"
-                hint="一覧に出ない場合や、別の場所で表示されたコードを直接入力して承認できます（大文字自動変換）。"
+                hint="クライアントアプリ / hubctl に表示された8文字の承認コードを入力してください（ハイフン・空白は除去、大文字自動変換）。"
               >
                 <input
                   id="pairing-code-input"

@@ -1,10 +1,16 @@
 import {
   CALL_KINDS,
+  DEVICE_DISPLAY_OPTIONS,
+  DEVICE_OS_OPTIONS,
   URGENCY_OPTIONS,
   type ApiErrorPayload,
   type CallKind,
+  type Cursor,
+  type DeviceDisplay,
+  type DeviceOS,
   type Grant,
   type GrantEffect,
+  type ListQueryParams,
   type PermissionName,
   type PrincipalKind,
   type SettingBound,
@@ -48,8 +54,117 @@ export function isSafeRedirectUrl(raw: string): boolean {
   }
 }
 
+/**
+ * Extracts the redirect target from POST /api/admin/oauth/requests/{id} responses.
+ * mcphub v0.1.6+ returns {"redirect_uri": "...", "principal_id": "..."}; it never returns
+ * `redirect_url`. Reading the wrong key made `isSafeRedirectUrl(undefined)` reject every
+ * valid Google OAuth redirect with the unsafe-scheme message.
+ */
+export function getOAuthRedirectUri(
+  res: { redirect_uri?: string | null; redirect_url?: string | null } | null | undefined,
+): string | undefined {
+  const uri = typeof res?.redirect_uri === 'string' ? res.redirect_uri.trim() : '';
+  return uri || undefined;
+}
+
 export function isCimdClientId(clientId: string): boolean {
   return clientId.startsWith('https://');
+}
+
+/** Encodes a numeric sequence into mcphub's opaque `cur_<base64url(8-byte big-endian)>` cursor. */
+export function encodeCursorSeq(seq: number): string {
+  const n = BigInt(Math.max(0, Math.trunc(Number.isFinite(seq) ? seq : 0)));
+  const bytes = new Uint8Array(8);
+  let v = n;
+  for (let i = 7; i >= 0; i--) {
+    bytes[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return `cur_${btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+}
+
+/** Decodes either a v0.2.0 `cur_...` cursor or a legacy non-negative integer sequence. */
+export function decodeCursorSeq(raw?: Cursor | null): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) return Number(trimmed);
+  if (!trimmed.startsWith('cur_')) return undefined;
+  const enc = trimmed.slice(4);
+  if (!/^[A-Za-z0-9_-]+$/.test(enc)) return undefined;
+  try {
+    const padded = enc + '='.repeat((4 - (enc.length % 4)) % 4);
+    const binary = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
+    if (binary.length !== 8) return undefined;
+    let v = 0n;
+    for (let i = 0; i < 8; i++) v = (v << 8n) | BigInt(binary.charCodeAt(i));
+    if (v > 0x7fffffffffffffffn) return undefined;
+    return Number(v);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Builds the shared mcphub v0.1.8+ list query string (order, limit, before, after, q, since, until). */
+export function buildListQuery(input?: ListQueryParams | Cursor): string {
+  const params = new URLSearchParams();
+  if (typeof input === 'number' || typeof input === 'string') {
+    if (input !== 0 && input !== '') params.set('after', String(input));
+  } else if (input) {
+    if (input.order) params.set('order', input.order);
+    if (typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0) {
+      params.set('limit', String(Math.trunc(input.limit)));
+    }
+    if (input.before !== undefined && input.before !== '' && input.before !== 0) {
+      params.set('before', String(input.before));
+    }
+    if (input.after !== undefined && input.after !== '' && input.after !== 0) {
+      params.set('after', String(input.after));
+    }
+    if (input.q?.trim()) params.set('q', input.q.trim());
+    if (input.since?.trim()) params.set('since', input.since.trim());
+    if (input.until?.trim()) params.set('until', input.until.trim());
+  }
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
+export function isValidDeviceOs(value: string): value is DeviceOS {
+  return (DEVICE_OS_OPTIONS as readonly string[]).includes(value);
+}
+
+export function isValidDeviceDisplay(value: string): value is DeviceDisplay {
+  return (DEVICE_DISPLAY_OPTIONS as readonly string[]).includes(value);
+}
+
+/** Mirrors mcphub validCapabilityName: 1-64 chars of [a-z0-9_.-]. */
+export function isValidCapabilityName(value: string): boolean {
+  return /^[a-z0-9_.-]{1,64}$/.test(value);
+}
+
+export function parseCapabilitiesInput(
+  raw: string,
+): { ok: true; capabilities: string[] } | { ok: false; error: string } {
+  const parts = raw
+    .split(/[\s,]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const unique: string[] = [];
+  for (const part of parts) {
+    if (!isValidCapabilityName(part)) {
+      return { ok: false, error: `ケイパビリティ名が不正です: "${part}"（英小文字・数字・_ . - の1〜64文字）` };
+    }
+    if (!unique.includes(part)) unique.push(part);
+  }
+  if (unique.length > 32) {
+    return { ok: false, error: 'ケイパビリティは最大32件です。' };
+  }
+  return { ok: true, capabilities: unique };
 }
 
 export function formatBytes(bytes: number): string {
@@ -347,7 +462,7 @@ export function simulatePermission(input: {
   if (input.principalKind === 'admin') {
     return {
       decision: 'deny',
-      reason: 'mcphub v0.1.5 では持ち主（admin）にも /api/v1/* の初期権限がありません。明示的な許可付与が必要です。',
+      reason: 'mcphub v0.2.0 では持ち主（admin）にも /api/v1/* の初期権限がありません。明示的な許可付与が必要です。',
     };
   }
   return { decision: 'deny', reason: '一致する付与がなく、初期値で拒否されます。' };
@@ -442,8 +557,92 @@ export function classifyApiError(err: ApiErrorPayload): {
     case 'forbidden':
       return {
         title: '権限が不足しています',
-        guidance: 'mcphub v0.1.6 でもオーナー（admin）に /api/v1/* の明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
+        guidance: 'mcphub v0.2.0 でもオーナー（admin）に /api/v1/* の明示的な権限付与が必要です。主体・権限画面で許可を付与してください。',
         tone: 'error',
+      };
+    case 'permission_stopped':
+      return {
+        title: 'この権限は緊急停止中です',
+        guidance: '緊急停止画面で停止ルールを解除するか、別の手段を使ってください。',
+        tone: 'warning',
+      };
+    case 'principal_stopped':
+      return {
+        title: 'この主体は停止・無効化されています',
+        guidance: '主体・権限画面で状態を確認し、停止ルールまたは無効化を解除してください。',
+        tone: 'warning',
+      };
+    case 'locked':
+      return {
+        title: 'このスレッドはロックされています',
+        guidance: '管理者は投稿できますが、AI などは投稿できません。掲示板でロックを解除できます。',
+        tone: 'warning',
+      };
+    case 'PAIRING_INVALID_CODE':
+      return {
+        title: 'ペアリングキーが正しくありません',
+        guidance: '端末に表示された8桁の英数字（ハイフンなし）を入力してください。',
+        tone: 'warning',
+      };
+    case 'PAIRING_ALREADY_USED':
+      return {
+        title: 'このペアリングキーは使用済みです',
+        guidance: '端末側で新しいキーを発行してください。',
+        tone: 'warning',
+      };
+    case 'PAIRING_EXPIRED':
+      return {
+        title: 'ペアリングキーの有効期限切れです',
+        guidance: '端末側で新しいキーを再発行してください。',
+        tone: 'warning',
+      };
+    case 'too_many_clients':
+      return {
+        title: 'OAuth クライアントの上限に達しました',
+        guidance: '不要な OAuth クライアントを削除するか、設定値 oauth_client_max を確認してください。',
+        tone: 'warning',
+      };
+    case 'budget_exceeded':
+      return {
+        title: '外部 AI のトークン予算上限に達しました',
+        guidance: '1日あたりの利用量が上限に達しました。設定値 ai_daily_token_budget を確認してください。',
+        tone: 'warning',
+      };
+    case 'busy':
+      return {
+        title: '実行中の依頼が上限です',
+        guidance: '少し待ってから再度お試しください。',
+        tone: 'warning',
+      };
+    case 'incomplete':
+      return {
+        title: '分割アップロードが不足しています',
+        guidance: '不足しているパートを再送してから確定してください。',
+        tone: 'warning',
+      };
+    case 'hash_mismatch':
+      return {
+        title: 'SHA-256 が一致しません',
+        guidance: 'ファイル内容を確認して再アップロードしてください。',
+        tone: 'error',
+      };
+    case 'out_of_range':
+      return {
+        title: '設定値が範囲外または不明なキーです',
+        guidance: '各キーの許容範囲を確認してください。',
+        tone: 'warning',
+      };
+    case 'too_large':
+      return {
+        title: 'サイズ上限を超えています',
+        guidance: '対象の上限設定を確認し、ファイルや本文を小さくしてください。',
+        tone: 'warning',
+      };
+    case 'storage_full':
+      return {
+        title: '共有ファイルの容量上限を超えます',
+        guidance: '不要なファイルを削除するか、設定値 shared_storage_max_bytes を確認してください。',
+        tone: 'warning',
       };
     case 'device_offline':
       return {
@@ -631,21 +830,22 @@ export function filterAuditByPrefixes<T extends { action: string }>(
 
 export interface LatestAuditResult<T extends { seq: number }> {
   items: T[];
-  nextAfter: number;
+  nextAfter: Cursor;
   pagesLoaded: number;
   hitCap: boolean;
 }
 
 /**
- * mcphub GET /api/admin/audit?after=N returns ascending pages of ~200 rows.
- * Drain pages up to maxPages and return descending (newest-first) unique rows.
+ * Drains ascending pages (mcphub v0.2.0 uses opaque cur_... cursors and has_more)
+ * up to maxPages and returns descending (newest-first) unique rows.
+ * Also remains compatible with legacy numeric next_after values.
  */
 export async function fetchAllLatestAudit<T extends { seq: number }>(
-  fetchPage: (after: number) => Promise<{ items: T[]; next_after: number }>,
-  opts?: { startAfter?: number; maxPages?: number },
+  fetchPage: (after: Cursor) => Promise<{ items: T[]; next_after?: Cursor; has_more?: boolean }>,
+  opts?: { startAfter?: Cursor; maxPages?: number },
 ): Promise<LatestAuditResult<T>> {
   const maxPages = opts?.maxPages ?? 50;
-  let cursor = opts?.startAfter ?? 0;
+  let cursor: Cursor = opts?.startAfter ?? 0;
   let pagesLoaded = 0;
   let hitCap = false;
   const bySeq = new Map<number, T>();
@@ -657,13 +857,29 @@ export async function fetchAllLatestAudit<T extends { seq: number }>(
     for (const row of rows) {
       bySeq.set(row.seq, row);
     }
-    const maxRowSeq = rows.reduce((m, r) => (r.seq > m ? r.seq : m), cursor);
-    const nextCursor = Math.max(res.next_after ?? cursor, maxRowSeq);
-    if (rows.length === 0 || nextCursor <= cursor) {
-      cursor = nextCursor;
+    const curSeq = decodeCursorSeq(cursor) ?? 0;
+    const maxRowSeq = rows.reduce((m, r) => (r.seq > m ? r.seq : m), curSeq);
+    const serverNext: Cursor =
+      res.next_after ?? (rows.length > 0 ? encodeCursorSeq(Math.max(curSeq, maxRowSeq)) : cursor);
+    const nextSeq = decodeCursorSeq(serverNext);
+    const moved =
+      serverNext !== cursor && (nextSeq === undefined || nextSeq > curSeq);
+    if (rows.length === 0) {
+      cursor = serverNext;
       break;
     }
-    cursor = nextCursor;
+    if (!moved) {
+      if (res.has_more !== true) {
+        cursor = serverNext;
+        break;
+      }
+      cursor = encodeCursorSeq(Math.max(curSeq, maxRowSeq));
+    } else {
+      cursor = serverNext;
+    }
+    if (res.has_more === false) {
+      break;
+    }
     if (pagesLoaded >= maxPages) {
       hitCap = true;
     }

@@ -2,18 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildCreateCallPayload,
+  buildListQuery,
   buildWindowTextInputPayload,
   classifyApiError,
   clientPixelToWindowPixel,
   computeLockDecision,
+  decodeCursorSeq,
   detectFilePreviewKind,
+  encodeCursorSeq,
   fetchAllLatestAudit,
   filterAuditByPrefixes,
   getMissingGlobalPermissions,
+  getOAuthRedirectUri,
   isApprovalPending,
   isCimdClientId,
   isSafeRedirectUrl,
   isScreenTarget,
+  isValidCapabilityName,
+  isValidDeviceDisplay,
+  isValidDeviceOs,
   isValidWindowsPath,
   joinWindowsPath,
   mergeGlobalAllowGrants,
@@ -22,6 +29,7 @@ import {
   normalizeHubUrl,
   normalizeSha256IfMatch,
   parentWindowsPath,
+  parseCapabilitiesInput,
   simulatePermission,
   validateSettingPatch,
   validateWindowTextInput,
@@ -42,6 +50,54 @@ test('isSafeRedirectUrl and isCimdClientId validate OAuth URLs', () => {
   assert.equal(isSafeRedirectUrl('javascript:void(0)'), false);
   assert.equal(isCimdClientId('https://client.example.com/.well-known/oauth.json'), true);
   assert.equal(isCimdClientId('oauth_client_123'), false);
+});
+
+test('getOAuthRedirectUri reads mcphub v0.2.0 redirect_uri and rejects the obsolete redirect_url key', () => {
+  const googleRedirect =
+    'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-f76a0e4db7e94dc18e3cf7a1';
+  // Real mcphub internal/hub/oauth.go:327 response shape
+  const live = { redirect_uri: `${googleRedirect}?code=abc&state=${'A'.repeat(1052)}`, principal_id: 'p_1' };
+  assert.equal(getOAuthRedirectUri(live), live.redirect_uri);
+  assert.equal(isSafeRedirectUrl(getOAuthRedirectUri(live)!), true);
+  assert.equal(getOAuthRedirectUri({ redirect_url: 'https://app.example.com/cb' }), undefined);
+  assert.equal(getOAuthRedirectUri(null), undefined);
+  assert.equal(getOAuthRedirectUri({ redirect_uri: '   ' }), undefined);
+});
+
+test('encodeCursorSeq and decodeCursorSeq match mcphub list.go cursors', () => {
+  // Go: cur_ + base64.RawURLEncoding(big-endian int64)
+  assert.equal(encodeCursorSeq(1), 'cur_AAAAAAAAAAE');
+  assert.equal(decodeCursorSeq('cur_AAAAAAAAAAE'), 1);
+  assert.equal(decodeCursorSeq(encodeCursorSeq(123456)), 123456);
+  assert.equal(decodeCursorSeq('42'), 42);
+  assert.equal(decodeCursorSeq('cur_bad'), undefined);
+  assert.equal(decodeCursorSeq(undefined), undefined);
+});
+
+test('buildListQuery emits v0.1.8+ list parameters and skips empty values', () => {
+  assert.equal(buildListQuery(undefined), '');
+  assert.equal(buildListQuery(0), '');
+  assert.equal(buildListQuery(12), '?after=12');
+  assert.equal(
+    buildListQuery({ order: 'desc', limit: 50, after: 'cur_AAAAAAAAAAE', q: 'hello world', since: '2026-01-01T00:00:00Z' }),
+    '?order=desc&limit=50&after=cur_AAAAAAAAAAE&q=hello+world&since=2026-01-01T00%3A00%3A00Z',
+  );
+  assert.equal(buildListQuery({ q: '   ' }), '');
+});
+
+test('device capability validation mirrors mcphub v0.2.0 validCapabilityName and enums', () => {
+  assert.equal(isValidDeviceOs('windows'), true);
+  assert.equal(isValidDeviceOs('plan9'), false);
+  assert.equal(isValidDeviceDisplay('headless'), true);
+  assert.equal(isValidDeviceDisplay('crt'), false);
+  assert.equal(isValidCapabilityName('command'), true);
+  assert.equal(isValidCapabilityName('Bad Name'), false);
+  assert.deepEqual(parseCapabilitiesInput('command, files\nclipboard command'), {
+    ok: true,
+    capabilities: ['command', 'files', 'clipboard'],
+  });
+  assert.equal(parseCapabilitiesInput('command, INVALID').ok, false);
+  assert.equal(parseCapabilitiesInput(Array.from({ length: 33 }, (_, i) => `c${i}`).join(',')).ok, false);
 });
 
 test('simulatePermission follows DTT-JP/mcphub v0.1.3 authz.go precedence', () => {
@@ -302,7 +358,7 @@ test('fetchAllLatestAudit drains ascending pages and returns newest-first dedupl
     2: { items: [{ seq: 2 }, { seq: 3 }, { seq: 4 }], next_after: 4 },
     4: { items: [], next_after: 4 },
   };
-  const res = await fetchAllLatestAudit(async (after) => pages[after] ?? { items: [], next_after: after });
+  const res = await fetchAllLatestAudit(async (after) => pages[typeof after === 'number' ? after : 0] ?? { items: [], next_after: after });
   assert.deepEqual(
     res.items.map((x) => x.seq),
     [4, 3, 2, 1],
@@ -312,7 +368,10 @@ test('fetchAllLatestAudit drains ascending pages and returns newest-first dedupl
   assert.equal(res.pagesLoaded, 3);
 
   const capped = await fetchAllLatestAudit(
-    async (after) => ({ items: [{ seq: after + 1 }], next_after: after + 1 }),
+    async (after) => {
+      const n = typeof after === 'number' ? after : 0;
+      return { items: [{ seq: n + 1 }], next_after: n + 1 };
+    },
     { maxPages: 2 },
   );
   assert.equal(capped.hitCap, true);
@@ -389,7 +448,7 @@ test('classifyApiError distinguishes 401 signature_required vs unauthorized (hub
     code: 'forbidden',
     message: 'forbidden',
   });
-  assert.match(forbidden.guidance, /mcphub v0\.1\.6/);
+  assert.match(forbidden.guidance, /mcphub v0\.2\.0/);
 });
 
 

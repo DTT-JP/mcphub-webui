@@ -46,6 +46,7 @@ export function FilesView() {
   const [previewTarget, setPreviewTarget] = useState<SharedFileItem | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [ownerFilter, setOwnerFilter] = useState<'all' | 'non_owner'>('all');
+  const [fileQuery, setFileQuery] = useState('');
 
   // New text file form
   const [showTextCreate, setShowTextCreate] = useState(false);
@@ -72,13 +73,19 @@ export function FilesView() {
     [items, ownerPrincipal],
   );
 
-  const filteredItems = useMemo(
-    () =>
-      ownerFilter === 'non_owner' && ownerPrincipal
-        ? items.filter((item) => item.owner_id !== ownerPrincipal.id)
-        : items,
-    [items, ownerFilter, ownerPrincipal],
-  );
+  const filteredItems = useMemo(() => {
+    const q = fileQuery.trim().toLowerCase();
+    return items.filter((item) => {
+      if (ownerFilter === 'non_owner' && ownerPrincipal && item.owner_id === ownerPrincipal.id) return false;
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        item.owner_id.toLowerCase().includes(q) ||
+        (item.logical_id || '').toLowerCase().includes(q)
+      );
+    });
+  }, [items, ownerFilter, ownerPrincipal, fileQuery]);
 
   const load = async () => {
     if (!client) return;
@@ -323,16 +330,28 @@ export function FilesView() {
             { value: 'uploads', label: 'アップロード途中', count: uploads.length },
           ]}
         />
-        {tab === 'files' && ownerPrincipal && items.length > 0 && (
-          <SegmentedTabs
-            ariaLabel="登録者フィルタ"
-            value={ownerFilter}
-            onChange={setOwnerFilter}
-            options={[
-              { value: 'all', label: 'すべて', count: items.length },
-              { value: 'non_owner', label: 'オーナー以外', count: nonOwnerCount },
-            ]}
-          />
+        {tab === 'files' && items.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="search"
+              aria-label="共有ファイルを検索"
+              value={fileQuery}
+              onChange={(e) => setFileQuery(e.target.value)}
+              placeholder="ファイル名・ID・登録者で検索"
+              className={`${inputClass} w-52 min-h-[36px] py-1 text-xs`}
+            />
+            {ownerPrincipal && (
+              <SegmentedTabs
+                ariaLabel="登録者フィルタ"
+                value={ownerFilter}
+                onChange={setOwnerFilter}
+                options={[
+                  { value: 'all', label: 'すべて', count: items.length },
+                  { value: 'non_owner', label: 'オーナー以外', count: nonOwnerCount },
+                ]}
+              />
+            )}
+          </div>
         )}
       </div>
 
@@ -410,9 +429,16 @@ export function FilesView() {
           ) : filteredItems.length === 0 ? (
             <EmptyState
               title="該当する共有ファイルはありません"
-              description="オーナー以外の登録者による共有ファイルはまだありません。"
+              description="検索条件または登録者フィルタを変えてみてください。"
               action={
-                <Button size="sm" variant="secondary" onClick={() => setOwnerFilter('all')}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setOwnerFilter('all');
+                    setFileQuery('');
+                  }}
+                >
                   すべて表示
                 </Button>
               }
@@ -443,6 +469,16 @@ export function FilesView() {
                           >
                             {item.name}
                           </button>
+                          {item.version && item.version > 1 && (
+                            <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                              v{item.version}
+                            </span>
+                          )}
+                          {item.is_latest === false && (
+                            <span className="rounded bg-amber-100 dark:bg-amber-950/60 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-300">
+                              旧版
+                            </span>
+                          )}
                           {item.version !== undefined && item.version > 1 && (
                             <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                               v{item.version}
