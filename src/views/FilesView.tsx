@@ -4,9 +4,10 @@ import { useHub } from '../context/HubContext';
 import { useLiveEvents } from '../hooks/useLiveEvents';
 import { HubApiError } from '../lib/api';
 import { sha256Hex } from '../lib/crypto';
+import { ADMIN_FILES_PAGE_SIZE, lastAdminFileSeq, mayHaveMoreAdminFiles, mergeAdminFiles, summarizeFileUsage } from '../lib/files';
 import { formatBytes, formatDateTime, isUnsupportedApiError } from '../lib/rules';
 import { getRouteParam, withRouteParams } from '../lib/route';
-import type { AdminFileItem, SharedFileItem, UploadItem } from '../types/mcphub';
+import type { AdminFileItem, FileStats, SharedFileItem, UploadItem } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
 import { FilePreviewModal } from '../components/FilePreviewModal';
@@ -45,6 +46,13 @@ export function FilesView() {
   const [deleting, setDeleting] = useState(false);
   const [ownerFilter, setOwnerFilter] = useState<'all' | 'non_owner'>('all');
   const [fileQuery, setFileQuery] = useState('');
+  const [stats, setStats] = useState<FileStats | null>(null);
+  const [filesHasMore, setFilesHasMore] = useState(false);
+  const [filesExhausted, setFilesExhausted] = useState(false);
+  const [filesNextBefore, setFilesNextBefore] = useState<number | string | undefined>(undefined);
+  const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
+  const itemsRef = useRef<AdminFileItem[]>([]);
+  itemsRef.current = items;
 
   // New text file form
   const [showTextCreate, setShowTextCreate] = useState(false);
@@ -82,11 +90,27 @@ export function FilesView() {
 
   const loadedOnceRef = useRef(false);
 
-  const loadFiles = async (opts?: { skipCache?: boolean }) => {
+  const loadFiles = async (opts?: { skipCache?: boolean; append?: boolean }) => {
     if (!client) return;
-    setError(null);
-    setForbidden(false);
+    if (opts?.append) setLoadingMoreFiles(true);
+    else {
+      setError(null);
+      setForbidden(false);
+    }
     try {
+      if (opts?.append) {
+        // /api/admin/files is a fixed LIMIT 200 page without a next cursor, so additional
+        // pages use the equivalent /api/v1/files cursor API (before=<min seq> → older rows).
+        const res = await client.listSharedFiles({ order: 'desc', limit: 50, before: filesNextBefore }, opts);
+        const incoming = (res.items ?? []).map((f) => ({ ...f, owner_name: (f as AdminFileItem).owner_name })) as AdminFileItem[];
+        const merged = mergeAdminFiles(itemsRef.current, incoming);
+        const grew = merged.length > itemsRef.current.length;
+        setItems(merged);
+        setFilesHasMore(Boolean(res.has_more) && grew);
+        setFilesNextBefore(res.next_before ?? undefined);
+        setFilesExhausted(!res.has_more || !grew);
+        return;
+      }
       let usedFallback = false;
       const fileList = await client.listAdminFiles(0, opts).catch(async (err) => {
         // Fall back to /api/v1/files ONLY on genuine unsupported (404/405/501) errors.
@@ -97,13 +121,34 @@ export function FilesView() {
       });
       setV016Fallback(usedFallback);
       setItems(fileList);
+      const lastSeq = lastAdminFileSeq(fileList);
+      setFilesNextBefore(lastSeq ?? undefined);
+      setFilesHasMore(mayHaveMoreAdminFiles(fileList.length) && lastSeq !== null);
+      setFilesExhausted(false);
       void refreshDirectory();
     } catch (err) {
-      if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
+      if (opts?.append) {
+        handleError(err, '追加の共有ファイルを読み込めませんでした');
+      } else if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
         setForbidden(true);
         setError(null);
       } else {
         setError(err instanceof Error ? err.message : '共有ファイル一覧の取得に失敗しました。');
+      }
+    } finally {
+      if (opts?.append) setLoadingMoreFiles(false);
+    }
+  };
+
+  const loadStats = async (opts?: { skipCache?: boolean }) => {
+    if (!client) return;
+    try {
+      const st = await client.getFileStats(opts);
+      setStats(st);
+    } catch (err) {
+      // Older Hubs (< v0.2.2) lack /api/admin/files/stats; keep the list usable without the bar.
+      if (!isUnsupportedApiError(err)) {
+        // non-fatal: keep previous stats
       }
     }
   };
@@ -122,7 +167,7 @@ export function FilesView() {
     if (!client) return;
     if (!loadedOnceRef.current) setLoading(true);
     try {
-      await Promise.all([loadFiles(opts), loadUploads(opts).catch(() => undefined)]);
+      await Promise.all([loadFiles(opts), loadUploads(opts).catch(() => undefined), loadStats(opts)]);
       loadedOnceRef.current = true;
     } finally {
       setLoading(false);
@@ -141,6 +186,7 @@ export function FilesView() {
     reload: (reason, ev) => {
       if (reason === 'event' && ev?.event === 'file') {
         void loadFiles({ skipCache: true });
+        void loadStats({ skipCache: true });
         return;
       }
       void load({ skipCache: true });
@@ -200,7 +246,7 @@ export function FilesView() {
       setNewTextContent('');
       setShowTextCreate(false);
       pushToast({ tone: 'success', title: '共有テキストファイルを作成しました' });
-      await loadFiles({ skipCache: true });
+      await Promise.all([loadFiles({ skipCache: true }), loadStats({ skipCache: true })]);
     } catch (err) {
       handleError(err);
     } finally {
@@ -251,7 +297,7 @@ export function FilesView() {
       setUploadState({ name: file.name, done: totalParts, total: totalParts, phase: 'SHA-256 照合・確定中...' });
       await client.completeUpload(upload_id, sha256);
       pushToast({ tone: 'success', title: 'アップロードが完了しました', detail: file.name });
-      await Promise.all([loadFiles({ skipCache: true }), loadUploads({ skipCache: true }).catch(() => undefined)]);
+      await Promise.all([loadFiles({ skipCache: true }), loadUploads({ skipCache: true }).catch(() => undefined), loadStats({ skipCache: true })]);
     } catch (err) {
       handleError(err, 'アップロードに失敗しました');
     } finally {
@@ -293,7 +339,7 @@ export function FilesView() {
         }
       }
       setDeleteTarget(null);
-      await loadFiles({ skipCache: true });
+      await Promise.all([loadFiles({ skipCache: true }), loadStats({ skipCache: true })]);
     } catch (err) {
       handleError(err);
     } finally {
@@ -308,7 +354,7 @@ export function FilesView() {
       await client.deleteAdminUpload(deleteUploadTarget.id);
       setDeleteUploadTarget(null);
       pushToast({ tone: 'info', title: '途中のアップロードを削除しました' });
-      await loadUploads({ skipCache: true });
+      await Promise.all([loadUploads({ skipCache: true }), loadStats({ skipCache: true })]);
     } catch (err) {
       handleError(err);
     } finally {
@@ -348,6 +394,58 @@ export function FilesView() {
           </>
         }
       />
+
+      {stats && (() => {
+        const usage = summarizeFileUsage(stats);
+        return (
+          <section className="panel rounded-xl p-4 mb-5 space-y-3" aria-label="共有ファイルの容量">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">ストレージ</span>
+                <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                  {formatBytes(usage.reservedBytes)} / {usage.hasLimit ? formatBytes(stats.limit_bytes) : '上限なし'}
+                </span>
+                {usage.hasLimit && (
+                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    空き {formatBytes(stats.free_bytes)}（{Math.round(usage.freePct)}%）
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums text-[11px] text-slate-500 dark:text-slate-400">
+                <span>ファイル {stats.file_count} 件</span>
+                <span>全版 {stats.version_count} 件（{formatBytes(stats.used_bytes)}）</span>
+                {stats.upload_pending_count > 0 && (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    未完了アップロード {stats.upload_pending_count} 件（{formatBytes(stats.upload_pending_bytes)}）も容量に反映
+                  </span>
+                )}
+              </div>
+            </div>
+            <div className="h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden flex" title={`使用率 ${Math.round(usage.usedPct)}%`}>
+              <div
+                className={`h-full ${usage.usedPct >= 90 ? 'bg-red-500' : usage.usedPct >= 70 ? 'bg-amber-500' : 'bg-blue-600 dark:bg-blue-500'}`}
+                style={{ width: `${usage.usedPct}%` }}
+              />
+            </div>
+            {stats.by_owner && stats.by_owner.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-500 dark:text-slate-400">所有者別:</span>
+                {stats.by_owner.map((o) => (
+                  <span
+                    key={o.owner_id}
+                    className="inline-flex items-center gap-1 rounded-full border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2 py-0.5 text-slate-700 dark:text-slate-300"
+                  >
+                    <span className="font-medium">{o.owner_name || <EntityName id={o.owner_id} staticOnly />}</span>
+                    <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {o.file_count}件 · {formatBytes(o.used_bytes)}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {forbidden && (
         <div className="mb-6 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
@@ -522,7 +620,7 @@ export function FilesView() {
                         </div>
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        <EntityName id={item.owner_id} />
+                        {item.owner_name ? item.owner_name : <EntityName id={item.owner_id} />}
                       </td>
                       <td className="px-4 py-3 font-mono text-xs tabular-nums text-right text-slate-700 dark:text-slate-300 whitespace-nowrap">
                         {formatBytes(item.size)}
@@ -557,6 +655,17 @@ export function FilesView() {
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+          {(filesHasMore || filesExhausted) && !loading && filteredItems.length > 0 && !fileQuery.trim() && ownerFilter === 'all' && (
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+              {filesHasMore ? (
+                <Button variant="secondary" onClick={() => void loadFiles({ skipCache: true, append: true })} disabled={loadingMoreFiles}>
+                  {loadingMoreFiles ? '読み込み中...' : `もっと読み込む（${items.length} 件表示中 / ${ADMIN_FILES_PAGE_SIZE} 件ずつ）`}
+                </Button>
+              ) : (
+                <span className="text-xs text-slate-500 dark:text-slate-400">これ以上ありません</span>
+              )}
             </div>
           )}
         </div>

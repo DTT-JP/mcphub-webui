@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import type {
   AdminBadges,
   Grant,
+  HubMeta,
   HubRouteState,
   KeyProfile,
   PermissionName,
@@ -147,6 +148,9 @@ interface HubContextValue {
   refreshBadges: () => Promise<void>;
   /** Shared SSE stream status (接続中 / 再接続中 / 切断). */
   sseStatus: SseStatus;
+  /** Hub version and compatibility floors from GET /api/v1/meta (#20). */
+  hubMeta: HubMeta | null;
+  refreshMeta: () => Promise<void>;
   /** Subscribe to every parsed admin SSE event (audit / badges / activity / screen_log / job ...). */
   subscribeEvents: (listener: (ev: AdminStreamEvent) => void) => () => void;
 
@@ -214,6 +218,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const [pendingReauth, setPendingReauth] = useState<PendingReauthState>({ open: false });
   const [sessionExpired, setSessionExpired] = useState(false);
   const [sseStatus, setSseStatus] = useState<SseStatus>('disconnected');
+  const [hubMeta, setHubMeta] = useState<HubMeta | null>(null);
 
   const sseListenersRef = useRef<Set<(ev: AdminStreamEvent) => void>>(new Set());
   const sseStatusRef = useRef<SseStatus>('disconnected');
@@ -366,12 +371,31 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       pending_pairings: Number(b.pending_pairings ?? 0),
       pending_oauth: Number(b.pending_oauth ?? 0),
       unread_calls: Number(b.unread_calls ?? 0),
+      unread_threads: Number(b.unread_threads ?? 0),
+      unread_mail_owner: Number(b.unread_mail_owner ?? 0),
       flagged_activity: Number(b.flagged_activity ?? 0),
       active_stops: Number(b.active_stops ?? 0),
     };
     setBadges(normalized);
     setPendingApprovalsCount(normalized.pending_approvals);
     setActiveStopsCount(normalized.active_stops);
+  }, []);
+
+  const refreshMeta = useCallback(async () => {
+    const c = clientRef.current;
+    if (!c) return;
+    try {
+      const meta = await c.getMeta({ skipCache: true });
+      setHubMeta(meta);
+    } catch {
+      // Older Hub (< v0.2.2) has no /api/v1/meta: fall back to briefing.hub_version.
+      try {
+        const br = await c.getBriefing({ skipCache: true });
+        if (br.hub_version) setHubMeta({ name: 'mcphub', version: br.hub_version });
+      } catch {
+        // ignore
+      }
+    }
   }, []);
 
   const refreshBadges = useCallback(async () => {
@@ -515,14 +539,17 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       directoryFetchedAtRef.current = 0;
       directoryInflightRef.current = null;
       setSseStatus('disconnected');
+      setHubMeta(null);
       return;
     }
     setReauthValidUntil(null);
     reauthValidUntilRef.current = null;
     directoryFetchedAtRef.current = 0;
+    setHubMeta(null);
     void refreshBadges();
     void refreshDirectory(true);
-  }, [client, refreshBadges, refreshDirectory]);
+    void refreshMeta();
+  }, [client, refreshBadges, refreshDirectory, refreshMeta]);
 
   // Shared single SSE stream for the whole app (replaces 30s badge polling).
   // Auto-reconnects with exponential backoff and refreshes badges on events.
@@ -1226,6 +1253,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       pushToast,
       dismissToast,
       handleError,
+      hubMeta,
+      refreshMeta,
     }),
     [
       route,
@@ -1285,6 +1314,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       pushToast,
       dismissToast,
       handleError,
+      hubMeta,
+      refreshMeta,
     ],
   );
 

@@ -70,6 +70,9 @@ function RouterContent() {
     case '/comms':
       view = <CommsView />;
       break;
+    case '/board':
+      view = <CommsView />;
+      break;
     case '/ai':
       view = <AiTasksView />;
       break;
