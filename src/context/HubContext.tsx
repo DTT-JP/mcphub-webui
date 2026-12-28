@@ -16,6 +16,7 @@ import {
   McpHubApiClient,
   pollClientPairing,
   startClientPairing,
+  type AdminStreamEvent,
   type HubClientAdapter,
 } from '../lib/api';
 import {
@@ -43,6 +44,7 @@ import {
   classifyApiError,
   computeLockDecision,
   isApprovalPending,
+  isUnsupportedApiError,
   mergeGlobalAllowGrants,
   normalizeHubUrl,
   type LockReason,
@@ -67,6 +69,8 @@ interface PendingReauthState {
   open: boolean;
   reason?: string;
 }
+
+export type SseStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
 interface HubContextValue {
   // Routing
@@ -138,13 +142,17 @@ interface HubContextValue {
   activeStopsCount: number;
   badges: AdminBadges | null;
   refreshBadges: () => Promise<void>;
+  /** Shared SSE stream status (接続中 / 再接続中 / 切断). */
+  sseStatus: SseStatus;
+  /** Subscribe to every parsed admin SSE event (audit / badges / activity / screen_log / job ...). */
+  subscribeEvents: (listener: (ev: AdminStreamEvent) => void) => () => void;
 
   // Entity directory & owner permissions (v0.1.5 admin has no default grants)
   allPrincipals: Principal[];
   ownerPrincipal: Principal | null;
   ownerGrants: Grant[];
   ownerGrantsLoaded: boolean;
-  refreshDirectory: () => Promise<void>;
+  refreshDirectory: (force?: boolean) => Promise<void>;
   grantOwnerPermissions: (perms: readonly PermissionName[]) => Promise<boolean>;
   resolveEntity: (id?: string | null) => EntityInfo;
   formatEntityLabel: (id?: string | null) => string;
@@ -201,6 +209,25 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
   const [entityIndex, setEntityIndex] = useState<Map<string, EntityInfo>>(() => new Map());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingReauth, setPendingReauth] = useState<PendingReauthState>({ open: false });
+  const [sseStatus, setSseStatus] = useState<SseStatus>('disconnected');
+
+  const sseListenersRef = useRef<Set<(ev: AdminStreamEvent) => void>>(new Set());
+  const sseStatusRef = useRef<SseStatus>('disconnected');
+  const sseReconnectRef = useRef<(() => void) | null>(null);
+  const badgesThrottleRef = useRef<number | null>(null);
+  const directoryInflightRef = useRef<Promise<void> | null>(null);
+  const directoryFetchedAtRef = useRef<number>(0);
+  const reauthValidUntilRef = useRef<string | null>(null);
+  const lastProactiveReauthAttemptRef = useRef<number>(0);
+  const runSilentReauthRef = useRef<(() => Promise<boolean>) | null>(null);
+  sseStatusRef.current = sseStatus;
+
+  const subscribeEvents = useCallback((listener: (ev: AdminStreamEvent) => void) => {
+    sseListenersRef.current.add(listener);
+    return () => {
+      sseListenersRef.current.delete(listener);
+    };
+  }, []);
 
   const unlockedKeysRef = useRef<UnlockedKeyMaterial | null>(null);
   const clientRef = useRef<HubClientAdapter | null>(null);
@@ -325,17 +352,30 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     void refreshProfiles();
   }, [refreshProfiles]);
 
+  const applyBadges = useCallback((b: Partial<AdminBadges>) => {
+    const normalized: AdminBadges = {
+      pending_approvals: Number(b.pending_approvals ?? 0),
+      pending_pairings: Number(b.pending_pairings ?? 0),
+      pending_oauth: Number(b.pending_oauth ?? 0),
+      unread_calls: Number(b.unread_calls ?? 0),
+      flagged_activity: Number(b.flagged_activity ?? 0),
+      active_stops: Number(b.active_stops ?? 0),
+    };
+    setBadges(normalized);
+    setPendingApprovalsCount(normalized.pending_approvals);
+    setActiveStopsCount(normalized.active_stops);
+  }, []);
+
   const refreshBadges = useCallback(async () => {
     const c = clientRef.current;
     if (!c) return;
     try {
       const b = await c.getBadges();
-      setBadges(b);
-      setPendingApprovalsCount(b.pending_approvals);
-      setActiveStopsCount(b.active_stops);
+      applyBadges(b);
       return;
-    } catch {
-      // Older Hubs (< v0.1.8) do not expose /api/admin/badges; fall back below.
+    } catch (err) {
+      // Older Hubs (< v0.1.8) do not expose /api/admin/badges; fall back only on genuine unsupported errors.
+      if (!isUnsupportedApiError(err)) return;
     }
     try {
       const [approvals, stops] = await Promise.all([c.listApprovals({ status: 'pending' }), c.listStops()]);
@@ -344,45 +384,58 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // silent background badge refresh
     }
-  }, []);
+  }, [applyBadges]);
 
-  const refreshDirectory = useCallback(async () => {
+  const DIRECTORY_TTL_MS = 30_000;
+
+  const refreshDirectory = useCallback(async (force = false) => {
     const c = clientRef.current;
     if (!c) return;
-    const [principalsRes, clientsRes, filesRes] = await Promise.allSettled([
-      c.listPrincipals(),
-      c.listClients(),
-      c.listSharedFiles(0),
-    ]);
-    const nextMap = new Map<string, EntityInfo>();
-    let owner: Principal | undefined;
-    if (principalsRes.status === 'fulfilled') {
-      setAllPrincipals(principalsRes.value);
-      for (const p of principalsRes.value) {
-        nextMap.set(p.id, { id: p.id, name: p.name, kind: p.kind, known: true });
-        if (p.kind === 'admin' && !owner) owner = p;
+    if (!force && Date.now() - directoryFetchedAtRef.current < DIRECTORY_TTL_MS) return;
+    if (directoryInflightRef.current) return directoryInflightRef.current;
+    const task = (async () => {
+      const [principalsRes, clientsRes, filesRes] = await Promise.allSettled([
+        c.listPrincipals(),
+        c.listClients(),
+        c.listSharedFiles(0),
+      ]);
+      const nextMap = new Map<string, EntityInfo>();
+      let owner: Principal | undefined;
+      if (principalsRes.status === 'fulfilled') {
+        setAllPrincipals(principalsRes.value);
+        for (const p of principalsRes.value) {
+          nextMap.set(p.id, { id: p.id, name: p.name, kind: p.kind, known: true });
+          if (p.kind === 'admin' && !owner) owner = p;
+        }
       }
-    }
-    if (clientsRes.status === 'fulfilled') {
-      for (const cli of clientsRes.value) {
-        nextMap.set(cli.id, { id: cli.id, name: cli.name, kind: 'client', known: true });
+      if (clientsRes.status === 'fulfilled') {
+        for (const cli of clientsRes.value) {
+          nextMap.set(cli.id, { id: cli.id, name: cli.name, kind: 'client', known: true });
+        }
       }
-    }
-    if (filesRes.status === 'fulfilled') {
-      for (const f of filesRes.value.items) {
-        nextMap.set(f.id, { id: f.id, name: f.name, kind: 'file', known: true });
+      if (filesRes.status === 'fulfilled') {
+        for (const f of filesRes.value.items) {
+          nextMap.set(f.id, { id: f.id, name: f.name, kind: 'file', known: true });
+        }
       }
-    }
-    setEntityIndex(nextMap);
+      setEntityIndex(nextMap);
+      directoryFetchedAtRef.current = Date.now();
 
-    if (owner) {
-      try {
-        const g = await c.getGrants(owner.id);
-        setOwnerGrants(g.grants);
-        setOwnerGrantsLoaded(true);
-      } catch {
-        // leave previous state if forbidden or transient error
+      if (owner) {
+        try {
+          const g = await c.getGrants(owner.id);
+          setOwnerGrants(g.grants);
+          setOwnerGrantsLoaded(true);
+        } catch {
+          // leave previous state if forbidden or transient error
+        }
       }
+    })();
+    directoryInflightRef.current = task;
+    try {
+      await task;
+    } finally {
+      if (directoryInflightRef.current === task) directoryInflightRef.current = null;
     }
   }, []);
 
@@ -412,7 +465,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
           title: 'オーナーに権限を付与しました',
           detail: perms.join(', '),
         });
-        await refreshDirectory();
+        await refreshDirectory(true);
         return true;
       } catch (err) {
         handleError(err, '権限付与に失敗しました');
@@ -450,13 +503,172 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setOwnerGrants([]);
       setOwnerGrantsLoaded(false);
       setEntityIndex(new Map());
+      directoryFetchedAtRef.current = 0;
+      directoryInflightRef.current = null;
+      setSseStatus('disconnected');
       return;
     }
+    setReauthValidUntil(null);
+    reauthValidUntilRef.current = null;
+    directoryFetchedAtRef.current = 0;
     void refreshBadges();
-    void refreshDirectory();
-    const timer = window.setInterval(() => void refreshBadges(), 30_000);
-    return () => window.clearInterval(timer);
+    void refreshDirectory(true);
   }, [client, refreshBadges, refreshDirectory]);
+
+  // Shared single SSE stream for the whole app (replaces 30s badge polling).
+  // Auto-reconnects with exponential backoff and refreshes badges on events.
+  useEffect(() => {
+    if (!client || isLocked) {
+      setSseStatus('disconnected');
+      return;
+    }
+    let disposed = false;
+    let controller: AbortController | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+    let connId = 0;
+
+    const scheduleBadges = () => {
+      if (badgesThrottleRef.current !== null) return;
+      badgesThrottleRef.current = window.setTimeout(() => {
+        badgesThrottleRef.current = null;
+        void refreshBadges();
+      }, 2500);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      const myConnId = ++connId;
+      const myController = new AbortController();
+      controller = myController;
+      setSseStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+      void client
+        .streamAdminEvents({
+          signal: myController.signal,
+          onConnected: () => {
+            if (disposed || myConnId !== connId) return;
+            attempt = 0;
+            setSseStatus('connected');
+            // Catch up badges once the stream is live again.
+            scheduleBadges();
+          },
+          onAnyEvent: (ev) => {
+            if (disposed || myConnId !== connId) return;
+            if (ev.event === 'badges' && ev.data && typeof ev.data === 'object') {
+              applyBadges(ev.data as Partial<AdminBadges>);
+            } else if (
+              ev.event === 'activity' ||
+              ev.event === 'screen_log' ||
+              ev.event === 'job' ||
+              ev.event === 'mail' ||
+              ev.event === 'call' ||
+              ev.event === 'board' ||
+              ev.event === 'approval'
+            ) {
+              scheduleBadges();
+            } else if (ev.event === 'audit') {
+              // v0.2.0 emits every event (including non-badge ones) as audit; keep counts fresh.
+              const data = ev.data as { action?: string } | null;
+              if (!data || !data.action || !data.action.startsWith('admin.')) scheduleBadges();
+            }
+            sseListenersRef.current.forEach((listener) => {
+              try {
+                listener(ev);
+              } catch {
+                // listener errors must never break the stream
+              }
+            });
+          },
+          onError: () => {
+            // handled in finally below
+          },
+        })
+        .catch(() => {
+          // handled in finally below
+        })
+        .finally(() => {
+          if (disposed || myConnId !== connId) return;
+          setSseStatus('reconnecting');
+          attempt += 1;
+          const delay = Math.min(30_000, 1000 * Math.pow(2, Math.min(attempt - 1, 5))) + Math.random() * 400;
+          reconnectTimer = window.setTimeout(connect, delay);
+        });
+    };
+
+    sseReconnectRef.current = () => {
+      if (disposed) return;
+      if (sseStatusRef.current === 'connected') return;
+      attempt = 0;
+      // Abort the stale stream; its finally() is ignored because connId advanced in connect().
+      controller?.abort();
+      connect();
+    };
+
+    connect();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (sseStatusRef.current !== 'connected') sseReconnectRef.current?.();
+        void refreshBadges();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      disposed = true;
+      sseReconnectRef.current = null;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (badgesThrottleRef.current !== null) {
+        window.clearTimeout(badgesThrottleRef.current);
+        badgesThrottleRef.current = null;
+      }
+      controller?.abort();
+    };
+  }, [client, isLocked, applyBadges, refreshBadges]);
+
+  // 60s polling fallback ONLY while SSE is disconnected and the tab is visible.
+  useEffect(() => {
+    if (!client || isLocked || sseStatus === 'connected') return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshBadges();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [client, isLocked, sseStatus, refreshBadges]);
+
+  // Proactive reauth: refresh 30s before reauthValidUntil while unlocked & tab visible,
+  // preventing 403 reauth_required storms and keeping the SSE stream alive.
+  useEffect(() => {
+    if (!client || isLocked) return;
+    const maybeProactive = () => {
+      if (document.visibilityState !== 'visible') return;
+      const iso = reauthValidUntilRef.current;
+      if (!iso) return;
+      const until = Date.parse(iso);
+      if (!Number.isFinite(until)) return;
+      const remaining = until - Date.now();
+      if (remaining > 30_000 || remaining < -120_000) return;
+      if (lockedAtRef.current !== null || !unlockedKeysRef.current) return;
+      const now = Date.now();
+      if (now - lastProactiveReauthAttemptRef.current < 10_000) return;
+      if (now - lastAuthAtRef.current >= maxSessionAuthSec * 1000) return;
+      lastProactiveReauthAttemptRef.current = now;
+      void runSilentReauthRef.current?.().then((ok) => {
+        if (ok) sseReconnectRef.current?.();
+      });
+    };
+    const timer = window.setInterval(maybeProactive, 5000);
+    const onVis = () => maybeProactive();
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [client, isLocked, maxSessionAuthSec]);
 
   // Reauth promise modal flow (manual or post-lock)
   const triggerReauthModal = useCallback((reason?: string) => {
@@ -484,7 +696,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     const task = (async () => {
       try {
         const res = await c.reauth();
+        reauthValidUntilRef.current = res.valid_until;
         setReauthValidUntil(res.valid_until);
+        c.noteReauthValidUntil?.(res.valid_until);
         return true;
       } catch {
         return false;
@@ -495,6 +709,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     silentReauthPromiseRef.current = task;
     return task;
   }, [maxSessionAuthSec, triggerReauthModal]);
+  runSilentReauthRef.current = runSilentHubReauth;
 
   const confirmReauth = useCallback(
     async (passphrase?: string) => {
@@ -513,7 +728,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       lastActivityRef.current = now;
       setMaxAuthLeftSec(maxSessionAuthSec);
       setIdleLockLeftSec(autoLockSec);
+      reauthValidUntilRef.current = res.valid_until;
       setReauthValidUntil(res.valid_until);
+      c.noteReauthValidUntil?.(res.valid_until);
       setPendingReauth({ open: false });
       const resolve = reauthResolverRef.current;
       reauthResolverRef.current = null;
@@ -562,6 +779,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setActiveProfile(null);
       setSessionExpiresAt(null);
       setReauthValidUntil(null);
+      reauthValidUntilRef.current = null;
       setPendingReauth({ open: false });
       reauthResolverRef.current?.(false);
       reauthResolverRef.current = null;
@@ -590,7 +808,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       }
       try {
         const res = await c.reauth();
+        reauthValidUntilRef.current = res.valid_until;
         setReauthValidUntil(res.valid_until);
+        c.noteReauthValidUntil?.(res.valid_until);
       } catch {
         // Hub reauth failure should not block local unlock if session token is still valid;
         // next protected call will re-attempt silent reauth.
@@ -689,7 +909,10 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       setActiveProfile(profile);
       setClient(api);
       setSessionExpiresAt(expiresAt);
-      setReauthValidUntil(new Date(now + 5 * 60_000).toISOString());
+      const initialReauthUntil = new Date(now + 5 * 60_000).toISOString();
+      reauthValidUntilRef.current = initialReauthUntil;
+      setReauthValidUntil(initialReauthUntil);
+      api.noteReauthValidUntil(initialReauthUntil);
       setLastProfileId(profile.id);
       finishAuthRedirect();
     },
@@ -795,7 +1018,9 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
     setActiveProfile(null);
     setClient(sandbox);
     setSessionExpiresAt(new Date(now + 12 * 3600_000).toISOString());
-    setReauthValidUntil(new Date(now + 5 * 60_000).toISOString());
+    const sandboxReauthUntil = new Date(now + 5 * 60_000).toISOString();
+    reauthValidUntilRef.current = sandboxReauthUntil;
+    setReauthValidUntil(sandboxReauthUntil);
     finishAuthRedirect();
     pushToast({
       tone: 'info',
@@ -900,6 +1125,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       activeStopsCount,
       badges,
       refreshBadges,
+      sseStatus,
+      subscribeEvents,
       allPrincipals,
       ownerPrincipal,
       ownerGrants,
@@ -956,6 +1183,8 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       activeStopsCount,
       badges,
       refreshBadges,
+      sseStatus,
+      subscribeEvents,
       allPrincipals,
       ownerPrincipal,
       ownerGrants,

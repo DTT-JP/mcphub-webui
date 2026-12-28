@@ -889,6 +889,489 @@ export async function fetchAllLatestAudit<T extends { seq: number }>(
   return { items, nextAfter: cursor, pagesLoaded, hitCap };
 }
 
+/* ---- v0.2.1 helpers: unsupported detection, readable action summaries ---- */
+
+/**
+ * True ONLY for genuine "endpoint/feature not supported" errors (HTTP 404/405/501 or
+ * explicit unsupported codes). 429 rate limits, 5xx and network errors return false so
+ * feature-detection fallbacks never fire on transient failures.
+ */
+export function isUnsupportedApiError(err: unknown): boolean {
+  const payload = (err as { payload?: Partial<ApiErrorPayload> } | null | undefined)?.payload;
+  if (!payload) return false;
+  const status = Number(payload.status ?? 0);
+  if (status === 404 || status === 405 || status === 501) return true;
+  const code = String(payload.code ?? '').toLowerCase();
+  return [
+    'not_found',
+    'not_implemented',
+    'unsupported',
+    'unknown_endpoint',
+    'unknown_route',
+    'method_not_allowed',
+    'http_404',
+    'http_405',
+    'http_501',
+  ].includes(code);
+}
+
+/** True when an error is worth retrying (429 / transient network / 5xx). */
+export function isRetryableApiError(err: unknown): boolean {
+  const payload = (err as { payload?: Partial<ApiErrorPayload> } | null | undefined)?.payload;
+  if (!payload) return false;
+  const status = Number(payload.status ?? 0);
+  const code = String(payload.code ?? '').toLowerCase();
+  if (code === 'rate_limited' || status === 429) return true;
+  if (status === 0 || code === 'network_error') return true;
+  if (status >= 500 && status < 600) return true;
+  return payload.retryable === true && status !== 403;
+}
+
+const CLICK_BUTTON_LABELS: Record<string, string> = {
+  left: '左クリック',
+  right: '右クリック',
+  middle: '中クリック',
+};
+
+const INPUT_ACTION_LABELS: Record<string, string> = {
+  screenshot: 'スクリーンショット撮影',
+  window_state: 'ウィンドウ操作',
+  focus: 'ウィンドウを前面化',
+  minimize: 'ウィンドウを最小化',
+  maximize: 'ウィンドウを最大化',
+  restore: 'ウィンドウを元に戻す',
+  close: 'ウィンドウを閉じる',
+  move: 'マウス移動',
+  click: '左クリック',
+  double_click: 'ダブルクリック',
+  right_click: '右クリック',
+  mouse_move: 'マウス移動',
+  mouse_move_rel: 'マウス相対移動',
+  mouse_down: 'マウス押下',
+  mouse_up: 'マウス解放',
+  drag: 'ドラッグ',
+  scroll: 'スクロール',
+  keys: 'キー送信',
+  key_down: 'キー押下',
+  key_up: 'キー解放',
+  key_press: 'キー入力',
+  text: 'タイピング',
+  type_text: 'タイピング',
+  type_keys: 'タイピング（1文字ずつ）',
+  paste: '貼り付け',
+  tap: 'タップ',
+  double_tap: 'ダブルタップ',
+  long_press: '長押し',
+  swipe: 'スワイプ',
+  pinch: 'ピンチ',
+  system_action: 'システム操作',
+  wait: '待機',
+};
+
+export interface InputActionSummaryOptions {
+  /** Max characters of text quoted in a summary (default 40). */
+  maxText?: number;
+  /** Max number of batch actions listed before collapsing (default 6). */
+  maxActions?: number;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function numOf(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.round(value);
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+    return Math.round(Number(value));
+  }
+  return undefined;
+}
+
+function pointOf(x: unknown, y: unknown, alt?: unknown): { x: number; y: number } | null {
+  const rec = asRecord(alt) ?? asRecord(x);
+  if (rec) {
+    const rx = numOf(rec.x);
+    const ry = numOf(rec.y);
+    if (rx !== undefined && ry !== undefined) return { x: rx, y: ry };
+  }
+  const nx = numOf(x);
+  const ny = numOf(y);
+  if (nx !== undefined && ny !== undefined) return { x: nx, y: ny };
+  return null;
+}
+
+function truncateForSummary(raw: string, max: number): string {
+  const oneLine = raw.replace(/\r?\n/g, '⏎');
+  return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine;
+}
+
+function keysLabel(value: unknown, rec?: Record<string, unknown> | null): string {
+  if (Array.isArray(value)) {
+    const parts = value.map((v) => String(v).trim()).filter(Boolean);
+    if (parts.length > 0) return parts.join('+');
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value
+      .split('+')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join('+');
+  }
+  if (rec) {
+    if (typeof rec.key === 'string' && rec.key.trim()) return rec.key.trim();
+    if (Array.isArray(rec.keys)) return keysLabel(rec.keys);
+  }
+  return '';
+}
+
+function windowSuffix(rec: Record<string, unknown> | null): string {
+  if (!rec) return '';
+  const title = typeof rec.window_title === 'string' ? rec.window_title.trim() : '';
+  const id = typeof rec.window_id === 'string' ? rec.window_id.trim() : '';
+  if (!title && !id) return '';
+  if (title && id) return ` · ウィンドウ「${truncateForSummary(title, 28)}」(${id})`;
+  if (title) return ` · ウィンドウ「${truncateForSummary(title, 28)}」`;
+  return ` · ウィンドウID ${id}`;
+}
+
+function formatSingleActionRecord(rec: Record<string, unknown>, opts: Required<InputActionSummaryOptions>): string {
+  const name = String(rec.action ?? rec.type ?? rec.kind ?? '').trim();
+  const maxText = opts.maxText;
+  const buttonName = typeof rec.button === 'string' ? rec.button : typeof rec.mouse_button === 'string' ? rec.mouse_button : '';
+  const at = pointOf(rec.at, undefined, rec.at) ?? pointOf(rec.x, rec.y);
+  const pt = at ? ` (${at.x}, ${at.y})` : '';
+  const keyName = keysLabel(rec.keys ?? rec.key, rec);
+  const textVal = typeof rec.text === 'string' ? rec.text : '';
+
+  switch (name) {
+    case 'click': {
+      const label = CLICK_BUTTON_LABELS[buttonName] ?? '左クリック';
+      return `${label}${pt}`;
+    }
+    case 'double_click':
+      return `ダブルクリック${pt}`;
+    case 'right_click':
+      return `右クリック${pt}`;
+    case 'mouse_down':
+      return `マウス押下（${CLICK_BUTTON_LABELS[buttonName] ?? '左'}）${pt}`;
+    case 'mouse_up':
+      return `マウス解放（${CLICK_BUTTON_LABELS[buttonName] ?? '左'}）${pt}`;
+    case 'tap':
+      return `タップ${pt}`;
+    case 'double_tap':
+      return `ダブルタップ${pt}`;
+    case 'long_press': {
+      const ms = numOf(rec.duration_ms);
+      return `長押し${pt}${ms ? ` ${ms}ms` : ''}`;
+    }
+    case 'mouse_move':
+    case 'move':
+      return `マウス移動${pt}`;
+    case 'mouse_move_rel': {
+      const dx = numOf(rec.dx) ?? 0;
+      const dy = numOf(rec.dy) ?? 0;
+      return `マウス相対移動 dx=${dx}, dy=${dy}`;
+    }
+    case 'drag': {
+      const from =
+        pointOf(rec.from, undefined, rec.from) ??
+        pointOf(rec.at, undefined, rec.at) ??
+        pointOf(rec.x, rec.y) ??
+        pointOf(rec.x1, rec.y1);
+      const to =
+        pointOf(rec.to, undefined, rec.to) ??
+        pointOf(rec.x2, rec.y2);
+      if (from && to) return `ドラッグ (${from.x}, ${from.y}) → (${to.x}, ${to.y})`;
+      if (from) return `ドラッグ (${from.x}, ${from.y})`;
+      return 'ドラッグ';
+    }
+    case 'scroll': {
+      const dy = numOf(rec.delta_y) ?? numOf(rec.dy) ?? 0;
+      const dx = numOf(rec.delta_x) ?? numOf(rec.dx) ?? 0;
+      const parts: string[] = [];
+      if (dx !== 0) parts.push(`dx=${dx}`);
+      if (dy !== 0 || parts.length === 0) parts.push(`dy=${dy}`);
+      return `スクロール ${parts.join(', ')}`;
+    }
+    case 'keys':
+      return keyName ? `キー送信: ${keyName}` : 'キー送信';
+    case 'key_down':
+      return keyName ? `キー押下: ${keyName}` : 'キー押下';
+    case 'key_up':
+      return keyName ? `キー解放: ${keyName}` : 'キー解放';
+    case 'key_press':
+      return keyName ? `キー入力: ${keyName}` : 'キー入力';
+    case 'text':
+    case 'type_text':
+    case 'type_keys':
+      return textVal ? `タイピング: "${truncateForSummary(textVal, maxText)}"` : INPUT_ACTION_LABELS[name];
+    case 'paste':
+      return textVal ? `貼り付け: "${truncateForSummary(textVal, maxText)}"` : '貼り付け';
+    case 'swipe': {
+      const from =
+        pointOf(rec.x1, rec.y1) ?? pointOf(rec.x, rec.y) ?? pointOf(rec.from, undefined, rec.from);
+      const to =
+        pointOf(rec.to, undefined, rec.to) ?? pointOf(rec.x2, rec.y2);
+      if (from && to) return `スワイプ (${from.x}, ${from.y}) → (${to.x}, ${to.y})`;
+      return 'スワイプ';
+    }
+    case 'pinch': {
+      const scale = numOf(rec.scale);
+      return scale !== undefined ? `ピンチ scale=${rec.scale}` : 'ピンチ';
+    }
+    case 'wait': {
+      const ms = numOf(rec.ms);
+      return `待機 ${ms ?? 0}ms`;
+    }
+    case 'system_action': {
+      const sys = String(rec.name ?? rec.key ?? '').trim();
+      return sys ? `システム操作: ${sys}` : 'システム操作';
+    }
+    case 'screenshot':
+      return 'スクリーンショット撮影';
+    case 'window_state': {
+      const act = String(rec.state_action ?? rec.window_action ?? rec.op ?? '').trim();
+      if (act) return INPUT_ACTION_LABELS[act] ?? `ウィンドウ操作: ${act}`;
+      return 'ウィンドウ操作';
+    }
+    default: {
+      if (name && INPUT_ACTION_LABELS[name]) return INPUT_ACTION_LABELS[name];
+      if (name) return `操作: ${name}${pt}`;
+      // No action field: maybe a window reference only.
+      const ws = windowSuffix(rec);
+      if (ws) return `ウィンドウ${ws.replace(/^ · /, ' ')}`;
+      return '';
+    }
+  }
+}
+
+function looksLikeActionRecord(rec: Record<string, unknown>): boolean {
+  return (
+    typeof rec.action === 'string' ||
+    typeof rec.type === 'string' ||
+    Array.isArray(rec.actions) ||
+    typeof rec.window_id === 'string' ||
+    typeof rec.window_title === 'string' ||
+    typeof rec.command === 'string'
+  );
+}
+
+/**
+ * Turns a single input action, a `window_input` request (`{actions:[...]}`) or a
+ * recorded screen-log detail into a short Japanese, human-readable summary.
+ *
+ * Examples:
+ *   {action:'click', button:'left', at:{x:540,y:320}}  -> 左クリック (540, 320)
+ *   {action:'drag', from:{x:100,y:100}, to:{x:400,y:300}} -> ドラッグ (100, 100) → (400, 300)
+ *   {action:'keys', keys:['Ctrl','C']}                -> キー送信: Ctrl+C
+ *   {action:'paste', text:'hello'}                    -> 貼り付け: "hello"
+ *   {actions:[...]}                                   -> 順に並べて表示
+ */
+export function formatInputActionSummary(
+  input: unknown,
+  options?: InputActionSummaryOptions,
+): string {
+  const opts: Required<InputActionSummaryOptions> = {
+    maxText: options?.maxText ?? 40,
+    maxActions: options?.maxActions ?? 6,
+  };
+  if (input === undefined || input === null) return '';
+
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return '';
+    // Some Hubs record the payload as a JSON string.
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const nested = formatInputActionSummary(parsed, opts);
+        if (nested) return nested;
+      } catch {
+        // not JSON — treat as a plain action name
+      }
+    }
+    const upper = trimmed.toUpperCase();
+    if (INPUT_ACTION_LABELS[trimmed]) return INPUT_ACTION_LABELS[trimmed];
+    if (INPUT_ACTION_LABELS[upper.toLowerCase()]) return INPUT_ACTION_LABELS[upper.toLowerCase()];
+    return `操作: ${trimmed}`;
+  }
+
+  if (Array.isArray(input)) {
+    const parts = input
+      .map((item) => (asRecord(item) ? formatSingleActionRecord(asRecord(item)!, opts) : typeof item === 'string' ? INPUT_ACTION_LABELS[item] ?? item : ''))
+      .filter(Boolean);
+    if (parts.length === 0) return '';
+    const shown = parts.slice(0, opts.maxActions);
+    const rest = parts.length - shown.length;
+    return `${shown.join(' → ')}${rest > 0 ? ` … ほか${rest}件` : ''}`;
+  }
+
+  const rec = asRecord(input);
+  if (!rec) return '';
+  // Wrapper objects (`payload`, `body`, `detail`, `request`).
+  for (const key of ['payload', 'body', 'detail', 'request', 'params', 'arguments'] as const) {
+    const nested = asRecord(rec[key]);
+    if (nested && looksLikeActionRecord(nested)) {
+      const inner = formatInputActionSummary(nested, opts);
+      if (inner) return inner;
+    }
+  }
+  if (Array.isArray(rec.actions)) {
+    const body = formatInputActionSummary(rec.actions, opts);
+    if (body) return `${body}${windowSuffix(rec)}`;
+  }
+  if (typeof rec.paste === 'string' && rec.paste) {
+    return `貼り付け: "${truncateForSummary(rec.paste, opts.maxText)}"`;
+  }
+  if (looksLikeActionRecord(rec)) {
+    const single = formatSingleActionRecord(rec, opts);
+    if (single) return single;
+  }
+  // Generic key/value object -> readable compact form
+  const entries = Object.entries(rec).filter(([, v]) => v !== undefined && v !== null && v !== '');
+  if (entries.length === 0) return '';
+  return entries
+    .slice(0, 6)
+    .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+    .join(' · ');
+}
+
+/** Plain Japanese label for an audit action code. */
+export function describeAuditAction(action?: string | null): string {
+  const a = (action ?? '').trim();
+  if (!a) return '操作';
+  const exact: Record<string, string> = {
+    'auth.login': 'ログイン',
+    'auth.logout': 'ログアウト',
+    'auth.reauth': '本人確認の更新',
+    'auth.bootstrap': '初回クライアント登録',
+    'auth.recover': '復旧',
+    'auth.signature': '署名の検証',
+    'mail.send': 'メール送信',
+    'call.create': '呼び出し作成',
+    'call.claim': '呼び出しの引き受け',
+    'call.done': '呼び出しを完了',
+    'call.failed': '呼び出しを失敗に',
+    'call.cancel': '呼び出しを取消',
+    'call.expire': '呼び出しの期限切れ',
+    'call.remind': '呼び出しの再通知',
+    'approval.request': '承認を依頼',
+    'approval.allow': '承認を許可',
+    'approval.deny': '承認を拒否',
+    'approval.expire': '承認の期限切れ',
+    'board.thread.create': '掲示板スレッド作成',
+    'board.post.create': '掲示板に投稿',
+    'file.upload': 'ファイルアップロード',
+    'file.upload.start': '分割アップロード開始',
+    'file.delete': 'ファイル削除',
+    'file.download': 'ファイル取得',
+    'file.transfer.push': 'PC へファイル送信',
+    'file.transfer.pull': 'PC からファイル取得',
+    'file.text.create': 'テキストファイル作成',
+    'file.text.update': 'テキストファイル更新',
+    'job.cancel': 'ジョブ中止',
+    'job.command': 'コマンド実行',
+    'job.input': '画面入力',
+    'job.screenshot': 'スクリーンショット撮影',
+    'sign.set': '表札の設定',
+    'stop.create': '緊急停止を発動',
+    'stop.delete': '緊急停止を解除',
+    'grants.replace': '権限を更新',
+    'settings.update': '設定を変更',
+    'principal.create': '主体を作成',
+    'principal.delete': '主体を削除',
+    'principal.disable': '主体を無効化',
+    'principal.enable': '主体を有効化',
+    'principal.rename': '主体名を変更',
+    'principal.notify_email': '通知メールを変更',
+    'principal.notify_enabled': '通知設定を変更',
+    'principal.wake_policy': '起き方ポリシーを変更',
+    'principal.wake_detail': '起き方メモを変更',
+    'token.create': 'トークン発行',
+    'token.revoke': 'トークン失効',
+    'client.revoke': 'クライアント失効',
+    'pairing.approve': 'ペアリング承認',
+    'ai.invoke': 'AI 呼び出し',
+    'ai.complete': 'AI 応答完了',
+    'admin.access': '管理 API アクセス',
+    'admin.badges': '件数バッジ取得',
+    'admin.overview': '概要取得',
+    'admin.dashboard': 'ダッシュボード取得',
+    'admin.events.open': 'ライブ更新接続',
+    'admin.audit.list': '監査ログ閲覧',
+    'admin.settings.read': '設定閲覧',
+    'admin.settings.update': '設定を変更',
+    'admin.activity.list': '見守りログ閲覧',
+    'admin.activity.review': '見守りログを確認済みに',
+    'admin.approvals.list': '承認一覧閲覧',
+    'admin.calls.list': '呼び出し一覧閲覧',
+    'admin.calls.cancel': '呼び出しを強制取消',
+    'admin.mail.list': 'メール一覧閲覧',
+    'admin.mail.read': 'メール開封',
+    'admin.files.list': 'ファイル一覧閲覧',
+    'admin.files.delete': 'ファイルを管理削除',
+    'admin.files.download': 'ファイルを管理取得',
+    'admin.jobs.list': 'ジョブ一覧閲覧',
+    'admin.signs.list': '表札一覧閲覧',
+    'admin.signs.delete': '表札を解除',
+    'admin.screen.logs': '画面操作ログ閲覧',
+    'admin.screen.image': '画面ログ画像取得',
+    'admin.board.update': '掲示板スレッド更新',
+    'admin.board.delete': '掲示板スレッド削除',
+    'admin.sessions.delete': 'セッション失効',
+  };
+  if (exact[a]) return exact[a];
+  if (a.startsWith('admin.')) {
+    if (a.endsWith('.list')) return '管理一覧を閲覧';
+    if (a.endsWith('.delete')) return '管理削除';
+    if (a.endsWith('.cancel')) return '管理取消';
+    if (a.endsWith('.update')) return '管理更新';
+    return '管理操作';
+  }
+  if (a.startsWith('approval.')) return '承認操作';
+  if (a.startsWith('call.')) return '呼び出し操作';
+  if (a.startsWith('mail.')) return 'メール操作';
+  if (a.startsWith('board.')) return '掲示板操作';
+  if (a.startsWith('file.')) return 'ファイル操作';
+  if (a.startsWith('job.')) return 'ジョブ操作';
+  if (a.startsWith('principal.')) return '主体操作';
+  if (a.startsWith('token.')) return 'トークン操作';
+  return a;
+}
+
+/**
+ * Fallback read-only classification for Hubs before v0.2.1 (no `read` field).
+ * Mirrors the read-only admin access log actions the Hub v0.2.1 marks with `read: true`.
+ */
+export function isReadOnlyAuditAction(action?: string | null): boolean {
+  const a = (action ?? '').trim();
+  if (!a) return false;
+  if (
+    a === 'admin.events.open' ||
+    a === 'admin.badges' ||
+    a === 'admin.overview' ||
+    a === 'admin.dashboard' ||
+    a === 'admin.settings.read' ||
+    a === 'admin.audit.action-types' ||
+    a === 'admin.mail.read' ||
+    a === 'admin.oauth.request.read' ||
+    a === 'admin.screen.image'
+  ) {
+    return true;
+  }
+  return /^admin\.(audit|activity|ai\.tasks|approvals|calls|clients|files|jobs|mail|oauth\.(clients|requests)|pairing\.pending|principals|screen|sessions|signs|tokens|transfers|uploads)\.list$/.test(
+    a,
+  );
+}
+
+/** True when an audit row is read-only viewing noise (uses server `read` when present). */
+export function isAuditNoise(row: { action?: string; read?: boolean }): boolean {
+  if (typeof row.read === 'boolean') return row.read;
+  return isReadOnlyAuditAction(row.action);
+}
+
 export type FilePreviewKind = 'image' | 'pdf' | 'text' | 'binary';
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg']);

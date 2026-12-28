@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildCreateCallPayload,
+  describeAuditAction,
+  formatInputActionSummary,
+  isAuditNoise,
+  isReadOnlyAuditAction,
+  isRetryableApiError,
+  isUnsupportedApiError,
   buildListQuery,
   buildWindowTextInputPayload,
   classifyApiError,
@@ -452,3 +458,106 @@ test('classifyApiError distinguishes 401 signature_required vs unauthorized (hub
 });
 
 
+
+
+test('formatInputActionSummary renders human-readable click/key/mouse/scroll summaries', () => {
+  assert.equal(formatInputActionSummary({ action: 'click', button: 'left', at: { x: 540, y: 320 } }), '左クリック (540, 320)');
+  assert.equal(formatInputActionSummary({ action: 'click', button: 'right', x: 10, y: 20 }), '右クリック (10, 20)');
+  assert.equal(formatInputActionSummary({ action: 'double_click', at: { x: 100, y: 200 } }), 'ダブルクリック (100, 200)');
+  assert.equal(
+    formatInputActionSummary({ action: 'drag', from: { x: 100, y: 100 }, to: { x: 400, y: 300 } }),
+    'ドラッグ (100, 100) → (400, 300)',
+  );
+  assert.equal(formatInputActionSummary({ action: 'drag', x1: 1, y1: 2, x2: 3, y2: 4 }), 'ドラッグ (1, 2) → (3, 4)');
+  assert.equal(formatInputActionSummary({ action: 'keys', keys: ['Ctrl', 'C'] }), 'キー送信: Ctrl+C');
+  assert.equal(formatInputActionSummary({ action: 'key_press', key: 'Return' }), 'キー入力: Return');
+  assert.equal(formatInputActionSummary({ action: 'paste', text: 'こんにちは世界' }), '貼り付け: "こんにちは世界"');
+  assert.equal(formatInputActionSummary({ action: 'type_text', text: 'hello' }), 'タイピング: "hello"');
+  assert.equal(formatInputActionSummary({ action: 'type_keys', text: 'isi' }), 'タイピング: "isi"');
+  assert.equal(formatInputActionSummary({ action: 'scroll', delta_y: -120 }), 'スクロール dy=-120');
+  assert.equal(formatInputActionSummary({ action: 'scroll', delta_x: 30, delta_y: 120 }), 'スクロール dx=30, dy=120');
+  assert.equal(formatInputActionSummary({ action: 'mouse_move_rel', dx: 5, dy: -3 }), 'マウス相対移動 dx=5, dy=-3');
+  assert.equal(formatInputActionSummary({ action: 'wait', ms: 250 }), '待機 250ms');
+  assert.equal(formatInputActionSummary({ action: 'system_action', name: 'home' }), 'システム操作: home');
+  assert.equal(formatInputActionSummary({ action: 'long_press', x: 5, y: 6, duration_ms: 600 }), '長押し (5, 6) 600ms');
+  assert.equal(formatInputActionSummary({ action: 'swipe', x1: 1, y1: 2, to: { x: 9, y: 8 } }), 'スワイプ (1, 2) → (9, 8)');
+  assert.equal(formatInputActionSummary({ action: 'pinch', scale: 1.2 }), 'ピンチ scale=1.2');
+});
+
+test('formatInputActionSummary handles batch window_input payloads, JSON strings, windows and truncation', () => {
+  const batch = {
+    window_id: 'hwnd_1042',
+    window_title: 'mcphub - Visual Studio Code',
+    actions: [
+      { action: 'click', button: 'left', at: { x: 540, y: 320 } },
+      { action: 'keys', keys: ['Ctrl', 'C'] },
+    ],
+  };
+  assert.equal(
+    formatInputActionSummary(batch),
+    '左クリック (540, 320) → キー送信: Ctrl+C · ウィンドウ「mcphub - Visual Studio Code」(hwnd_1042)',
+  );
+  assert.equal(
+    formatInputActionSummary(JSON.stringify({ action: 'click', button: 'left', at: { x: 7, y: 8 } })),
+    '左クリック (7, 8)',
+  );
+  assert.equal(formatInputActionSummary('screenshot'), 'スクリーンショット撮影');
+  assert.equal(formatInputActionSummary('drop_table'), '操作: drop_table');
+  assert.equal(formatInputActionSummary(null), '');
+  assert.equal(formatInputActionSummary(undefined), '');
+  const longText = 'a'.repeat(80);
+  assert.equal(
+    formatInputActionSummary({ action: 'paste', text: longText }, { maxText: 10 }),
+    `貼り付け: "${'a'.repeat(10)}…"`,
+  );
+  // More than maxActions collapses the overflow count
+  const many = Array.from({ length: 8 }, () => ({ action: 'wait', ms: 10 }));
+  assert.equal(
+    formatInputActionSummary(many, { maxActions: 3 }),
+    '待機 10ms → 待機 10ms → 待機 10ms … ほか5件',
+  );
+});
+
+test('isUnsupportedApiError only flags genuine 404/405/501/unsupported errors (never 429/5xx/network)', () => {
+  const err = (status: number, code: string) => ({ payload: { status, code, message: code } });
+  assert.equal(isUnsupportedApiError(err(404, 'not_found')), true);
+  assert.equal(isUnsupportedApiError(err(405, 'method_not_allowed')), true);
+  assert.equal(isUnsupportedApiError(err(501, 'not_implemented')), true);
+  assert.equal(isUnsupportedApiError(err(400, 'unsupported')), true);
+  assert.equal(isUnsupportedApiError(err(404, 'http_404')), true);
+  // Transient / auth errors must NOT trigger legacy fallbacks
+  assert.equal(isUnsupportedApiError(err(429, 'rate_limited')), false);
+  assert.equal(isUnsupportedApiError(err(500, 'internal')), false);
+  assert.equal(isUnsupportedApiError(err(503, 'unavailable')), false);
+  assert.equal(isUnsupportedApiError(err(0, 'network_error')), false);
+  assert.equal(isUnsupportedApiError(err(403, 'reauth_required')), false);
+  assert.equal(isUnsupportedApiError(new Error('boom')), false);
+  assert.equal(isUnsupportedApiError(null), false);
+});
+
+test('isRetryableApiError retries 429/network/5xx but not auth/validation errors', () => {
+  const err = (status: number, code: string, retryable?: boolean) => ({ payload: { status, code, message: code, retryable } });
+  assert.equal(isRetryableApiError(err(429, 'rate_limited')), true);
+  assert.equal(isRetryableApiError(err(0, 'network_error')), true);
+  assert.equal(isRetryableApiError(err(502, 'bad_gateway')), true);
+  assert.equal(isRetryableApiError(err(400, 'bad_args')), false);
+  assert.equal(isRetryableApiError(err(403, 'reauth_required', true)), false);
+  assert.equal(isRetryableApiError(err(404, 'not_found')), false);
+});
+
+test('describeAuditAction and read-noise helpers classify audit rows in plain Japanese', () => {
+  assert.equal(describeAuditAction('approval.allow'), '承認を許可');
+  assert.equal(describeAuditAction('admin.audit.list'), '監査ログ閲覧');
+  assert.equal(describeAuditAction('admin.dashboard'), 'ダッシュボード取得');
+  assert.equal(describeAuditAction('something.custom'), 'something.custom');
+  assert.equal(isReadOnlyAuditAction('admin.audit.list'), true);
+  assert.equal(isReadOnlyAuditAction('admin.badges'), true);
+  assert.equal(isReadOnlyAuditAction('admin.events.open'), true);
+  assert.equal(isReadOnlyAuditAction('admin.calls.cancel'), false);
+  assert.equal(isReadOnlyAuditAction('approval.allow'), false);
+  assert.equal(isAuditNoise({ action: 'admin.calls.list' }), true);
+  assert.equal(isAuditNoise({ action: 'admin.calls.cancel' }), false);
+  // server-provided `read` wins over the action-name heuristic
+  assert.equal(isAuditNoise({ action: 'admin.custom.read', read: true }), true);
+  assert.equal(isAuditNoise({ action: 'admin.audit.list', read: false }), false);
+});

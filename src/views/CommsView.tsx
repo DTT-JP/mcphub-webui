@@ -1,8 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, MessageSquare, Pin, RefreshCw, Send, ShieldAlert, Trash2, Unlock } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
-import { buildCreateCallPayload, fetchAllLatestAudit, filterAuditByPrefixes, formatDateTime } from '../lib/rules';
+import {
+  buildCreateCallPayload,
+  filterAuditByPrefixes,
+  formatDateTime,
+  formatInputActionSummary,
+  isUnsupportedApiError,
+} from '../lib/rules';
+import { getRouteParam, parseDetailRef, withRouteParams } from '../lib/route';
 import {
   CALL_KIND_LABELS,
   CALL_KINDS,
@@ -17,6 +24,7 @@ import {
   type BoardThreadItem,
   type CallItem,
   type CallKind,
+  type Cursor,
   type MailPriority,
   type MailRef,
   type MailStatusTag,
@@ -25,6 +33,8 @@ import {
   type Urgency,
 } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
+import { FilePreviewModal } from '../components/FilePreviewModal';
+import { RefLink } from '../components/RefLink';
 import { EntityName } from '../components/EntityName';
 import {
   Button,
@@ -41,9 +51,97 @@ import {
 
 type CommsTab = 'calls' | 'mail' | 'board' | 'activity';
 
+const CALL_STATE_LABELS: Record<string, string> = {
+  pending: '未対応',
+  claimed: '対応中',
+  done: '完了',
+  failed: '失敗',
+  cancelled: '取り消し',
+  expired: '期限切れ',
+};
+
+const URGENCY_LABELS: Record<string, string> = {
+  low: '低',
+  normal: '通常',
+  high: '高',
+  urgent: '緊急',
+};
+
+function labelCallState(state: string): string {
+  return CALL_STATE_LABELS[state] ?? state;
+}
+
+function labelUrgency(u: string): string {
+  return URGENCY_LABELS[u] ? `${URGENCY_LABELS[u]}（${u}）` : u;
+}
+
+function RecipientCsvPicker({
+  id,
+  label,
+  value,
+  onChange,
+  candidates,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (next: string) => void;
+  candidates: Principal[];
+}) {
+  const ids = value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const nameOf = (pid: string) => candidates.find((p) => p.id === pid)?.name ?? pid;
+  return (
+    <Field label={label} htmlFor={id}>
+      <div
+        id={id}
+        className="flex flex-wrap gap-1.5 min-h-[40px] items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1.5"
+      >
+        {ids.length === 0 ? (
+          <span className="text-xs text-slate-400 dark:text-slate-500">なし</span>
+        ) : (
+          ids.map((pid) => (
+            <button
+              key={pid}
+              type="button"
+              title={`外す: ${pid}`}
+              onClick={() => onChange(ids.filter((x) => x !== pid).join(', '))}
+              className="inline-flex items-center gap-1 rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 text-[11px] text-slate-700 dark:text-slate-200"
+            >
+              {nameOf(pid)} ×
+            </button>
+          ))
+        )}
+        <select
+          aria-label={`${label} に追加する主体`}
+          value=""
+          onChange={(e) => {
+            const pid = e.target.value;
+            if (!pid || ids.includes(pid)) return;
+            onChange([...ids, pid].join(', '));
+          }}
+          className="text-xs bg-transparent border-0 outline-none text-slate-600 dark:text-slate-300 ml-auto"
+        >
+          <option value="">＋ 追加...</option>
+          {candidates.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </div>
+    </Field>
+  );
+}
+
 export function CommsView() {
-  const { client, grantOwnerPermissions, refreshDirectory, pushToast, handleError } = useHub();
-  const [tab, setTab] = useState<CommsTab>('calls');
+  const { client, route, navigate, grantOwnerPermissions, refreshDirectory, refreshBadges, pushToast, handleError } = useHub();
+  const tabParam = getRouteParam(route.search, 'tab');
+  const initialTab: CommsTab = tabParam === 'mail' || tabParam === 'board' || tabParam === 'activity' ? tabParam : 'calls';
+  const [tab, setTab] = useState<CommsTab>(initialTab);
+  const hasInitialLoadedRef = useRef(false);
   const [calls, setCalls] = useState<CallItem[]>([]);
   const [adminMail, setAdminMail] = useState<AdminMailItem[]>([]);
   const [mailDetail, setMailDetail] = useState<AdminMailDetail | null>(null);
@@ -61,6 +159,33 @@ export function CommsView() {
   const [mailForbidden, setMailForbidden] = useState(false);
   const [callForbidden, setCallForbidden] = useState(false);
   const [granting, setGranting] = useState(false);
+
+  // pagination cursors (desc order -> before cursor)
+  const [loadingMoreKind, setLoadingMoreKind] = useState<'calls' | 'mail' | 'board' | 'activity' | null>(null);
+  const [callsHasMore, setCallsHasMore] = useState(false);
+  const [callsNextBefore, setCallsNextBefore] = useState<Cursor | undefined>(undefined);
+  const [mailHasMore, setMailHasMore] = useState(false);
+  const [mailNextBefore, setMailNextBefore] = useState<Cursor | undefined>(undefined);
+  const [threadsHasMore, setThreadsHasMore] = useState(false);
+  const [threadsNextBefore, setThreadsNextBefore] = useState<Cursor | undefined>(undefined);
+
+  // lazy audit tab
+  const auditLoadedRef = useRef(false);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditHasMore, setAuditHasMore] = useState(false);
+  const [auditNextBefore, setAuditNextBefore] = useState<Cursor | undefined>(undefined);
+
+  // confirm modal for force cancel
+  const [cancelCallTarget, setCancelCallTarget] = useState<CallItem | null>(null);
+  const [cancelingCall, setCancelingCall] = useState(false);
+
+  // deep-link focus ids
+  const [focusCallId, setFocusCallId] = useState('');
+  const [focusPostId, setFocusPostId] = useState('');
+
+  // attachment preview
+  const [previewAttachment, setPreviewAttachment] = useState<SharedFileItem | null>(null);
 
   // Create call form
   const [callTarget, setCallTarget] = useState('');
@@ -139,6 +264,38 @@ export function CommsView() {
     try {
       const detail = await client.getAdminMail(id);
       setMailDetail(detail);
+      // Ensure deep-linked mails that are not in the current page still appear in the list.
+      setAdminMail((prev) => {
+        if (prev.some((m) => m.id === detail.id)) return prev;
+        const excerpt = detail.body.length > 120 ? `${detail.body.slice(0, 120)}...` : detail.body;
+        return [
+          {
+            seq: detail.seq,
+            id: detail.id,
+            sender_id: detail.sender_id,
+            sender_name: detail.sender_name,
+            from_id: detail.from_id,
+            subject: detail.subject,
+            excerpt,
+            reply_to: detail.reply_to,
+            reply_to_subject: detail.reply_to_subject,
+            urgency: detail.urgency,
+            thread_id: detail.thread_id,
+            priority: detail.priority,
+            status_tag: detail.status_tag,
+            refs: detail.refs,
+            sent_at: detail.sent_at,
+            attachment_ids: detail.attachment_ids,
+            attachments: detail.attachments,
+            recipients: (detail.recipients ?? []).map((r) => r.principal_id),
+            to: detail.to,
+            cc: detail.cc,
+            bcc: detail.bcc,
+            created_at: detail.created_at,
+          },
+          ...prev,
+        ];
+      });
     } catch {
       setMailDetail(null);
     } finally {
@@ -160,79 +317,176 @@ export function CommsView() {
     }
   };
 
+  const applyCalls = (incoming: CallItem[], append: boolean) => {
+    setCalls((prev) => {
+      const base = append ? prev : [];
+      const seen = new Set(base.map((x) => x.id));
+      const merged = [...base, ...incoming.filter((x) => !seen.has(x.id))];
+      return merged.sort((a, b) => b.seq - a.seq);
+    });
+  };
+
+  const loadCalls = async (append = false) => {
+    if (!client) return;
+    if (append) setLoadingMoreKind('calls');
+    try {
+      let res;
+      try {
+        res = await client.listAdminCalls({ order: 'desc', limit: 50, before: append ? callsNextBefore : undefined });
+      } catch (err) {
+        if (!isUnsupportedApiError(err)) throw err;
+        setV016Fallback(true);
+        res = await client.listCalls({ order: 'desc', limit: 50, before: append ? callsNextBefore : undefined });
+      }
+      const items = [...(res.items ?? [])].sort((a, b) => b.seq - a.seq);
+      applyCalls(items, append);
+      setCallsHasMore(Boolean(res.has_more));
+      setCallsNextBefore(res.next_before);
+    } catch (err) {
+      if (append) handleError(err);
+      else setError(err instanceof Error ? err.message : '呼び出し一覧の取得に失敗しました。');
+    } finally {
+      if (append) setLoadingMoreKind(null);
+    }
+  };
+
+  const loadMail = async (append = false) => {
+    if (!client) return;
+    if (append) setLoadingMoreKind('mail');
+    try {
+      let items: AdminMailItem[] = [];
+      let more = false;
+      let nextBefore: Cursor | undefined;
+      try {
+        const res = await client.listAdminMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined });
+        items = res.items ?? [];
+        more = Boolean(res.has_more);
+        nextBefore = res.next_before;
+      } catch (err) {
+        if (!isUnsupportedApiError(err)) throw err;
+        setV016Fallback(true);
+        const legacy = await client.listMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined });
+        items = legacy.items.map((m) => ({
+          seq: m.seq,
+          id: m.id,
+          sender_id: m.sender_id,
+          sender_name: m.sender_name,
+          subject: m.subject,
+          excerpt: m.body.length > 120 ? `${m.body.slice(0, 120)}...` : m.body,
+          reply_to: m.reply_to,
+          urgency: m.urgency,
+          recipients: [],
+          created_at: m.created_at,
+        }));
+        more = Boolean(legacy.has_more);
+        nextBefore = legacy.next_before;
+      }
+      setAdminMail((prev) => {
+        if (!append) return items;
+        const seen = new Set(prev.map((m) => m.id));
+        return [...prev, ...items.filter((m) => !seen.has(m.id))];
+      });
+      setMailHasMore(more);
+      setMailNextBefore(nextBefore);
+      if (!append && items.length > 0) {
+        const focus = getRouteParam(route.search, 'mail');
+        const targetId = focus || selectedMailId || items[0].id;
+        setSelectedMailId(targetId);
+        if (!v016Fallback || focus) void loadMailDetail(targetId);
+      }
+    } catch (err) {
+      setMailForbidden((prev) => prev || (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')));
+      if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
+        setMailForbidden(true);
+      } else if (append) {
+        handleError(err);
+      } else {
+        setError(err instanceof Error ? err.message : 'メール一覧の取得に失敗しました。');
+      }
+    } finally {
+      if (append) setLoadingMoreKind(null);
+    }
+  };
+
+  const loadThreads = async (append = false) => {
+    if (!client) return;
+    if (append) setLoadingMoreKind('board');
+    try {
+      const res = await client
+        .listBoardThreads({ order: 'desc', limit: 50, before: append ? threadsNextBefore : undefined })
+        .catch((err) => {
+          if (!isUnsupportedApiError(err)) throw err;
+          return { items: [] as BoardThreadItem[], has_more: false, next_before: undefined, next_after: 0 };
+        });
+      const items = res.items ?? [];
+      setThreads((prev) => {
+        if (!append) return items;
+        const seen = new Set(prev.map((t) => t.id));
+        return [...prev, ...items.filter((t) => !seen.has(t.id))];
+      });
+      setThreadsHasMore(Boolean(res.has_more));
+      setThreadsNextBefore(res.next_before);
+      if (!append && items.length > 0) {
+        const focusThread = getRouteParam(route.search, 'thread');
+        const targetThread = focusThread || selectedThreadId || items[0].id;
+        setSelectedThreadId(targetThread);
+        void loadThreadDetail(targetThread);
+      }
+    } catch (err) {
+      if (append) handleError(err);
+      else setError(err instanceof Error ? err.message : '掲示板の取得に失敗しました。');
+    } finally {
+      if (append) setLoadingMoreKind(null);
+    }
+  };
+
+  // Audit tab is lazy-loaded only when opened: single descending page + "もっと読み込む".
+  const loadAuditTab = async (append = false) => {
+    if (!client) return;
+    if (append) setLoadingMoreKind('activity');
+    else setAuditLoading(true);
+    setAuditError(null);
+    try {
+      const res = await client.listAudit({
+        order: 'desc',
+        limit: 200,
+        before: append ? auditNextBefore : undefined,
+      });
+      setAudit((prev) => {
+        if (!append) return res.items;
+        const seen = new Set(prev.map((x) => x.seq));
+        return [...prev, ...res.items.filter((x) => !seen.has(x.seq))];
+      });
+      setAuditHasMore(Boolean(res.has_more));
+      setAuditNextBefore(res.next_before);
+      auditLoadedRef.current = true;
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : '監査履歴の取得に失敗しました。');
+    } finally {
+      setAuditLoading(false);
+      if (append) setLoadingMoreKind(null);
+    }
+  };
+
+  // stale-while-revalidate: only show the skeleton on the very first load.
   const load = async () => {
     if (!client) return;
-    setLoading(true);
+    if (!hasInitialLoadedRef.current) setLoading(true);
     setError(null);
     setMailForbidden(false);
     try {
-      let usedFallback = false;
-
-      const [callsRes, mailRes, pr, sf, boardRes, au] = await Promise.all([
-        client.listAdminCalls(0).catch(async () => {
-          usedFallback = true;
-          return client.listCalls(0);
-        }),
-        client.listAdminMail(0).catch(async () => {
-          usedFallback = true;
-          try {
-            const legacy = await client.listMail(0);
-            return {
-              items: legacy.items.map((m) => ({
-                seq: m.seq,
-                id: m.id,
-                sender_id: m.sender_id,
-                subject: m.subject,
-                excerpt: m.body.length > 120 ? `${m.body.slice(0, 120)}...` : m.body,
-                reply_to: m.reply_to,
-                urgency: m.urgency,
-                recipients: [],
-                created_at: m.created_at,
-              })),
-              next_after: legacy.next_after,
-            };
-          } catch (err) {
-            if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
-              setMailForbidden(true);
-              return { items: [] as AdminMailItem[], next_after: 0 };
-            }
-            throw err;
-          }
-        }),
+      const [pr, sf] = await Promise.all([
         client.listPrincipals().catch(() => [] as Principal[]),
-        client.listAdminFiles(0).catch(async () => {
+        client.listAdminFiles(0).catch(async (err) => {
+          if (!isUnsupportedApiError(err)) throw err;
           const legacy = await client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 }));
-          return legacy.items;
+          return legacy.items as SharedFileItem[];
         }),
-        client.listBoardThreads(0).catch(() => ({ items: [] as BoardThreadItem[], next_after: 0 })),
-        fetchAllLatestAudit((after) => client.listAudit({ order: 'asc', limit: 200, after })).catch(() => ({
-          items: [] as AuditEntry[],
-          nextAfter: 0,
-          pagesLoaded: 0,
-          hitCap: false,
-        })),
       ]);
-
-      setV016Fallback(usedFallback);
-      setCalls(callsRes.items.slice().sort((a, b) => b.seq - a.seq));
-      setAdminMail(mailRes.items);
       setPrincipals(pr);
       setSharedFiles(sf);
-      setThreads(boardRes.items);
-      setAudit(au.items);
+      await Promise.all([loadCalls(false), loadMail(false), loadThreads(false)]);
       void refreshDirectory();
-
-      if (mailRes.items.length > 0 && !selectedMailId) {
-        setSelectedMailId(mailRes.items[0].id);
-        if (!usedFallback) void loadMailDetail(mailRes.items[0].id);
-      } else if (selectedMailId && !usedFallback) {
-        void loadMailDetail(selectedMailId);
-      }
-
-      if (boardRes.items.length > 0 && !selectedThreadId) {
-        setSelectedThreadId(boardRes.items[0].id);
-        void loadThreadDetail(boardRes.items[0].id);
-      }
 
       const validTargets = pr.filter((p) => p.kind !== 'device' && !p.disabled);
       if (validTargets.length > 0) {
@@ -244,6 +498,7 @@ export function CommsView() {
       } else {
         setCallTarget((prev) => prev || 'owner');
       }
+      hasInitialLoadedRef.current = true;
     } catch (err) {
       setError(err instanceof Error ? err.message : '呼び出し・メールの取得に失敗しました。');
     } finally {
@@ -253,7 +508,104 @@ export function CommsView() {
 
   useEffect(() => {
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // Lazy audit tab: fetch the first page only when the tab is opened.
+  useEffect(() => {
+    if (tab === 'activity' && !auditLoadedRef.current && client) {
+      void loadAuditTab(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, client]);
+
+  // ---- Deep links: ?tab=mail&mail=<id>, ?tab=calls&call=<id>, ?tab=board&thread=<id>&post=<id> ----
+  const focusMailParam = getRouteParam(route.search, 'mail');
+  const focusCallParam = getRouteParam(route.search, 'call');
+  const focusThreadParam = getRouteParam(route.search, 'thread');
+  const focusPostParam = getRouteParam(route.search, 'post');
+
+  useEffect(() => {
+    const tp = getRouteParam(route.search, 'tab');
+    if (tp === 'mail' || tp === 'calls' || tp === 'board' || tp === 'activity') {
+      setTab(tp as CommsTab);
+    }
+  }, [route.search]);
+
+  useEffect(() => {
+    if (!focusMailParam || !client) return;
+    setTab('mail');
+    setSelectedMailId(focusMailParam);
+    if (!v016Fallback) void loadMailDetail(focusMailParam);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMailParam, client]);
+
+  useEffect(() => {
+    if (!focusCallParam || !client) return;
+    setTab('calls');
+    setFocusCallId(focusCallParam);
+    setCalls((prev) => {
+      const hit = prev.find((c) => c.id === focusCallParam);
+      if (!hit) {
+        void client
+          .getAdminCall(focusCallParam)
+          .then((one) => {
+            setCalls((cur) => (cur.some((c) => c.id === one.id) ? cur : [one, ...cur].sort((a, b) => b.seq - a.seq)));
+          })
+          .catch(() => undefined);
+      }
+      return prev;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusCallParam, client]);
+
+  useEffect(() => {
+    if (!focusThreadParam || !client) return;
+    setTab('board');
+    setSelectedThreadId(focusThreadParam);
+    setFocusPostId(focusPostParam);
+    void loadThreadDetail(focusThreadParam);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusThreadParam, focusPostParam, client]);
+
+  useEffect(() => {
+    if (tab !== 'calls' || !focusCallParam) return;
+    const el = document.getElementById(`call-${focusCallParam}`);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [tab, focusCallParam, calls]);
+
+  useEffect(() => {
+    if (tab !== 'board' || !focusPostId || !threadDetail) return;
+    const el = document.getElementById(`comms-post-${focusPostId}`);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [tab, focusPostId, threadDetail]);
+
+  const changeTab = (next: CommsTab) => {
+    setTab(next);
+    navigate(
+      withRouteParams('/comms', route.search, {
+        tab: next,
+        mail: undefined,
+        call: undefined,
+        thread: undefined,
+        post: undefined,
+      }),
+      { replace: true },
+    );
+  };
+
+  const selectMail = (id: string) => {
+    setSelectedMailId(id);
+    if (!v016Fallback) void loadMailDetail(id);
+    navigate(withRouteParams('/comms', route.search, { tab: 'mail', mail: id }), { replace: true });
+  };
+
+  const selectThread = (id: string) => {
+    setSelectedThreadId(id);
+    setFocusPostId('');
+    void loadThreadDetail(id);
+    navigate(withRouteParams('/comms', route.search, { tab: 'board', thread: id, post: undefined }), { replace: true });
+  };
 
   const handleGrantComms = async () => {
     setGranting(true);
@@ -303,7 +655,8 @@ export function CommsView() {
             ? `期限: ${formatDateTime(created.expires_at)}`
             : undefined,
       });
-      await load();
+      await loadCalls(false);
+      void refreshBadges();
     } catch (err) {
       if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
         setCallForbidden(true);
@@ -314,12 +667,18 @@ export function CommsView() {
 
   const handleAdminCancelCall = async (item: CallItem) => {
     if (!client) return;
+    setCancelingCall(true);
     try {
       await client.adminCancelCall(item.id);
-      pushToast({ tone: 'info', title: '呼び出しを管理者権限で強制取消しました' });
-      await load();
+      const now = new Date().toISOString();
+      setCalls((prev) => prev.map((c) => (c.id === item.id ? { ...c, state: 'cancelled', updated_at: now } : c)));
+      pushToast({ tone: 'info', title: '呼び出しを強制取消しました' });
+      void refreshBadges();
     } catch (err) {
       handleError(err);
+    } finally {
+      setCancelingCall(false);
+      setCancelCallTarget(null);
     }
   };
 
@@ -344,8 +703,31 @@ export function CommsView() {
           return next;
         });
       }
-      pushToast({ tone: 'info', title: `呼び出しを更新しました (${action})` });
-      await load();
+      const nextState =
+        action === 'claim'
+          ? 'claimed'
+          : action === 'done'
+            ? 'done'
+            : action === 'failed'
+              ? 'failed'
+              : action === 'cancel'
+                ? 'cancelled'
+                : item.state;
+      setCalls((prev) =>
+        prev.map((c) =>
+          c.id === item.id
+            ? {
+                ...c,
+                state: nextState,
+                claim_id: action === 'claim' && typeof res.claim_id === 'string' ? String(res.claim_id) : c.claim_id,
+                updated_at: new Date().toISOString(),
+              }
+            : c,
+        ),
+      );
+      pushToast({ tone: 'info', title: `呼び出しを更新しました（${labelCallState(nextState)}）` });
+      void loadCalls(false);
+      void refreshBadges();
     } catch (err) {
       handleError(err);
     }
@@ -393,7 +775,7 @@ export function CommsView() {
         title: mailAlsoCall
           ? `メール＋呼び出し（${callCount}件）を送信しました`
           : 'メールを送信しました',
-        detail: res.thread_id ? `thread_id: ${res.thread_id}` : undefined,
+        detail: res.thread_id ? '同じスレッドに保存されました' : undefined,
       });
       setMailSubject('');
       setMailBody('');
@@ -404,7 +786,8 @@ export function CommsView() {
       setMailReplyTo('');
       setMailRefs([]);
       setMailAttachments([]);
-      await load();
+      await Promise.all([loadMail(false), mailAlsoCall ? loadCalls(false) : Promise.resolve()]);
+      void refreshBadges();
     } catch (err) {
       handleError(err);
     }
@@ -443,7 +826,7 @@ export function CommsView() {
       setShowNewThread(false);
       setSelectedThreadId(res.id);
       pushToast({ tone: 'success', title: '掲示板スレッドを作成しました' });
-      await load();
+      await Promise.all([loadThreads(false), res.calls && res.calls.length > 0 ? loadCalls(false) : Promise.resolve()]);
       await loadThreadDetail(res.id);
     } catch (err) {
       handleError(err);
@@ -467,7 +850,7 @@ export function CommsView() {
         detail: res.calls && res.calls.length > 0 ? `通知呼び出し ${res.calls.length}件` : undefined,
       });
       await loadThreadDetail(selectedThreadId);
-      await load();
+      await Promise.all([loadThreads(false), res.calls && res.calls.length > 0 ? loadCalls(false) : Promise.resolve()]);
     } catch (err) {
       handleError(err);
     }
@@ -481,7 +864,7 @@ export function CommsView() {
         tone: 'info',
         title: field === 'pinned' ? (!t.pinned ? 'ピン留めしました' : 'ピン留めを解除しました') : !t.locked ? 'スレッドをロックしました' : 'ロックを解除しました',
       });
-      await load();
+      setThreads((prev) => prev.map((x) => (x.id === t.id ? { ...x, [field]: !t[field] } : x)));
       if (selectedThreadId === t.id) await loadThreadDetail(t.id);
     } catch (err) {
       handleError(err);
@@ -497,9 +880,10 @@ export function CommsView() {
         setSelectedThreadId('');
         setThreadDetail(null);
       }
+      const removedId = deleteThreadTarget.id;
       setDeleteThreadTarget(null);
+      setThreads((prev) => prev.filter((x) => x.id !== removedId));
       pushToast({ tone: 'info', title: 'スレッドを削除しました' });
-      await load();
     } catch (err) {
       handleError(err);
     } finally {
@@ -532,12 +916,12 @@ export function CommsView() {
         <SegmentedTabs
           ariaLabel="表示切替"
           value={tab}
-          onChange={setTab}
+          onChange={changeTab}
           options={[
             { value: 'calls', label: v016Fallback ? '呼び出し（自分宛）' : '全主体呼び出し', count: calls.length },
             { value: 'mail', label: v016Fallback ? 'メール（自分宛）' : '全主体メール', count: adminMail.length },
             { value: 'board', label: '掲示板', count: threads.length },
-            { value: 'activity', label: '監査履歴', count: activityEntries.length },
+            { value: 'activity', label: '監査履歴', count: auditLoadedRef.current ? activityEntries.length : undefined },
           ]}
         />
       </div>
@@ -668,30 +1052,54 @@ export function CommsView() {
                       : c.state === 'failed' || c.state === 'cancelled' || c.state === 'expired'
                         ? 'error'
                         : 'warn';
+                  const parsedRef = c.detail_ref ? parseDetailRef(c.detail_ref) : null;
+                  const firstRef = c.refs?.[0];
+                  const refType = firstRef?.type || parsedRef?.type || 'other';
+                  const refId = firstRef?.id || parsedRef?.id || c.detail_ref || '';
+                  const refLabel = firstRef?.resolved_label || firstRef?.label || c.detail_ref_label;
                   return (
-                    <li key={c.id} className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <li
+                      key={c.id}
+                      id={`call-${c.id}`}
+                      className={`p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
+                        c.id === focusCallId ? 'bg-blue-50/60 dark:bg-blue-950/20 ring-2 ring-inset ring-blue-400/60' : ''
+                      }`}
+                    >
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                          <StatusText tone={tone}>{c.state}</StatusText>
+                          <StatusText tone={tone}>{labelCallState(c.state)}</StatusText>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono">{c.urgency}</span>
+                          <span className="font-mono">{labelUrgency(String(c.urgency))}</span>
                           {c.creator_id && (
                             <>
                               <span aria-hidden="true">·</span>
                               <span>
-                                送り主: <EntityName id={c.creator_id} />
+                                送り主: <EntityName id={c.creator_id} fallback={c.creator_name} />
                               </span>
                             </>
                           )}
                           <span aria-hidden="true">·</span>
                           <span>
-                            相手: <EntityName id={c.target_id} />
+                            相手: <EntityName id={c.target_id} fallback={c.target_name} />
                           </span>
                         </div>
-                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                          <span>種別: {c.kind || '—'}</span>
+                        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <span>種別: {CALL_KIND_LABELS[c.kind as CallKind] ?? c.kind ?? '—'}</span>
                           <span aria-hidden="true">·</span>
-                          <span>参照: {c.detail_ref ? <EntityName id={c.detail_ref} /> : '—'}</span>
+                          <span className="inline-flex items-center gap-1">
+                            参照:{' '}
+                            {c.detail_ref ? (
+                              <RefLink
+                                type={refType}
+                                id={refId}
+                                label={refLabel}
+                                showTypeBadge
+                                showCopy
+                              />
+                            ) : (
+                              '—'
+                            )}
+                          </span>
                           {c.expires_at && (
                             <>
                               <span aria-hidden="true">·</span>
@@ -725,7 +1133,7 @@ export function CommsView() {
                           <Button
                             size="sm"
                             variant="ghost"
-                            onClick={() => void (v016Fallback ? handleCallAction(c, 'cancel') : handleAdminCancelCall(c))}
+                            onClick={() => (v016Fallback ? void handleCallAction(c, 'cancel') : setCancelCallTarget(c))}
                           >
                             {v016Fallback ? '取消' : '強制取消'}
                           </Button>
@@ -735,6 +1143,17 @@ export function CommsView() {
                   );
                 })}
               </ul>
+            )}
+            {callsHasMore && !loading && (
+              <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+                <Button
+                  variant="secondary"
+                  onClick={() => void loadCalls(true)}
+                  disabled={loadingMoreKind === 'calls'}
+                >
+                  {loadingMoreKind === 'calls' ? '読み込み中...' : 'もっと読み込む'}
+                </Button>
+              </div>
             )}
           </div>
         </div>
@@ -779,10 +1198,7 @@ export function CommsView() {
                     <li key={m.id}>
                       <button
                         type="button"
-                        onClick={() => {
-                          setSelectedMailId(m.id);
-                          if (!v016Fallback) void loadMailDetail(m.id);
-                        }}
+                        onClick={() => selectMail(m.id)}
                         className={`w-full text-left px-4 py-3 transition-colors ${
                           m.id === selectedMailId
                             ? 'bg-slate-100 dark:bg-slate-800'
@@ -800,7 +1216,7 @@ export function CommsView() {
                               {m.recipients.map((rid, idx) => (
                                 <span key={rid}>
                                   {idx > 0 ? ', ' : ''}
-                                  <EntityName id={rid} staticOnly />
+                                  <EntityName id={rid} fallback={m.to_names?.[rid]} staticOnly />
                                 </span>
                               ))}
                             </>
@@ -831,40 +1247,74 @@ export function CommsView() {
                   ))}
                 </ul>
               )}
+              {mailHasMore && !loading && (
+                <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+                  <Button variant="secondary" size="sm" onClick={() => void loadMail(true)} disabled={loadingMoreKind === 'mail'}>
+                    {loadingMoreKind === 'mail' ? '読み込み中...' : 'もっと読み込む'}
+                  </Button>
+                </div>
+              )}
             </section>
 
             <section className="lg:col-span-7 space-y-6">
-              {selectedSummary && (
+              {(selectedSummary || mailDetail) && (
                 <article className="panel rounded-xl p-5 space-y-3">
                   <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
                     <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                      {mailDetail?.subject || selectedSummary.subject || '(件名なし)'}
+                      {mailDetail?.subject || selectedSummary?.subject || '(件名なし)'}
                     </h2>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5">
                       <span>
-                        差出人: <EntityName id={selectedSummary.sender_id} fallback={selectedSummary.sender_name} showKind />
+                        差出人:{' '}
+                        <EntityName
+                          id={mailDetail?.sender_id || selectedSummary?.sender_id}
+                          fallback={mailDetail?.sender_name || selectedSummary?.sender_name}
+                          showKind
+                        />
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono">{selectedSummary.urgency || 'normal'}</span>
-                      {selectedSummary.priority && (
+                      <span className="font-mono">{labelUrgency(String(mailDetail?.urgency || selectedSummary?.urgency || 'normal'))}</span>
+                      {(mailDetail?.priority || selectedSummary?.priority) && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono">priority:{selectedSummary.priority}</span>
+                          <span className="font-mono">優先度:{(mailDetail?.priority || selectedSummary?.priority) === 'normal' ? '通常' : (mailDetail?.priority || selectedSummary?.priority) === 'urgent' ? '至急' : (mailDetail?.priority || selectedSummary?.priority) === 'info' ? 'お知らせ' : mailDetail?.priority || selectedSummary?.priority}</span>
                         </>
                       )}
-                      {selectedSummary.status_tag && (
+                      {(mailDetail?.status_tag || selectedSummary?.status_tag) && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono">status:{selectedSummary.status_tag}</span>
+                          <span className="font-mono">状態:{mailDetail?.status_tag || selectedSummary?.status_tag}</span>
                         </>
                       )}
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">{formatDateTime(selectedSummary.created_at)}</span>
+                      <span className="font-mono tabular-nums">{formatDateTime(mailDetail?.created_at || selectedSummary?.created_at)}</span>
                     </p>
-                    {mailDetail?.thread_id && (
-                      <p className="mt-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 break-all">
-                        thread_id: {mailDetail.thread_id}
-                        {mailDetail.reply_to ? ` · reply_to: ${mailDetail.reply_to}` : ''}
+                    {(mailDetail?.thread_id || mailDetail?.reply_to) && (
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {mailDetail?.thread_id && (
+                          <span>
+                            スレッド:{' '}
+                            <RefLink
+                              type="mail"
+                              id={mailDetail.thread_id}
+                              label={mailDetail.thread_subject || 'スレッドの先頭メール'}
+                              showTypeBadge={false}
+                              showCopy
+                            />
+                          </span>
+                        )}
+                        {mailDetail?.reply_to && (
+                          <span>
+                            返信先:{' '}
+                            <RefLink
+                              type="mail"
+                              id={mailDetail.reply_to}
+                              label={mailDetail.reply_to_subject}
+                              showTypeBadge={false}
+                              showCopy
+                            />
+                          </span>
+                        )}
                       </p>
                     )}
                     {mailDetail && (mailDetail.read_status ?? mailDetail.recipients).length > 0 && (
@@ -882,22 +1332,37 @@ export function CommsView() {
                       </div>
                     )}
                     {mailDetail && (mailDetail.cc?.length || mailDetail.bcc?.length || mailDetail.refs?.length) ? (
-                      <div className="mt-1.5 space-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <div className="mt-1.5 space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
                         {mailDetail.cc && mailDetail.cc.length > 0 && (
-                          <p>CC: <span className="font-mono">{mailDetail.cc.join(', ')}</span></p>
-                        )}
-                        {mailDetail.bcc && mailDetail.bcc.length > 0 && (
-                          <p>BCC: <span className="font-mono">{mailDetail.bcc.join(', ')}</span></p>
-                        )}
-                        {mailDetail.refs && mailDetail.refs.length > 0 && (
-                          <p className="break-all">
-                            refs:{' '}
-                            {mailDetail.refs.map((r, i) => (
-                              <span key={`${r.type}-${r.id}-${i}`} className="font-mono mr-2">
-                                {r.type}:{r.id}{r.label ? ` (${r.label})` : ''}
-                              </span>
+                          <p className="flex flex-wrap items-center gap-x-1.5">
+                            CC:
+                            {mailDetail.cc.map((id) => (
+                              <EntityName key={id} id={id} fallback={mailDetail.cc_names?.[id]} />
                             ))}
                           </p>
+                        )}
+                        {mailDetail.bcc && mailDetail.bcc.length > 0 && (
+                          <p className="flex flex-wrap items-center gap-x-1.5">
+                            BCC:
+                            {mailDetail.bcc.map((id) => (
+                              <EntityName key={id} id={id} fallback={mailDetail.bcc_names?.[id]} />
+                            ))}
+                          </p>
+                        )}
+                        {mailDetail.refs && mailDetail.refs.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <span>参照:</span>
+                            {mailDetail.refs.map((r, i) => (
+                              <RefLink
+                                key={`${r.type}-${r.id}-${i}`}
+                                type={r.type}
+                                id={r.id}
+                                label={r.resolved_label || r.label}
+                                showTypeBadge
+                                showCopy
+                              />
+                            ))}
+                          </div>
                         )}
                       </div>
                     ) : null}
@@ -906,7 +1371,21 @@ export function CommsView() {
                         <Button
                           size="sm"
                           variant="secondary"
-                          onClick={() => startReplyToMail(mailDetail, selectedSummary)}
+                          onClick={() =>
+                            startReplyToMail(
+                              mailDetail,
+                              selectedSummary ??
+                                (mailDetail
+                                  ? ({
+                                      id: mailDetail.id,
+                                      sender_id: mailDetail.sender_id,
+                                      sender_name: mailDetail.sender_name,
+                                      subject: mailDetail.subject,
+                                      thread_id: mailDetail.thread_id,
+                                    } as AdminMailItem)
+                                  : undefined),
+                            )
+                          }
                         >
                           このメールに返信
                         </Button>
@@ -917,25 +1396,52 @@ export function CommsView() {
                     <p className="text-xs text-slate-500 dark:text-slate-400">本文を読み込み中...</p>
                   ) : (
                     <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
-                      {mailDetail?.body ?? selectedSummary.excerpt}
+                      {mailDetail?.body ?? selectedSummary?.excerpt ?? ''}
                     </p>
                   )}
-                  {mailDetail && mailDetail.attachment_ids.length > 0 && (
+                  {mailDetail && (mailDetail.attachment_ids?.length > 0 || (mailDetail.attachments?.length ?? 0) > 0) && (
                     <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
                       <span>添付:</span>
                       {mailDetail.attachments && mailDetail.attachments.length > 0
-                        ? mailDetail.attachments.map((att, idx) => (
-                            <span key={att.id}>
-                              {idx > 0 ? '、' : ''}
+                        ? mailDetail.attachments.map((att) => (
+                            <button
+                              key={att.id}
+                              type="button"
+                              onClick={() =>
+                                setPreviewAttachment({
+                                  id: att.id,
+                                  owner_id: mailDetail.sender_id,
+                                  name: att.name || att.id,
+                                  size: att.size ?? 0,
+                                  sha256: '',
+                                  version: att.version,
+                                })
+                              }
+                              className="text-blue-700 dark:text-blue-300 hover:underline underline-offset-2"
+                              title="クリックしてプレビュー"
+                            >
                               {att.name || att.id}
                               {att.version && att.version > 1 ? ` (v${att.version})` : ''}
-                            </span>
+                            </button>
                           ))
-                        : mailDetail.attachment_ids.map((aid, idx) => (
-                            <span key={aid}>
-                              {idx > 0 ? '、' : ''}
-                              <EntityName id={aid} />
-                            </span>
+                        : mailDetail.attachment_ids.map((aid) => (
+                            <button
+                              key={aid}
+                              type="button"
+                              onClick={() =>
+                                setPreviewAttachment({
+                                  id: aid,
+                                  owner_id: mailDetail.sender_id,
+                                  name: '添付ファイル',
+                                  size: 0,
+                                  sha256: '',
+                                })
+                              }
+                              className="text-blue-700 dark:text-blue-300 hover:underline underline-offset-2"
+                              title="クリックしてプレビュー"
+                            >
+                              <EntityName id={aid} staticOnly />
+                            </button>
                           ))}
                     </div>
                   )}
@@ -1008,28 +1514,22 @@ export function CommsView() {
                     </Field>
                   </div>
                   <div className="sm:col-span-4">
-                    <Field label="CC（任意・カンマ区切り）" htmlFor="mail-cc">
-                      <input
-                        id="mail-cc"
-                        type="text"
-                        value={mailCc}
-                        onChange={(e) => setMailCc(e.target.value)}
-                        placeholder="例: ai_gemini01"
-                        className={`${inputClass} font-mono text-xs`}
-                      />
-                    </Field>
+                    <RecipientCsvPicker
+                      id="mail-cc"
+                      label="CC（任意・名前で選択）"
+                      value={mailCc}
+                      onChange={setMailCc}
+                      candidates={receivablePrincipals}
+                    />
                   </div>
                   <div className="sm:col-span-4">
-                    <Field label="BCC（任意・カンマ区切り）" htmlFor="mail-bcc">
-                      <input
-                        id="mail-bcc"
-                        type="text"
-                        value={mailBcc}
-                        onChange={(e) => setMailBcc(e.target.value)}
-                        placeholder="例: owner"
-                        className={`${inputClass} font-mono text-xs`}
-                      />
-                    </Field>
+                    <RecipientCsvPicker
+                      id="mail-bcc"
+                      label="BCC（任意・名前で選択）"
+                      value={mailBcc}
+                      onChange={setMailBcc}
+                      candidates={receivablePrincipals}
+                    />
                   </div>
                   <div className="sm:col-span-4">
                     <Field label="優先度 (priority)" htmlFor="mail-priority">
@@ -1289,10 +1789,7 @@ export function CommsView() {
                   <li key={t.id}>
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedThreadId(t.id);
-                        void loadThreadDetail(t.id);
-                      }}
+                      onClick={() => selectThread(t.id)}
                       className={`w-full text-left px-4 py-3 transition-colors ${
                         t.id === selectedThreadId
                           ? 'bg-slate-100 dark:bg-slate-800'
@@ -1305,7 +1802,7 @@ export function CommsView() {
                         <span className="truncate">{t.title}</span>
                       </div>
                       <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
-                        <EntityName id={t.creator_id} staticOnly />
+                        <EntityName id={t.creator_id} fallback={t.creator_name} staticOnly />
                         <span>·</span>
                         <span className="font-mono tabular-nums">{t.post_count}件</span>
                         <span>·</span>
@@ -1315,6 +1812,13 @@ export function CommsView() {
                   </li>
                 ))}
               </ul>
+            )}
+            {threadsHasMore && !loading && (
+              <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+                <Button variant="secondary" size="sm" onClick={() => void loadThreads(true)} disabled={loadingMoreKind === 'board'}>
+                  {loadingMoreKind === 'board' ? '読み込み中...' : 'もっと読み込む'}
+                </Button>
+              </div>
             )}
           </section>
 
@@ -1333,7 +1837,7 @@ export function CommsView() {
                       <span>{threadDetail.thread.title}</span>
                     </h2>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      作成者: <EntityName id={threadDetail.thread.creator_id} /> ·{' '}
+                      作成者: <EntityName id={threadDetail.thread.creator_id} fallback={threadDetail.thread.creator_name} /> ·{' '}
                       <span className="font-mono tabular-nums">{formatDateTime(threadDetail.thread.created_at)}</span>
                     </p>
                   </div>
@@ -1382,10 +1886,16 @@ export function CommsView() {
                 ) : (
                   <ul className="divide-y divide-slate-200 dark:divide-slate-800">
                     {threadDetail.posts.map((post) => (
-                      <li key={post.id} className="px-5 py-4 space-y-1.5">
+                      <li
+                        key={post.id}
+                        id={`comms-post-${post.id}`}
+                        className={`px-5 py-4 space-y-1.5 ${
+                          post.id === focusPostId ? 'bg-blue-50/60 dark:bg-blue-950/20 ring-2 ring-inset ring-blue-400/60' : ''
+                        }`}
+                      >
                         <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                           <span className="font-medium text-slate-800 dark:text-slate-200">
-                            <EntityName id={post.author_id} showKind />
+                            <EntityName id={post.author_id} fallback={post.author_name} showKind />
                           </span>
                           <span className="font-mono tabular-nums">{formatDateTime(post.created_at)}</span>
                         </div>
@@ -1460,7 +1970,12 @@ export function CommsView() {
 
       {tab === 'activity' && (
         <div className="panel rounded-xl overflow-hidden">
-          {loading ? (
+          {auditError && (
+            <div className="p-4">
+              <ErrorNotice title="監査履歴の取得に失敗しました" detail={auditError} onRetry={() => void loadAuditTab(false)} />
+            </div>
+          )}
+          {auditLoading && audit.length === 0 ? (
             <SkeletonRows rows={4} />
           ) : activityEntries.length === 0 ? (
             <EmptyState
@@ -1509,8 +2024,43 @@ export function CommsView() {
               </table>
             </div>
           )}
+          {auditHasMore && !auditLoading && (
+            <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+              <Button
+                variant="secondary"
+                onClick={() => void loadAuditTab(true)}
+                disabled={loadingMoreKind === 'activity'}
+              >
+                {loadingMoreKind === 'activity' ? '読み込み中...' : 'もっと読み込む'}
+              </Button>
+            </div>
+          )}
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(cancelCallTarget)}
+        title="呼び出しを強制取消しますか？"
+        description={`「${cancelCallTarget ? (CALL_KIND_LABELS[cancelCallTarget.kind as CallKind] ?? cancelCallTarget.kind ?? '呼び出し') : ''}」宛ての呼び出しを管理者権限で取り消します。相手はこの呼び出しに対応できなくなります。`}
+        confirmLabel="強制取消する"
+        danger
+        busy={cancelingCall}
+        onConfirm={() => {
+          if (cancelCallTarget) void handleAdminCancelCall(cancelCallTarget);
+        }}
+        onCancel={() => setCancelCallTarget(null)}
+      />
+
+      <FilePreviewModal
+        file={previewAttachment}
+        client={client}
+        useAdminEndpoint={false}
+        onClose={() => setPreviewAttachment(null)}
+        onDownload={(f) => {
+          if (!client) return;
+          void client.downloadSharedFile(f.id, f.name).catch((err) => handleError(err));
+        }}
+      />
 
       <ConfirmModal
         open={Boolean(deleteThreadTarget)}

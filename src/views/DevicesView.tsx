@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -20,13 +20,17 @@ import {
   clientPixelToWindowPixel,
   formatBytes,
   formatDateTime,
+  formatInputActionSummary,
+  formatRelativeTime,
   isScreenTarget,
+  isUnsupportedApiError,
   isValidWindowsPath,
   normalizeSha256IfMatch,
   parentWindowsPath,
   parseCapabilitiesInput,
   validateWindowTextInput,
 } from '../lib/rules';
+import { getRouteParam, withRouteParams } from '../lib/route';
 import {
   ALL_PERMISSIONS,
   DEVICE_DISPLAY_OPTIONS,
@@ -48,7 +52,9 @@ import {
   type WindowInfo,
   type WindowInputMode,
 } from '../types/mcphub';
+import { ActionDetailBlock } from '../components/ActionDetailBlock';
 import { EntityName } from '../components/EntityName';
+import { RefLink } from '../components/RefLink';
 import {
   Button,
   EmptyState,
@@ -90,6 +96,7 @@ export function DevicesView() {
     allPrincipals,
     refreshDirectory,
     grantOwnerPermissions,
+    subscribeEvents,
     pushToast,
     handleError,
   } = useHub();
@@ -160,6 +167,7 @@ export function DevicesView() {
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [jobOutputText, setJobOutputText] = useState('');
   const [runningJob, setRunningJob] = useState(false);
+  const [lastJobCommand, setLastJobCommand] = useState<{ command: string; cwd?: string; elevated: boolean; summary?: string } | null>(null);
 
   // Device files & direct transfers (Windows paths required by v0.1.5 devicePath)
   const [dirPath, setDirPath] = useState('C:/');
@@ -178,6 +186,29 @@ export function DevicesView() {
   const [adminSigns, setAdminSigns] = useState<AdminSignItem[]>([]);
   const [transfers, setTransfers] = useState<DeviceTransferItem[]>([]);
   const [loadingAdminTab, setLoadingAdminTab] = useState(false);
+
+  // ---- Live screen monitoring (OFF by default) ----
+  type LiveIntervalMs = 0 | 1000 | 500 | 250;
+  const [liveIntervalMs, setLiveIntervalMs] = useState<LiveIntervalMs>(0);
+  const [livePaused, setLivePaused] = useState(false);
+  const [liveFrame, setLiveFrame] = useState<{ url: string; capture: ScreenshotResult } | null>(null);
+  const liveFrameRef = useRef<{ url: string; capture: ScreenshotResult } | null>(null);
+  const liveSessionRef = useRef(0);
+  const liveFrameTimesRef = useRef<number[]>([]);
+  const [liveFps, setLiveFps] = useState(0);
+  const [liveLatencyMs, setLiveLatencyMs] = useState(0);
+  const [liveLastUpdated, setLiveLastUpdated] = useState<number | null>(null);
+  const [liveErrorCount, setLiveErrorCount] = useState(0);
+  const liveConsecutiveErrorsRef = useRef(0);
+
+  // ---- Lazy loaded shared files (only when the file-pull picker opens) ----
+  const [sharedFilesLoaded, setSharedFilesLoaded] = useState(false);
+  const [sharedFilesLoading, setSharedFilesLoading] = useState(false);
+
+  // ---- Deep-linked admin job (?job=<id>) ----
+  const [linkedJob, setLinkedJob] = useState<AdminJobItem | null>(null);
+  const [linkedJobLoading, setLinkedJobLoading] = useState(false);
+  const [linkedJobError, setLinkedJobError] = useState<string | null>(null);
 
   const loadAdminOverview = async (devId = selectedId) => {
     if (!client) return;
@@ -225,32 +256,44 @@ export function DevicesView() {
     }
   };
 
-  const loadDevices = async () => {
+  const loadDevices = async (_opts?: { silent?: boolean }) => {
     if (!client) return;
-    setLoading(true);
+    // stale-while-revalidate: keep the current PC list rendered while refreshing.
+    if (devices.length === 0) setLoading(true);
     setError(null);
     try {
-      const [list, sf, briefing] = await Promise.all([
-        client.listDevices(),
-        client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 })),
-        client.getBriefing().catch(() => null),
-      ]);
+      const list = await client.listDevices();
       setDevices(list);
-      setSharedFiles(sf.items);
-      if (briefing) {
+      // v0.2.1 /api/v1/devices already carries os/display/capabilities/sign;
+      // only fall back to GET /api/v1/briefing on older Hubs that lack them.
+      const hasInlineCaps = list.some((d) => Array.isArray(d.capabilities) || typeof d.os === 'string');
+      if (hasInlineCaps) {
         const nextCaps: Record<string, DeviceCapabilities> = {};
-        for (const bd of briefing.devices) {
-          nextCaps[bd.id] = { os: bd.os, display: bd.display, capabilities: bd.capabilities };
+        for (const d of list) {
+          if (Array.isArray(d.capabilities) || typeof d.os === 'string') {
+            nextCaps[d.id] = { os: d.os ?? '', display: d.display ?? '', capabilities: d.capabilities ?? [] };
+          }
         }
-        setCapabilitiesByDevice(nextCaps);
+        setCapabilitiesByDevice((prev) => ({ ...prev, ...nextCaps }));
+      } else {
+        const briefing = await client.getBriefing().catch(() => null);
+        if (briefing) {
+          const nextCaps: Record<string, DeviceCapabilities> = {};
+          for (const bd of briefing.devices) {
+            nextCaps[bd.id] = { os: bd.os, display: bd.display, capabilities: bd.capabilities };
+          }
+          setCapabilitiesByDevice(nextCaps);
+        }
       }
-      await refreshDirectory();
+      void refreshDirectory();
       if (list.length > 0) {
-        const requestedDevice = new URLSearchParams(route.search).get('device');
+        const requestedDevice = getRouteParam(route.search, 'device');
+        const requestedWindow = getRouteParam(route.search, 'window');
         setSelectedId((prev) => {
           if (requestedDevice && list.some((d) => d.id === requestedDevice)) return requestedDevice;
           return list.some((d) => d.id === prev) ? prev : list[0].id;
         });
+        if (requestedWindow) setSelectedWindowId(requestedWindow);
       } else {
         setSelectedId('');
       }
@@ -263,14 +306,75 @@ export function DevicesView() {
 
   useEffect(() => {
     void loadDevices();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
+  // Deep link: ?device=<id>&window=<wid>
   useEffect(() => {
-    const requestedDevice = new URLSearchParams(route.search).get('device');
+    const requestedDevice = getRouteParam(route.search, 'device');
+    const requestedWindow = getRouteParam(route.search, 'window');
     if (requestedDevice && devices.some((d) => d.id === requestedDevice)) {
       setSelectedId(requestedDevice);
     }
+    if (requestedWindow) setSelectedWindowId(requestedWindow);
   }, [route.search, devices]);
+
+  // Keep device / window selection in the URL (deep-linkable)
+  useEffect(() => {
+    if (!selectedId) return;
+    const currentWindow = getRouteParam(route.search, 'window');
+    if (selectedWindowId && currentWindow !== selectedWindowId) {
+      navigate(withRouteParams('/devices', route.search, { device: selectedId, window: selectedWindowId }), { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId, selectedWindowId]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    if (getRouteParam(route.search, 'device') !== selectedId) {
+      navigate(withRouteParams('/devices', route.search, { device: selectedId }), { replace: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  // Deep link: ?job=<id> -> load single admin job (v0.2.1) or find in list (v0.2.0)
+  const jobParam = getRouteParam(route.search, 'job');
+  useEffect(() => {
+    if (!jobParam || !client) {
+      setLinkedJob(null);
+      setLinkedJobError(null);
+      return;
+    }
+    let cancelled = false;
+    setLinkedJobLoading(true);
+    setLinkedJobError(null);
+    void (async () => {
+      try {
+        const job = await client.getAdminJob(jobParam);
+        if (!cancelled) setLinkedJob(job);
+      } catch (err) {
+        if (cancelled) return;
+        if (isUnsupportedApiError(err)) {
+          try {
+            const jobs = await client.listAdminJobs({ limit: 200 });
+            if (cancelled) return;
+            const hit = jobs.find((j) => j.id === jobParam) ?? null;
+            setLinkedJob(hit);
+            if (!hit) setLinkedJobError('指定されたジョブが見つかりませんでした。');
+          } catch (e2) {
+            if (!cancelled) setLinkedJobError(e2 instanceof Error ? e2.message : 'ジョブの取得に失敗しました。');
+          }
+        } else {
+          setLinkedJobError(err instanceof Error ? err.message : 'ジョブの取得に失敗しました。');
+        }
+      } finally {
+        if (!cancelled) setLinkedJobLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [jobParam, client]);
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
   const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
@@ -326,6 +430,16 @@ export function DevicesView() {
     setElements([]);
     setBatchActions([]);
     setClipboardText('');
+    const inlineSign = selectedDevice?.sign;
+    if (inlineSign) {
+      // v0.2.1 /api/v1/devices already includes sign — avoid the extra getSign round-trip.
+      setCurrentSign(inlineSign);
+      setSignState(inlineSign.state);
+      setSignReason(inlineSign.reason ?? '');
+      return () => {
+        cancelled = true;
+      };
+    }
     void client
       .getSign(selectedId)
       .then((sign) => {
@@ -344,7 +458,8 @@ export function DevicesView() {
     return () => {
       cancelled = true;
     };
-  }, [client, selectedId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, selectedId, selectedDevice?.sign?.state, selectedDevice?.sign?.reason]);
 
   const handleGrantDevices = async (perms: readonly (typeof ALL_PERMISSIONS)[number][]) => {
     setGranting(true);
@@ -415,6 +530,250 @@ export function DevicesView() {
       setBusyScreen(false);
     }
   };
+
+  // ---- Lazy shared files (file-pull picker) ----
+  const ensureSharedFiles = async () => {
+    if (!client || sharedFilesLoaded || sharedFilesLoading) return;
+    setSharedFilesLoading(true);
+    try {
+      const sf = await client.listSharedFiles(0).catch(() => ({ items: [] as SharedFileItem[], next_after: 0 }));
+      setSharedFiles(sf.items);
+      setSharedFilesLoaded(true);
+    } finally {
+      setSharedFilesLoading(false);
+    }
+  };
+
+  // ---- Auto-poll running jobs (1.5s -> 3s, paused when tab hidden, stops when complete) ----
+  const activeJobRef = useRef<JobStatus | null>(null);
+  activeJobRef.current = activeJob;
+  useEffect(() => {
+    if (!client || !activeJob) return;
+    if (!['awaiting_approval', 'queued', 'running'].includes(activeJob.state)) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    let delay = 1500;
+    const schedule = (ms: number) => {
+      if (!cancelled) timer = window.setTimeout(tick, ms);
+    };
+    const tick = async () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'hidden') {
+        // auto-pause while tab is hidden
+        schedule(1000);
+        return;
+      }
+      const cur = activeJobRef.current;
+      if (!cur) return;
+      try {
+        const res = await client.getJob(cur.job_id, cur.next_after);
+        if (cancelled) return;
+        const appended = (res.output ?? []).map((o) => base64ToText(o.data)).join('');
+        if (appended) setJobOutputText((prev) => prev + appended);
+        setActiveJob(res);
+        activeJobRef.current = res;
+        if (['awaiting_approval', 'queued', 'running'].includes(res.state)) {
+          delay = Math.min(3000, delay + 250);
+          schedule(delay);
+        }
+      } catch {
+        schedule(Math.min(4000, delay + 500));
+      }
+    };
+    schedule(1500);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, activeJob?.job_id, activeJob?.state]);
+
+  // SSE `job` events trigger an immediate refresh of the active job
+  useEffect(() => {
+    return subscribeEvents((ev) => {
+      if (ev.event !== 'job') return;
+      const cur = activeJobRef.current;
+      if (!cur || !client) return;
+      const data = ev.data as { job_id?: string; id?: string } | null;
+      const id = data?.job_id || data?.id;
+      if (id && id !== cur.job_id) return;
+      if (!['awaiting_approval', 'queued', 'running'].includes(cur.state)) return;
+      void client
+        .getJob(cur.job_id, cur.next_after)
+        .then((res) => {
+          const appended = (res.output ?? []).map((o) => base64ToText(o.data)).join('');
+          if (appended) setJobOutputText((prev) => prev + appended);
+          setActiveJob(res);
+        })
+        .catch(() => undefined);
+    });
+  }, [subscribeEvents, client]);
+
+  // ---- Live screen monitoring (double-buffered, single-flight, auto-pause when hidden) ----
+  useEffect(() => {
+    if (!client || !selectedId || !selectedWindowId || liveIntervalMs === 0) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    let inFlight = false;
+    let backoffMs = 0;
+    const token = ++liveSessionRef.current;
+    const schedule = (ms: number) => {
+      if (!cancelled) timer = window.setTimeout(() => void tick(), ms);
+    };
+
+    const commitFrame = async (res: ScreenshotResult, elapsedMs: number) => {
+      // Build a Blob URL from the frame so the swap is a pure src change.
+      let blobUrl: string | null = null;
+      try {
+        if (res.image_base64) {
+          const binary = atob(res.image_base64);
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          blobUrl = URL.createObjectURL(new Blob([bytes], { type: res.mime_type || 'image/png' }));
+        } else if (res.image_url.startsWith('data:')) {
+          const blob = await (await fetch(res.image_url)).blob();
+          blobUrl = URL.createObjectURL(blob);
+        }
+      } catch {
+        blobUrl = null;
+      }
+      const url = blobUrl ?? res.image_url;
+      if (!url) return;
+      // Decode offscreen BEFORE swapping so there is zero blank flash / flicker.
+      await new Promise<void>((resolve) => {
+        const off = new Image();
+        off.onload = () => resolve();
+        off.onerror = () => resolve();
+        off.src = url;
+        if (typeof off.decode === 'function') {
+          off.decode().then(() => resolve()).catch(() => resolve());
+        }
+      });
+      if (cancelled || liveSessionRef.current !== token) {
+        if (blobUrl) {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      const prevUrl = liveFrameRef.current?.url;
+      const next = { url, capture: res };
+      liveFrameRef.current = next;
+      setLiveFrame(next);
+      setCapture(res);
+      // Revoke the previous Blob URL only after the new frame has been committed.
+      if (prevUrl && prevUrl.startsWith('blob:') && prevUrl !== url) {
+        window.setTimeout(() => {
+          try {
+            URL.revokeObjectURL(prevUrl);
+          } catch {
+            // ignore
+          }
+        }, 1500);
+      }
+      // Telemetry (measured FPS over the last 2 seconds)
+      const now = performance.now();
+      liveFrameTimesRef.current = [...liveFrameTimesRef.current.filter((t) => now - t <= 2000), now];
+      const times = liveFrameTimesRef.current;
+      setLiveFps(times.length >= 2 ? Math.round(((times.length - 1) / ((times[times.length - 1] - times[0]) / 1000)) * 10) / 10 : 0);
+      setLiveLatencyMs(Math.round(elapsedMs));
+      setLiveLastUpdated(Date.now());
+    };
+
+    const tick = async () => {
+      if (cancelled || token !== liveSessionRef.current) return;
+      if (document.visibilityState === 'hidden') {
+        // Auto-pause while the tab is hidden; keep the loop alive and resume when visible.
+        setLivePaused(true);
+        schedule(500);
+        return;
+      }
+      setLivePaused(false);
+      if (inFlight) {
+        schedule(30);
+        return;
+      }
+      const cur = selectedWindowId;
+      if (!cur) return;
+      inFlight = true;
+      const started = performance.now();
+      try {
+        // Single-flight: wait for the current frame before scheduling the next tick.
+        const res = await client.takeScreenshot(selectedId, cur, { live: true });
+        if (cancelled || token !== liveSessionRef.current) return;
+        const fetchElapsed = performance.now() - started;
+        await commitFrame(res, fetchElapsed);
+        if (cancelled || token !== liveSessionRef.current) return;
+        liveConsecutiveErrorsRef.current = 0;
+        backoffMs = 0;
+        // Wait until the current frame (fetch + decode + swap) is done before scheduling the next tick.
+        const remaining = Math.max(0, liveIntervalMs - (performance.now() - started));
+        schedule(remaining);
+      } catch (err) {
+        if (cancelled || token !== liveSessionRef.current) return;
+        liveConsecutiveErrorsRef.current += 1;
+        setLiveErrorCount((c) => c + 1);
+        // Back off gracefully on 429 / transient errors without killing the live session.
+        const payload = (err as { payload?: { status?: number; code?: string } } | null)?.payload;
+        const rateLimited = payload?.status === 429 || payload?.code === 'rate_limited';
+        if (rateLimited) {
+          backoffMs = Math.min(5000, Math.max(backoffMs * 2, liveIntervalMs * 2 || 500));
+        } else {
+          backoffMs = Math.min(3000, Math.max(300, liveIntervalMs));
+        }
+        schedule(backoffMs);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    setLivePaused(document.visibilityState === 'hidden');
+    setLiveErrorCount(0);
+    liveConsecutiveErrorsRef.current = 0;
+    liveFrameTimesRef.current = [];
+    schedule(0);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [client, selectedId, selectedWindowId, liveIntervalMs]);
+
+  // Stop / leave live mode -> release the last Blob URL and reset telemetry.
+  useEffect(() => {
+    if (liveIntervalMs !== 0) return;
+    liveSessionRef.current += 1;
+    const last = liveFrameRef.current?.url;
+    if (last && last.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(last);
+      } catch {
+        // ignore
+      }
+    }
+    liveFrameRef.current = null;
+    setLiveFrame(null);
+    setLivePaused(false);
+    setLiveFps(0);
+    setLiveLatencyMs(0);
+    setLiveLastUpdated(null);
+  }, [liveIntervalMs]);
+
+  useEffect(() => {
+    return () => {
+      liveSessionRef.current += 1;
+      const last = liveFrameRef.current?.url;
+      if (last && last.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(last);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
 
   const handleImageClick = async (e: React.MouseEvent<HTMLImageElement>) => {
     if (!client || !selectedId || !selectedWindowId || !capture) return;
@@ -823,6 +1182,12 @@ export function DevicesView() {
         elevated,
         summary: commandSummary.trim() || undefined,
       });
+      setLastJobCommand({
+        command: command.trim(),
+        cwd: cwd.trim() || undefined,
+        elevated,
+        summary: commandSummary.trim() || undefined,
+      });
       setActiveJob(job);
       const text = (job.output ?? []).map((o) => base64ToText(o.data)).join('');
       setJobOutputText(text);
@@ -930,7 +1295,10 @@ export function DevicesView() {
       const job = await client.filePush(selectedId, pushPath.trim(), pushName.trim() || undefined);
       pushToast({ tone: 'success', title: `file_push ジョブを作成しました (${job.state})`, detail: job.job_id });
       const sf = await client.listSharedFiles(0).catch(() => null);
-      if (sf) setSharedFiles(sf.items);
+      if (sf) {
+        setSharedFiles(sf.items);
+        setSharedFilesLoaded(true);
+      }
     } catch (err) {
       handleError(err);
     }
@@ -1167,6 +1535,65 @@ export function DevicesView() {
             ]}
           />
 
+          {jobParam && (
+            <section className="panel rounded-xl p-4 border-blue-200 dark:border-blue-900/60 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">リンクされたジョブ</h2>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => navigate(withRouteParams('/devices', route.search, { job: undefined }), { replace: true })}
+                >
+                  閉じる
+                </Button>
+              </div>
+              {linkedJobLoading ? (
+                <p className="text-xs text-slate-500 dark:text-slate-400">ジョブを読み込み中...</p>
+              ) : linkedJobError ? (
+                <ErrorNotice title="ジョブを取得できませんでした" detail={linkedJobError} />
+              ) : linkedJob ? (
+                <div className="space-y-2 text-xs">
+                  <p className="text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <StatusText
+                      tone={linkedJob.state === 'succeeded' ? 'ok' : linkedJob.state === 'failed' || linkedJob.state === 'cancelled' ? 'error' : 'warn'}
+                    >
+                      {linkedJob.state}
+                    </StatusText>
+                    <span>
+                      PC: <RefLink type="device" id={linkedJob.device_id} label={linkedJob.device_name} showTypeBadge={false} showCopy={false} />
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      依頼元: <EntityName id={linkedJob.requester_id} fallback={linkedJob.requester_name} />
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono">{linkedJob.kind}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">{formatDateTime(linkedJob.updated_at)}</span>
+                  </p>
+                  <ActionDetailBlock
+                    command={linkedJob.command}
+                    payloadSummary={linkedJob.payload_summary}
+                    actionDetail={linkedJob.action_detail}
+                    cwd={linkedJob.cwd}
+                    shell={linkedJob.shell}
+                    timeoutSec={linkedJob.timeout_sec}
+                    elevated={linkedJob.elevated}
+                  />
+                  {linkedJob.device_id && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => navigate(withRouteParams('/devices', route.search, { device: linkedJob.device_id, window: undefined }), { replace: true })}
+                    >
+                      この PC を操作対象にする
+                    </Button>
+                  )}
+                </div>
+              ) : null}
+            </section>
+          )}
+
           {tab === 'screen' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               <section className="lg:col-span-4 space-y-4">
@@ -1297,6 +1724,69 @@ export function DevicesView() {
                   </div>
                 </div>
 
+                {/* Live screen monitoring (API polling, OFF by default) */}
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">ライブ画面監視</span>
+                    <select
+                      aria-label="ライブ画面監視の間隔"
+                      value={liveIntervalMs}
+                      onChange={(e) => {
+                        const next = Number(e.target.value) as 0 | 1000 | 500 | 250;
+                        setLiveIntervalMs(next);
+                        if (next > 0) {
+                          setLiveErrorCount(0);
+                          setLiveLastUpdated(null);
+                        }
+                      }}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
+                    >
+                      <option value={0}>OFF</option>
+                      <option value={1000}>1秒（1 fps）</option>
+                      <option value={500}>0.5秒（2 fps）</option>
+                      <option value={250}>0.25秒（4 fps）</option>
+                    </select>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
+                        liveIntervalMs === 0
+                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          : livePaused
+                            ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
+                            : 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
+                      }`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          liveIntervalMs === 0 ? 'bg-slate-400' : livePaused ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      {liveIntervalMs === 0 ? '停止' : livePaused ? '一時停止' : '監視中'}
+                    </span>
+                    {liveIntervalMs > 0 && (
+                      <>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">実測 {liveFps.toFixed(1)} fps</span>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">遅延 {liveLatencyMs} ms</span>
+                        <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          最終更新 {liveLastUpdated ? formatRelativeTime(new Date(liveLastUpdated).toISOString()) : '—'}
+                        </span>
+                        <span className={`text-[11px] font-mono tabular-nums ${liveErrorCount > 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-600 dark:text-slate-300'}`}>
+                          エラー {liveErrorCount} 件
+                        </span>
+                        <Button size="sm" variant="danger" className="ml-auto" onClick={() => setLiveIntervalMs(0)}>
+                          <Square className="w-3 h-3" />
+                          停止
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                  {liveIntervalMs > 0 && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      次のフレームを裏で読み込み・デコードしてから差し替えるため、ちらつきません。タブを隠すと自動で一時停止し、429 や通信エラーはバックオフして自動再開します。
+                    </p>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
                   <span className="font-medium">移動:</span>
                   <input
@@ -1350,28 +1840,35 @@ export function DevicesView() {
                   </p>
                 )}
 
-                {capture ? (
+                {capture || liveFrame ? (
                   <div className="space-y-2">
                     <div className="overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950">
                       <img
-                        src={capture.image_url}
-                        alt={`撮影対象 ${capture.window_id} のスクリーンショット`}
+                        src={liveFrame?.url || capture?.image_url || ''}
+                        alt={`撮影対象 ${(liveFrame?.capture ?? capture)?.window_id ?? selectedWindowId} のスクリーンショット`}
                         onClick={(e) => void handleImageClick(e)}
                         className={`w-full h-auto block ${
-                          isScreenTarget(capture.window_id) ? 'cursor-default' : 'cursor-crosshair'
+                          isScreenTarget((liveFrame?.capture ?? capture)?.window_id ?? selectedWindowId) ? 'cursor-default' : 'cursor-crosshair'
                         }`}
                         referrerPolicy="no-referrer"
                       />
                     </div>
-                    <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      target: {capture.window_id} · capture_id: {capture.capture_id} · {capture.width}×{capture.height} px
-                      {capture.dpi ? ` · ${capture.dpi} DPI` : ''}
-                      {lastClickCoord ? ` · 直前クリック (${lastClickCoord.x}, ${lastClickCoord.y})` : ''}
-                    </p>
+                    {capture && (
+                      <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 break-words">
+                        target: {capture.window_id} · capture_id: {capture.capture_id} · {capture.width}×{capture.height} px
+                        {capture.dpi ? ` · ${capture.dpi} DPI` : ''}
+                        {liveIntervalMs > 0 ? ` · ライブ ${liveFps.toFixed(1)} fps` : ''}
+                        {lastClickCoord ? ` · 直前クリック (${lastClickCoord.x}, ${lastClickCoord.y})` : ''}
+                      </p>
+                    )}
+                  </div>
+                ) : liveIntervalMs > 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-sm text-slate-500 dark:text-slate-400">
+                    ライブ監視を開始しています…（最初のフレームを待機中）
                   </div>
                 ) : (
                   <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-sm text-slate-500 dark:text-slate-400">
-                    左の「画面全体」または「ウィンドウ一覧」から対象を選び、「原寸撮影」を実行してください。
+                    左の「画面全体」または「ウィンドウ一覧」から対象を選び、「原寸撮影」を実行してください。ライブ監視を選ぶと自動更新できます。
                   </div>
                 )}
 
@@ -1797,6 +2294,14 @@ export function DevicesView() {
                       </Button>
                     </div>
                   </div>
+                  {lastJobCommand && (
+                    <ActionDetailBlock
+                      command={lastJobCommand.command}
+                      cwd={lastJobCommand.cwd}
+                      elevated={lastJobCommand.elevated}
+                      payloadSummary={lastJobCommand.summary}
+                    />
+                  )}
                   <pre className="rounded-lg bg-slate-950 text-slate-100 p-4 text-xs font-mono overflow-x-auto whitespace-pre-wrap min-h-[140px]">
                     {jobOutputText || '（出力待機中）'}
                   </pre>
@@ -1924,19 +2429,25 @@ export function DevicesView() {
                 <section className="panel rounded-xl p-5 space-y-3">
                   <h2 className="text-sm font-semibold">共有ファイル → PC 直接保存（file_pull）</h2>
                   <Field label="共有ファイル" htmlFor="pull-file">
-                    <select
-                      id="pull-file"
-                      value={pullFileId}
-                      onChange={(e) => setPullFileId(e.target.value)}
-                      className={inputClass}
-                    >
-                      <option value="">選択してください...</option>
-                      {sharedFiles.map((f) => (
-                        <option key={f.id} value={f.id}>
-                          {f.name} ({formatBytes(f.size)})
-                        </option>
-                      ))}
-                    </select>
+                    {!sharedFilesLoaded ? (
+                      <Button variant="secondary" onClick={() => void ensureSharedFiles()} disabled={sharedFilesLoading}>
+                        {sharedFilesLoading ? '共有ファイルを読み込み中...' : '共有ファイル一覧を読み込む'}
+                      </Button>
+                    ) : (
+                      <select
+                        id="pull-file"
+                        value={pullFileId}
+                        onChange={(e) => setPullFileId(e.target.value)}
+                        className={inputClass}
+                      >
+                        <option value="">選択してください...</option>
+                        {sharedFiles.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name} ({formatBytes(f.size)})
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </Field>
                   <Field label="PC 上の保存先パス" htmlFor="pull-path">
                     <input
@@ -2045,9 +2556,10 @@ export function DevicesView() {
                     <table className="w-full text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
-                          <th className="px-5 py-2.5 font-medium">ジョブID / 種別</th>
+                          <th className="px-5 py-2.5 font-medium">ジョブ / 種別</th>
                           <th className="px-4 py-2.5 font-medium">PC</th>
                           <th className="px-4 py-2.5 font-medium">依頼元</th>
+                          <th className="px-4 py-2.5 font-medium">内容・コマンド</th>
                           <th className="px-4 py-2.5 font-medium">状態</th>
                           <th className="px-4 py-2.5 font-medium">更新日時</th>
                           <th className="px-5 py-2.5 font-medium text-right">操作</th>
@@ -2057,11 +2569,31 @@ export function DevicesView() {
                         {adminJobs.map((j) => (
                           <tr key={j.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                             <td className="px-5 py-2.5">
-                              <div className="font-mono text-slate-900 dark:text-slate-100">{j.id}</div>
+                              <RefLink
+                                type="job"
+                                id={j.id}
+                                label={j.summary || j.payload_summary || j.command || `${j.kind} ジョブ`}
+                                showTypeBadge={false}
+                                showCopy
+                              />
                               <div className="text-slate-500">{j.kind}</div>
                             </td>
-                            <td className="px-4 py-2.5"><EntityName id={j.device_id} /></td>
-                            <td className="px-4 py-2.5"><EntityName id={j.requester_id} /></td>
+                            <td className="px-4 py-2.5">
+                              <RefLink type="device" id={j.device_id} label={j.device_name} showTypeBadge={false} showCopy={false} />
+                            </td>
+                            <td className="px-4 py-2.5"><EntityName id={j.requester_id} fallback={j.requester_name} /></td>
+                            <td className="px-4 py-2.5 max-w-[280px]">
+                              <ActionDetailBlock
+                                command={j.command}
+                                payloadSummary={j.payload_summary}
+                                actionDetail={j.action_detail}
+                                cwd={j.cwd}
+                                shell={j.shell}
+                                timeoutSec={j.timeout_sec}
+                                elevated={j.elevated}
+                                className="p-2"
+                              />
+                            </td>
                             <td className="px-4 py-2.5">
                               <StatusText tone={j.state === 'succeeded' ? 'ok' : j.state === 'failed' || j.state === 'cancelled' ? 'error' : 'warn'}>
                                 {j.state}

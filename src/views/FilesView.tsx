@@ -3,7 +3,8 @@ import { Download, Eye, FilePlus2, RefreshCw, ShieldAlert, Trash2, Upload } from
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
 import { sha256Hex } from '../lib/crypto';
-import { formatBytes, formatDateTime, getMissingGlobalPermissions } from '../lib/rules';
+import { formatBytes, formatDateTime, getMissingGlobalPermissions, isUnsupportedApiError } from '../lib/rules';
+import { getRouteParam, withRouteParams } from '../lib/route';
 import type { AdminFileItem, PermissionName, SharedFileItem, UploadItem } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
@@ -25,6 +26,8 @@ const SHARED_FILE_WRITE_PERMS: readonly PermissionName[] = ['file.write'];
 export function FilesView() {
   const {
     client,
+    route,
+    navigate,
     ownerPrincipal,
     ownerGrants,
     ownerGrantsLoaded,
@@ -87,24 +90,23 @@ export function FilesView() {
     });
   }, [items, ownerFilter, ownerPrincipal, fileQuery]);
 
-  const load = async () => {
+  const loadedOnceRef = useRef(false);
+
+  const loadFiles = async () => {
     if (!client) return;
-    setLoading(true);
     setError(null);
     setForbidden(false);
     try {
       let usedFallback = false;
-      const [fileList, uploadList] = await Promise.all([
-        client.listAdminFiles(0).catch(async () => {
-          usedFallback = true;
-          const legacy = await client.listSharedFiles(0);
-          return legacy.items as AdminFileItem[];
-        }),
-        client.listAdminUploads().catch(() => [] as UploadItem[]),
-      ]);
+      const fileList = await client.listAdminFiles(0).catch(async (err) => {
+        // Fall back to /api/v1/files ONLY on genuine unsupported (404/405/501) errors.
+        if (!isUnsupportedApiError(err)) throw err;
+        usedFallback = true;
+        const legacy = await client.listSharedFiles(0);
+        return legacy.items as AdminFileItem[];
+      });
       setV016Fallback(usedFallback);
       setItems(fileList);
-      setUploads(uploadList);
       void refreshDirectory();
     } catch (err) {
       if (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')) {
@@ -113,6 +115,25 @@ export function FilesView() {
       } else {
         setError(err instanceof Error ? err.message : '共有ファイル一覧の取得に失敗しました。');
       }
+    }
+  };
+
+  const loadUploads = async () => {
+    if (!client) return;
+    const uploadList = await client.listAdminUploads().catch((err) => {
+      if (isUnsupportedApiError(err)) return [] as UploadItem[];
+      throw err;
+    });
+    setUploads(uploadList);
+  };
+
+  // stale-while-revalidate: keep previous lists rendered while refreshing.
+  const load = async () => {
+    if (!client) return;
+    if (!loadedOnceRef.current) setLoading(true);
+    try {
+      await Promise.all([loadFiles(), loadUploads().catch(() => undefined)]);
+      loadedOnceRef.current = true;
     } finally {
       setLoading(false);
     }
@@ -120,7 +141,47 @@ export function FilesView() {
 
   useEffect(() => {
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
+
+  // Deep link: /files?file=<id> auto-opens the preview modal.
+  const fileParam = getRouteParam(route.search, 'file');
+  useEffect(() => {
+    if (!fileParam || !client) return;
+    if (previewTarget?.id === fileParam) return;
+    if (!itemsLoadedRef.current) return;
+    const existing = items.find((i) => i.id === fileParam);
+    if (existing) {
+      setPreviewTarget(existing);
+      return;
+    }
+    // Not in the list page: try the single-item GET (v0.2.1), otherwise show preview by ID.
+    void client
+      .getAdminFile(fileParam)
+      .then((file) => setPreviewTarget(file))
+      .catch((err) => {
+        if (isUnsupportedApiError(err)) {
+          setPreviewTarget({ id: fileParam, owner_id: '', name: `ファイル ${fileParam.slice(0, 8)}…`, size: 0, sha256: '' });
+        }
+      });
+  }, [fileParam, client, items]);
+
+  const itemsLoadedRef = useRef(false);
+  itemsLoadedRef.current = loadedOnceRef.current;
+
+  const openPreview = (item: SharedFileItem) => {
+    setPreviewTarget(item);
+    if (getRouteParam(route.search, 'file') !== item.id) {
+      navigate(withRouteParams('/files', route.search, { file: item.id }), { replace: true });
+    }
+  };
+
+  const closePreview = () => {
+    setPreviewTarget(null);
+    if (getRouteParam(route.search, 'file')) {
+      navigate(withRouteParams('/files', route.search, { file: undefined }), { replace: true });
+    }
+  };
 
   const handleGrantFilePerms = async () => {
     setGranting(true);
@@ -146,7 +207,7 @@ export function FilesView() {
       setNewTextContent('');
       setShowTextCreate(false);
       pushToast({ tone: 'success', title: '共有テキストファイルを作成しました' });
-      await load();
+      await loadFiles();
     } catch (err) {
       handleError(err);
     } finally {
@@ -197,7 +258,7 @@ export function FilesView() {
       setUploadState({ name: file.name, done: totalParts, total: totalParts, phase: 'SHA-256 照合・確定中...' });
       await client.completeUpload(upload_id, sha256);
       pushToast({ tone: 'success', title: 'アップロードが完了しました', detail: file.name });
-      await load();
+      await Promise.all([loadFiles(), loadUploads().catch(() => undefined)]);
     } catch (err) {
       handleError(err, 'アップロードに失敗しました');
     } finally {
@@ -239,7 +300,7 @@ export function FilesView() {
         }
       }
       setDeleteTarget(null);
-      await load();
+      await loadFiles();
     } catch (err) {
       handleError(err);
     } finally {
@@ -254,7 +315,7 @@ export function FilesView() {
       await client.deleteAdminUpload(deleteUploadTarget.id);
       setDeleteUploadTarget(null);
       pushToast({ tone: 'info', title: '途中のアップロードを削除しました' });
-      await load();
+      await loadUploads();
     } catch (err) {
       handleError(err);
     } finally {
@@ -266,7 +327,7 @@ export function FilesView() {
     <div>
       <PageHeader
         title="共有ファイル"
-        description="管理者専用 API で全主体のファイルを直接プレビュー・取得・削除でき、テキスト新規作成・版履歴・途中アップロード掃除にも対応します。"
+        description="全主体の共有ファイルをプレビュー・取得・削除できます。テキストの新規作成・版履歴・途中アップロードの掃除にも対応しています。"
         actions={
           <>
             <input
@@ -463,7 +524,7 @@ export function FilesView() {
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => setPreviewTarget(item)}
+                            onClick={() => openPreview(item)}
                             className="font-medium text-left text-slate-900 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 hover:underline transition-colors"
                             title="クリックしてプレビュー・編集・版履歴"
                           >
@@ -500,7 +561,7 @@ export function FilesView() {
                       </td>
                       <td className="px-5 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">
-                          <Button size="sm" variant="secondary" onClick={() => setPreviewTarget(item)}>
+                          <Button size="sm" variant="secondary" onClick={() => openPreview(item)}>
                             <Eye className="w-3.5 h-3.5" />
                             見る
                           </Button>
@@ -605,11 +666,11 @@ export function FilesView() {
         file={previewTarget}
         client={client}
         useAdminEndpoint={!v016Fallback}
-        onClose={() => setPreviewTarget(null)}
+        onClose={closePreview}
         onDownload={(item) => void handleDownload(item)}
         onSaved={() => {
           pushToast({ tone: 'success', title: '新版として保存しました' });
-          void load();
+          void loadFiles();
         }}
       />
     </div>

@@ -1,33 +1,44 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, OctagonAlert, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import {
-  fetchAllLatestAudit,
   formatDateTime,
   formatRelativeTime,
   getMissingGlobalPermissions,
   isApprovalPending,
+  isAuditNoise,
+  isUnsupportedApiError,
 } from '../lib/rules';
 import {
   ALL_PERMISSIONS,
+  type AdminDashboard,
   type AdminOverview,
   type ApprovalItem,
   type AuditEntry,
   type CallItem,
   type DeviceInfo,
-  type MailItem,
   type PendingPairingItem,
   type StopEntry,
 } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
+import { RefLink } from '../components/RefLink';
 import { Button, EmptyState, ErrorNotice, PageHeader, SkeletonRows, StatusText } from '../components/ui';
+
+interface OverviewData {
+  approvals: ApprovalItem[];
+  stops: StopEntry[];
+  devices: DeviceInfo[];
+  callsActive: number;
+  pendingPairings: PendingPairingItem[];
+  recentAudit: AuditEntry[];
+  overview: AdminOverview | null;
+}
 
 export function OverviewView() {
   const {
     client,
     navigate,
     refreshBadges,
-    refreshDirectory,
     allPrincipals,
     ownerGrants,
     ownerGrantsLoaded,
@@ -36,57 +47,103 @@ export function OverviewView() {
     pushToast,
     handleError,
   } = useHub();
+  const [data, setData] = useState<OverviewData | null>(null);
+  const dataRef = useRef<OverviewData | null>(null);
+  dataRef.current = data;
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
-  const [stops, setStops] = useState<StopEntry[]>([]);
-  const [devices, setDevices] = useState<DeviceInfo[]>([]);
-  const [calls, setCalls] = useState<CallItem[]>([]);
-  const [mail, setMail] = useState<MailItem[]>([]);
-  const [audit, setAudit] = useState<AuditEntry[]>([]);
-  const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
-  const [pendingPairings, setPendingPairings] = useState<PendingPairingItem[]>([]);
   const [stoppingAll, setStoppingAll] = useState(false);
   const [grantingAll, setGrantingAll] = useState(false);
 
+  // stale-while-revalidate: keep previous data rendered while refreshing.
   const load = async () => {
     if (!client) return;
-    setLoading(true);
+    if (!dataRef.current) setLoading(true);
+    else setRefreshing(true);
     setError(null);
     try {
-      const [ap, st, dv, cl, ml, au, ov, pp] = await Promise.all([
-        client.listApprovals(),
-        client.listStops(),
-        client.listDevices().catch(() => [] as DeviceInfo[]),
-        client.listAdminCalls(0).catch(() => client.listCalls(0).catch(() => ({ items: [] as CallItem[], next_after: 0 }))),
-        client.listMail(0).catch(() => ({ items: [] as MailItem[], next_after: 0 })),
-        fetchAllLatestAudit((after) => client.listAudit({ order: 'asc', limit: 200, after })).catch(() => ({
-          items: [] as AuditEntry[],
-          nextAfter: 0,
-          pagesLoaded: 0,
-          hitCap: false,
-        })),
-        client.getAdminOverview().catch(() => null),
-        client.listPendingPairings().catch(() => [] as PendingPairingItem[]),
-      ]);
-      setApprovals(ap.filter((x) => isApprovalPending(x)));
-      setStops(st);
-      setDevices(dv);
-      setCalls(cl.items.filter((x) => x.state === 'pending' || x.state === 'claimed'));
-      setMail(ml.items.slice(0, 5));
-      setAudit(au.items.slice(0, 6));
-      setAdminOverview(ov);
-      setPendingPairings(pp);
-      await Promise.all([refreshBadges(), refreshDirectory()]);
+      let dash: AdminDashboard | null = null;
+      try {
+        dash = await client.getDashboard();
+      } catch (err) {
+        // Only fall back to v0.2.0 individual calls on genuine 404/unsupported errors.
+        if (!isUnsupportedApiError(err)) throw err;
+      }
+
+      if (dash) {
+        setData({
+          approvals: (dash.pending_approvals ?? []).filter((x) => isApprovalPending(x)),
+          stops: dash.active_stops ?? [],
+          devices: dash.devices ?? [],
+          callsActive: Number(dash.counts.calls_active ?? 0),
+          pendingPairings: dash.pending_pairings ?? [],
+          recentAudit: (dash.recent_audit ?? []).filter((r) => !isAuditNoise(r)).slice(0, 6),
+          overview: {
+            principals: Number(dash.counts.principals ?? 0),
+            calls_active: Number(dash.counts.calls_active ?? 0),
+            approvals_pending: Number(dash.counts.approvals_pending ?? 0),
+            jobs_active: Number(dash.counts.jobs_active ?? 0),
+            ai_tasks_running: Number(dash.counts.ai_tasks_running ?? 0),
+            files_latest: Number(dash.counts.files_latest ?? 0),
+            uploads_pending: Number(dash.counts.uploads_pending ?? 0),
+            mail_total: Number(dash.counts.mail_total ?? 0),
+            board_threads: Number(dash.counts.board_threads ?? 0),
+          },
+        });
+      } else {
+        // v0.2.0 fallback: 1-page recent audit only (no full history drain, no unused listMail call).
+        const callsPromise = client.listAdminCalls({ order: 'desc', limit: 50 }).catch((err) => {
+          if (isUnsupportedApiError(err)) return client.listCalls({ order: 'desc', limit: 50 });
+          throw err;
+        });
+        const [ap, st, dv, cl, au, ov, pp] = await Promise.all([
+          client.listApprovals(),
+          client.listStops(),
+          client.listDevices().catch((err) => {
+            if (isUnsupportedApiError(err)) return [] as DeviceInfo[];
+            throw err;
+          }),
+          callsPromise,
+          client
+            .listAudit({ order: 'desc', limit: 20 })
+            .catch((err) => {
+              if (isUnsupportedApiError(err)) return { items: [] as AuditEntry[] };
+              throw err;
+            }),
+          client.getAdminOverview().catch((err) => {
+            if (isUnsupportedApiError(err)) return null;
+            throw err;
+          }),
+          client.listPendingPairings().catch((err) => {
+            if (isUnsupportedApiError(err)) return [] as PendingPairingItem[];
+            throw err;
+          }),
+        ]);
+        const activeCalls: CallItem[] = (cl.items ?? []).filter((x) => x.state === 'pending' || x.state === 'claimed');
+        setData({
+          approvals: ap.filter((x) => isApprovalPending(x)),
+          stops: st,
+          devices: dv,
+          callsActive: ov ? ov.calls_active : activeCalls.length,
+          pendingPairings: pp,
+          recentAudit: (au.items ?? []).filter((r) => !isAuditNoise(r)).slice(0, 6),
+          overview: ov,
+        });
+      }
+      // Badges/directory are TTL-cached in HubContext; refreshBadges only fetches counts.
+      void refreshBadges();
     } catch (err) {
       setError(err instanceof Error ? err.message : '概要データの読み込みに失敗しました。');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
   useEffect(() => {
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client]);
 
   const missingOwnerPerms = useMemo(
@@ -99,9 +156,16 @@ export function OverviewView() {
     [allPrincipals],
   );
 
+  const devices = data?.devices ?? [];
   const hiddenDeviceCount = Math.max(0, registeredDevicePrincipals.length - devices.length);
   const hasExplicitOnlineStatus = devices.some((d) => typeof d.online === 'boolean');
   const onlineCount = devices.filter((d) => d.online === true).length;
+  const approvals = data?.approvals ?? [];
+  const stops = data?.stops ?? [];
+  const pendingPairings = data?.pendingPairings ?? [];
+  const audit = data?.recentAudit ?? [];
+  const adminOverview = data?.overview ?? null;
+  const initialLoading = loading && !data;
 
   const handleGrantAllOwner = async () => {
     setGrantingAll(true);
@@ -120,6 +184,7 @@ export function OverviewView() {
       await client.addStop({ scope: 'all', reason: '概要画面からの緊急停止' });
       pushToast({ tone: 'warning', title: '全体の緊急停止を有効化しました' });
       await load();
+      void refreshBadges();
     } catch (err) {
       handleError(err);
     } finally {
@@ -131,11 +196,11 @@ export function OverviewView() {
     <div>
       <PageHeader
         title="運用概要"
-        description="承認待ち・緊急停止・エージェントPC・呼び出し・監査ログの現在状態をまとめて確認します。"
+        description="承認待ち・緊急停止・エージェントPC・呼び出し・監査ログの現在状態をひと目で確認できます。各カードから対象画面へ直接移動できます。"
         actions={
           <>
-            <Button variant="secondary" onClick={() => void load()} disabled={loading}>
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            <Button variant="secondary" onClick={() => void load()} disabled={loading || refreshing}>
+              <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
               更新
             </Button>
             <Button variant="danger" onClick={() => void emergencyStopAll()} disabled={stoppingAll}>
@@ -155,7 +220,7 @@ export function OverviewView() {
                 オーナー（admin）に未付与の権限があります（{missingOwnerPerms.length}件）
               </p>
               <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300">
-                mcphub v0.1.5 ではオーナーにも /api/v1/* の初期権限がありません。PC の表示や共有ファイル操作には許可の付与が必要です。
+                オーナーにも PC 表示や共有ファイル操作の許可が必要です。
                 {hiddenDeviceCount > 0 ? ` 現在 ${hiddenDeviceCount} 台の登録済み PC が権限不足で非表示になっています。` : ''}
               </p>
               <p className="mt-1 text-[11px] font-mono text-amber-700 dark:text-amber-400 break-words">
@@ -181,7 +246,7 @@ export function OverviewView() {
         </div>
       )}
 
-      {/* Flat single-elevation KPI strip */}
+      {/* KPI strip — cards jump straight to the matching screen */}
       <section aria-label="主要指標" className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
         <button
           type="button"
@@ -190,9 +255,9 @@ export function OverviewView() {
         >
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">承認待ち</p>
           <p className={`mt-2 text-3xl font-semibold font-mono tabular-nums ${approvals.length > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-900 dark:text-slate-100'}`}>
-            {loading ? '—' : approvals.length}
+            {initialLoading ? '—' : approvals.length}
           </p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">要確認リクエスト</p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">確認が必要な依頼</p>
         </button>
 
         <button
@@ -202,7 +267,7 @@ export function OverviewView() {
         >
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">有効な緊急停止</p>
           <p className={`mt-2 text-3xl font-semibold font-mono tabular-nums ${stops.length > 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-slate-100'}`}>
-            {loading ? '—' : stops.length}
+            {initialLoading ? '—' : stops.length}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             {stops.length > 0 ? '停止ルール適用中' : '通常稼働'}
@@ -216,7 +281,7 @@ export function OverviewView() {
         >
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">エージェント PC</p>
           <p className="mt-2 text-3xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {loading ? '—' : devices.length}
+            {initialLoading ? '—' : devices.length}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             {hiddenDeviceCount > 0
@@ -229,15 +294,15 @@ export function OverviewView() {
 
         <button
           type="button"
-          onClick={() => navigate('/comms')}
+          onClick={() => navigate('/comms?tab=calls')}
           className="panel rounded-xl p-5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
         >
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">未完了の呼び出し</p>
           <p className="mt-2 text-3xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {loading ? '—' : (adminOverview?.calls_active ?? calls.length)}
+            {initialLoading ? '—' : (adminOverview?.calls_active ?? data?.callsActive ?? 0)}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {adminOverview ? `全メール ${adminOverview.mail_total} 件 · 掲示板 ${adminOverview.board_threads}` : `受信メール ${mail.length} 件`}
+            {adminOverview ? `全メール ${adminOverview.mail_total} 件 · 掲示板 ${adminOverview.board_threads} 件` : '対応待ちの呼び出し'}
           </p>
         </button>
       </section>
@@ -306,7 +371,7 @@ export function OverviewView() {
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
-          {loading ? (
+          {initialLoading ? (
             <SkeletonRows rows={3} />
           ) : approvals.length === 0 ? (
             <EmptyState
@@ -318,16 +383,32 @@ export function OverviewView() {
               {approvals.slice(0, 5).map((item) => (
                 <li key={item.id} className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100 break-words">
                       {item.summary}
                     </p>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      依頼元: <EntityName id={item.requester_id} /> ·{' '}
-                      <span className="font-mono">{item.permissions.join(', ')}</span> · 期限{' '}
-                      {formatRelativeTime(item.expires_at)}
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span>
+                        依頼元: <EntityName id={item.requester_id} fallback={item.requester_name} />
+                      </span>
+                      {item.device_id && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            PC: <EntityName id={item.device_id} fallback={item.device_name} />
+                          </span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">{item.permissions.join(', ')}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>期限 {formatRelativeTime(item.expires_at)}</span>
                     </p>
                   </div>
-                  <Button size="sm" variant="secondary" onClick={() => navigate('/approvals')}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => navigate(`/approvals?approval=${encodeURIComponent(item.id)}`)}
+                  >
                     確認
                   </Button>
                 </li>
@@ -349,7 +430,7 @@ export function OverviewView() {
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
-          {loading ? (
+          {initialLoading ? (
             <SkeletonRows rows={3} />
           ) : devices.length === 0 ? (
             hiddenDeviceCount > 0 ? (
@@ -400,6 +481,11 @@ export function OverviewView() {
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
                         <EntityName id={d.id} fallback={d.name} />
+                        {typeof d.online === 'boolean' && (
+                          <span className={`ml-2 text-[11px] font-normal ${d.online ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                            {d.online ? 'オンライン' : 'オフライン'}
+                          </span>
+                        )}
                       </p>
                       {(d.warning || d.sign?.reason) && (
                         <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
@@ -424,7 +510,7 @@ export function OverviewView() {
           )}
         </section>
 
-        {/* Recent audit log */}
+        {/* Recent audit log (read-only viewing noise filtered out) */}
         <section className="lg:col-span-12 panel rounded-xl overflow-hidden">
           <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">最近の監査イベント</h2>
@@ -437,7 +523,7 @@ export function OverviewView() {
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
-          {loading ? (
+          {initialLoading ? (
             <SkeletonRows rows={4} />
           ) : audit.length === 0 ? (
             <EmptyState title="監査ログはまだありません" description="ログインや権限変更・操作履歴がここに記録されます。" />
@@ -454,8 +540,12 @@ export function OverviewView() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {audit.map((row) => (
-                    <tr key={row.seq} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  {audit.slice(0, 6).map((row) => (
+                    <tr
+                      key={row.seq}
+                      onClick={() => navigate(`/audit?seq=${row.seq}`)}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
+                    >
                       <td className="px-5 py-2.5 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {formatDateTime(row.at)}
                       </td>
@@ -463,10 +553,21 @@ export function OverviewView() {
                         {row.action}
                       </td>
                       <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        <EntityName id={row.actor_id} />
+                        <EntityName id={row.actor_id} fallback={row.actor_name} />
                       </td>
-                      <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 truncate max-w-[260px]">
-                        <EntityName id={row.target} />
+                      <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 max-w-[260px]">
+                        {row.target_label ? (
+                          <RefLink
+                            type={row.target_type}
+                            id={row.target}
+                            label={row.target_label}
+                            showTypeBadge={false}
+                            showCopy={false}
+                            stopPropagation
+                          />
+                        ) : (
+                          <EntityName id={row.target} />
+                        )}
                       </td>
                       <td className="px-5 py-2.5 text-right">
                         <StatusText tone={row.allowed ? 'ok' : 'error'}>

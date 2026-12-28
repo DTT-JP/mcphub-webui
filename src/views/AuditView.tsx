@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Radio, RefreshCw, SlidersHorizontal } from 'lucide-react';
+import { Radio, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import {
-  decodeCursorSeq,
+  describeAuditAction,
   encodeCursorSeq,
-  fetchAllLatestAudit,
   formatDateTime,
+  isAuditNoise,
+  isUnsupportedApiError,
 } from '../lib/rules';
+import { getRouteParam, withRouteParams } from '../lib/route';
 import type { AuditEntry, AuditListParams, Cursor } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
+import { RefLink } from '../components/RefLink';
 import {
   Button,
   EmptyState,
@@ -20,214 +23,187 @@ import {
   StatusText,
 } from '../components/ui';
 
+const PAGE_LIMIT = 200;
+
 export function AuditView() {
-  const { client, resolveEntity, handleError } = useHub();
-  const [entries, setEntries] = useState<AuditEntry[]>([]);
-  const [nextAfter, setNextAfter] = useState<Cursor>(0);
-  const [hitCap, setHitCap] = useState(false);
-  const [pagesLoaded, setPagesLoaded] = useState(0);
+  const { client, route, navigate, subscribeEvents, sseStatus, handleError } = useHub();
+  const search = route.search;
+  const focusSeq = Number(getRouteParam(search, 'seq') || '') || 0;
+
+  const [entries, setEntries] = useState<AuditEntry[] | null>(null);
+  const entriesRef = useRef<AuditEntry[] | null>(null);
+  entriesRef.current = entries;
+  const [nextBefore, setNextBefore] = useState<Cursor | undefined>(undefined);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [resultFilter, setResultFilter] = useState<'all' | 'allowed' | 'denied'>('all');
-  const [query, setQuery] = useState('');
+  const [resultFilter, setResultFilter] = useState<'all' | 'allowed' | 'denied'>(
+    getRouteParam(search, 'result') === 'allow' ? 'allowed' : getRouteParam(search, 'result') === 'deny' ? 'denied' : 'all',
+  );
+  const [query, setQuery] = useState(getRouteParam(search, 'q'));
+  const [debouncedQuery, setDebouncedQuery] = useState(getRouteParam(search, 'q'));
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [actorFilter, setActorFilter] = useState('');
-  const [actionFilter, setActionFilter] = useState('');
-  const [targetFilter, setTargetFilter] = useState('');
+  const [actorFilter, setActorFilter] = useState(getRouteParam(search, 'actor'));
+  const [actionFilter, setActionFilter] = useState(getRouteParam(search, 'action'));
+  const [targetFilter, setTargetFilter] = useState(getRouteParam(search, 'target'));
+  const [hideNoise, setHideNoise] = useState(getRouteParam(search, 'noise') !== '0');
+  const [actionTypes, setActionTypes] = useState<string[]>([]);
+  const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
 
-  // v0.2.0 SSE (/api/admin/events)
-  const [live, setLive] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-  const [connected, setConnected] = useState(false);
-  const [liveError, setLiveError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const entriesRef = useRef<AuditEntry[]>([]);
-  entriesRef.current = entries;
+  // Debounce the free-text search (300ms)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 300);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  // Sync filters to URL (deep-linkable)
+  useEffect(() => {
+    const next = withRouteParams('/audit', search, {
+      result: resultFilter === 'allowed' ? 'allow' : resultFilter === 'denied' ? 'deny' : undefined,
+      q: debouncedQuery.trim() || undefined,
+      actor: actorFilter.trim() || undefined,
+      action: actionFilter.trim() || undefined,
+      target: targetFilter.trim() || undefined,
+      noise: hideNoise ? undefined : '0',
+      seq: focusSeq || undefined,
+    });
+    if (next !== `/audit${search}`) navigate(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resultFilter, debouncedQuery, actorFilter, actionFilter, targetFilter, hideNoise]);
 
   const buildFilters = (): AuditListParams => ({
-    order: 'asc',
-    limit: 200,
-    result:
-      resultFilter === 'allowed' ? 'allow' : resultFilter === 'denied' ? 'deny' : undefined,
-    q: query.trim() || undefined,
+    order: 'desc',
+    limit: PAGE_LIMIT,
+    result: resultFilter === 'allowed' ? 'allow' : resultFilter === 'denied' ? 'deny' : undefined,
+    q: debouncedQuery.trim() || undefined,
     actor: actorFilter.trim() || undefined,
     action: actionFilter.trim() || undefined,
     target: targetFilter.trim() || undefined,
   });
 
-  const mergeEntries = (incoming: AuditEntry[]) => {
-    setEntries((prev) => {
-      const bySeq = new Map<number, AuditEntry>();
-      for (const item of prev) bySeq.set(item.seq, item);
-      for (const item of incoming) bySeq.set(item.seq, item);
-      return Array.from(bySeq.values()).sort((a, b) => b.seq - a.seq);
-    });
-  };
-
-  const loadInitial = async () => {
+  // Load a single descending page (200) with server-side filters; stale-while-revalidate.
+  const loadPage = async () => {
     if (!client) return;
-    setLoading(true);
+    if (!entriesRef.current) setLoading(true);
+    else setRefreshing(true);
     setError(null);
     try {
-      const filters = buildFilters();
-      const res = await fetchAllLatestAudit((after) => client.listAudit({ ...filters, after }));
+      const res = await client.listAudit(buildFilters());
       setEntries(res.items);
-      setNextAfter(res.nextAfter);
-      setHitCap(res.hitCap);
-      setPagesLoaded(res.pagesLoaded);
+      const last = res.items[res.items.length - 1];
+      const more = res.has_more ?? (res.items.length >= PAGE_LIMIT);
+      setHasMore(Boolean(more));
+      setNextBefore(res.next_before ?? (more && last ? encodeCursorSeq(last.seq) : undefined));
     } catch (err) {
       setError(err instanceof Error ? err.message : '監査ログの取得に失敗しました。');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
+  // Reload when server-side filters change
+  useEffect(() => {
+    void loadPage();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, resultFilter, debouncedQuery, actorFilter, actionFilter, targetFilter]);
+
+  // Action type suggestions (v0.2.1 endpoint; ignored on older Hubs)
+  useEffect(() => {
+    if (!client) return;
+    void client
+      .listAuditActionTypes()
+      .then((types) => setActionTypes(types))
+      .catch((err) => {
+        if (!isUnsupportedApiError(err)) {
+          // ignore transient errors; suggestions are optional
+        }
+      });
+  }, [client]);
+
+  // Auto-connected shared SSE (HubContext handles reconnect backoff) -> prepend live audit entries.
+  useEffect(() => {
+    return subscribeEvents((ev) => {
+      if (ev.event !== 'audit') return;
+      const row = ev.data as AuditEntry | null;
+      if (!row || typeof row !== 'object' || typeof row.seq !== 'number') return;
+      // light client-side match for the current filters
+      if (resultFilter === 'allowed' && !row.allowed) return;
+      if (resultFilter === 'denied' && row.allowed) return;
+      const actorNeedle = actorFilter.trim();
+      if (actorNeedle && row.actor_id !== actorNeedle) return;
+      const actionNeedle = actionFilter.trim();
+      if (actionNeedle && !row.action.startsWith(actionNeedle)) return;
+      const targetNeedle = targetFilter.trim();
+      if (targetNeedle && row.target !== targetNeedle) return;
+      setEntries((prev) => {
+        const base = prev ?? [];
+        if (base.some((x) => x.seq === row.seq)) return base;
+        return [row, ...base].sort((a, b) => b.seq - a.seq);
+      });
+    });
+  }, [subscribeEvents, resultFilter, actorFilter, actionFilter, targetFilter]);
+
   const loadMore = async () => {
-    if (!client || !hitCap) return;
+    if (!client || loadingMore || !hasMore) return;
     setLoadingMore(true);
     try {
-      const filters = buildFilters();
-      const res = await fetchAllLatestAudit(
-        (after) => client.listAudit({ ...filters, after }),
-        { startAfter: nextAfter },
-      );
-      if (res.items.length > 0) {
-        mergeEntries(res.items);
-      }
-      setNextAfter(res.nextAfter);
-      setHitCap(res.hitCap);
-      setPagesLoaded((p) => p + res.pagesLoaded);
+      const res = await client.listAudit({ ...buildFilters(), before: nextBefore });
+      setEntries((prev) => {
+        const base = prev ?? [];
+        const seen = new Set(base.map((x) => x.seq));
+        return [...base, ...res.items.filter((x) => !seen.has(x.seq))].sort((a, b) => b.seq - a.seq);
+      });
+      const last = res.items[res.items.length - 1];
+      const more = res.has_more ?? (res.items.length >= PAGE_LIMIT);
+      setHasMore(Boolean(more));
+      setNextBefore(res.next_before ?? (more && last ? encodeCursorSeq(last.seq) : undefined));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '追加ログの取得に失敗しました。');
+      handleError(err);
     } finally {
       setLoadingMore(false);
     }
   };
 
-  const stopLive = () => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setLive(false);
-    setConnecting(false);
-    setConnected(false);
-  };
-
-  const startLive = () => {
-    if (!client || live) return;
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLive(true);
-    setConnecting(true);
-    setConnected(false);
-    setLiveError(null);
-    const currentMax = entriesRef.current.reduce((m, e) => Math.max(m, e.seq), 0);
-    void client
-      .streamAdminEvents({
-        signal: controller.signal,
-        lastEventId: currentMax > 0 ? currentMax : undefined,
-        onConnected: () => {
-          if (controller.signal.aborted) return;
-          setConnecting(false);
-          setConnected(true);
-        },
-        onEvent: (ev) => {
-          if (controller.signal.aborted) return;
-          setEntries((prev) => {
-            if (prev.some((x) => x.seq === ev.seq)) return prev;
-            return [ev, ...prev].sort((a, b) => b.seq - a.seq);
-          });
-          setNextAfter((prev) => {
-            const prevSeq = decodeCursorSeq(prev) ?? 0;
-            return ev.seq > prevSeq ? encodeCursorSeq(ev.seq) : prev;
-          });
-        },
-        onError: (err) => {
-          if (controller.signal.aborted) return;
-          setLiveError(err.message);
-          setLive(false);
-          setConnecting(false);
-          setConnected(false);
-          abortRef.current = null;
-        },
-      })
-      .catch((err) => {
-        if (controller.signal.aborted) return;
-        setLiveError(err instanceof Error ? err.message : 'ライブ更新の接続に失敗しました。');
-        setLive(false);
-        setConnecting(false);
-        setConnected(false);
-        abortRef.current = null;
-        handleError(err, 'ライブ更新の接続に失敗しました');
-      });
-  };
-
+  // Deep link: ?seq=<n>
   useEffect(() => {
-    void loadInitial();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, resultFilter]);
+    if (!focusSeq) return;
+    setSelectedSeq(focusSeq);
+    const el = document.getElementById(`audit-seq-${focusSeq}`);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }, [focusSeq, entries]);
 
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-      abortRef.current = null;
-    };
-  }, []);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return entries.filter((e) => {
-      if (resultFilter === 'allowed' && !e.allowed) return false;
-      if (resultFilter === 'denied' && e.allowed) return false;
-      if (actorFilter.trim() && e.actor_id !== actorFilter.trim()) return false;
-      if (actionFilter.trim() && !e.action.startsWith(actionFilter.trim())) return false;
-      if (targetFilter.trim() && e.target !== targetFilter.trim()) return false;
-      if (!q) return true;
-      const actorName = resolveEntity(e.actor_id).name.toLowerCase();
-      const targetName = resolveEntity(e.target).name.toLowerCase();
-      return (
-        e.action.toLowerCase().includes(q) ||
-        e.actor_id.toLowerCase().includes(q) ||
-        actorName.includes(q) ||
-        e.target.toLowerCase().includes(q) ||
-        targetName.includes(q) ||
-        e.detail.toLowerCase().includes(q)
-      );
-    });
-  }, [entries, resultFilter, query, actorFilter, actionFilter, targetFilter, resolveEntity]);
+  const allEntries = entries ?? [];
+  const visible = useMemo(
+    () => (hideNoise ? allEntries.filter((e) => !isAuditNoise(e)) : allEntries),
+    [allEntries, hideNoise],
+  );
+  const noiseHiddenCount = allEntries.length - visible.length;
+  const selected = useMemo(
+    () => allEntries.find((e) => e.seq === selectedSeq) ?? null,
+    [allEntries, selectedSeq],
+  );
+  const initialLoading = loading && !entries;
+  const focusedMissing = focusSeq > 0 && entries !== null && !allEntries.some((e) => e.seq === focusSeq);
 
   return (
     <div>
       <PageHeader
         title="監査ログ"
-        description="v0.2.0 の一覧クエリ（order / limit / before / after / q / actor / action / target / result）で絞り込み、最新ページまで自動取得して新しい順で表示します。ライブ更新は署名付き SSE（/api/admin/events）を使用します。"
+        description="誰が・いつ・何をしたかを記録した履歴です。新しい順に200件ずつ表示し、検索や絞り込みはサーバー側で行います。新着ログは自動で反映されます。"
         actions={
-          <>
-            <Button
-              variant={live ? 'danger' : 'secondary'}
-              onClick={() => (live ? stopLive() : startLive())}
-              disabled={loading || loadingMore}
-              title="署名付き GET /api/admin/events で新しい監査イベントをリアルタイム受信します"
-            >
-              <Radio className={`w-4 h-4 ${connected ? 'text-emerald-500' : ''}`} />
-              {live ? (connecting ? '接続中...' : 'ライブ更新を停止') : 'ライブ更新を開始'}
-            </Button>
-            {hitCap && (
-              <Button variant="secondary" onClick={() => void loadMore()} disabled={loadingMore || loading}>
-                続きを取得
-              </Button>
-            )}
-            <Button variant="secondary" onClick={() => void loadInitial()} disabled={loading}>
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-              最新まで再読込
-            </Button>
-          </>
+          <Button variant="secondary" onClick={() => void loadPage()} disabled={loading || refreshing}>
+            <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />
+            最新を再読込
+          </Button>
         }
       />
 
       <div className="mb-5 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-wrap">
           <SegmentedTabs
             ariaLabel="監査結果フィルタ"
             value={resultFilter}
@@ -243,10 +219,7 @@ export function AuditView() {
             aria-label="監査ログを検索"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void loadInitial();
-            }}
-            placeholder="操作・主体・対象・詳細を検索（Enterで再読込）"
+            placeholder="操作・主体・対象・詳細を検索"
             className={`${inputClass} sm:max-w-xs`}
           />
           <Button
@@ -258,15 +231,29 @@ export function AuditView() {
             <SlidersHorizontal className="w-3.5 h-3.5" />
             詳細フィルタ
           </Button>
-          {live && (
-            <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
-              <Radio className="w-3.5 h-3.5" />
-              {connected ? 'LIVE 接続中' : connecting ? '接続中...' : '再接続待ち'}
-            </span>
-          )}
-          {!loading && entries.length > 0 && (
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={hideNoise}
+              onChange={(e) => setHideNoise(e.target.checked)}
+            />
+            <span>閲覧ログを隠す</span>
+          </label>
+          <span
+            className={`inline-flex items-center gap-1 text-xs font-mono ${
+              sseStatus === 'connected'
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : sseStatus === 'connecting' || sseStatus === 'reconnecting'
+                  ? 'text-amber-700 dark:text-amber-300'
+                  : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Radio className="w-3.5 h-3.5" />
+            {sseStatus === 'connected' ? 'LIVE 接続中' : sseStatus === 'reconnecting' ? '再接続中…' : sseStatus === 'connecting' ? '接続中…' : 'オフライン'}
+          </span>
+          {!initialLoading && entries !== null && (
             <p className="text-xs text-slate-500 dark:text-slate-400 sm:ml-auto font-mono tabular-nums">
-              最新 seq #{entries[0]?.seq ?? 0}（{pagesLoaded} ページ取得{hitCap ? '・上限到達' : ''}）
+              表示 {visible.length} 件{noiseHiddenCount > 0 ? `（閲覧ログ ${noiseHiddenCount} 件を非表示）` : ''}
             </p>
           )}
         </div>
@@ -282,7 +269,7 @@ export function AuditView() {
                 type="text"
                 value={actorFilter}
                 onChange={(e) => setActorFilter(e.target.value)}
-                placeholder="owner_..."
+                placeholder="主体ID"
                 className={`${inputClass} font-mono text-xs`}
               />
             </div>
@@ -293,55 +280,76 @@ export function AuditView() {
               <input
                 id="audit-action"
                 type="text"
+                list="audit-action-types"
                 value={actionFilter}
                 onChange={(e) => setActionFilter(e.target.value)}
-                placeholder="approval."
+                placeholder="例: approval."
                 className={`${inputClass} font-mono text-xs`}
               />
+              <datalist id="audit-action-types">
+                {actionTypes.map((a) => (
+                  <option key={a} value={a} />
+                ))}
+              </datalist>
             </div>
             <div className="md:col-span-3">
               <label htmlFor="audit-target" className="block text-xs text-slate-500 dark:text-slate-400 mb-1">
-                対象（完全一致）
+                対象ID（完全一致）
               </label>
               <input
                 id="audit-target"
                 type="text"
                 value={targetFilter}
                 onChange={(e) => setTargetFilter(e.target.value)}
-                placeholder="apr_..."
+                placeholder="対象のID"
                 className={`${inputClass} font-mono text-xs`}
               />
             </div>
-            <div className="md:col-span-3">
-              <Button variant="primary" className="w-full" onClick={() => void loadInitial()} disabled={loading}>
-                適用して再読込
+            <div className="md:col-span-3 flex gap-2">
+              <Button
+                variant="secondary"
+                className="flex-1"
+                onClick={() => {
+                  setActorFilter('');
+                  setActionFilter('');
+                  setTargetFilter('');
+                  setQuery('');
+                }}
+              >
+                クリア
+              </Button>
+              <Button variant="primary" className="flex-1" onClick={() => void loadPage()} disabled={loading || refreshing}>
+                適用
               </Button>
             </div>
           </div>
         )}
-
-        {liveError && (
-          <p className="text-xs text-amber-700 dark:text-amber-300">ライブ更新: {liveError}</p>
+        {focusedMissing && (
+          <p className="text-xs text-amber-700 dark:text-amber-300">
+            seq #{focusSeq} は現在読み込んでいる範囲に見つかりませんでした。「もっと読み込む」か検索で絞り込んでください。
+          </p>
         )}
       </div>
 
       {error && (
         <div className="mb-6">
-          <ErrorNotice title="監査ログの取得に失敗しました" detail={error} onRetry={() => void loadInitial()} />
+          <ErrorNotice title="監査ログの取得に失敗しました" detail={error} onRetry={() => void loadPage()} />
         </div>
       )}
 
       <div className="panel rounded-xl overflow-hidden">
-        {loading ? (
+        {initialLoading ? (
           <SkeletonRows rows={6} />
-        ) : filtered.length === 0 ? (
-          <EmptyState title="条件に一致するログはありません" description="フィルタを解除するか、新着ログを取得してください。" />
+        ) : visible.length === 0 ? (
+          <EmptyState
+            title="条件に一致するログはありません"
+            description={hideNoise && noiseHiddenCount > 0 ? '閲覧ログのみが該当しました。「閲覧ログを隠す」を外すと表示されます。' : 'フィルタを解除するか、新着ログを取得してください。'}
+          />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
-                  <th className="px-4 py-3 font-medium">seq</th>
                   <th className="px-4 py-3 font-medium">時刻</th>
                   <th className="px-4 py-3 font-medium">操作</th>
                   <th className="px-4 py-3 font-medium">主体</th>
@@ -351,38 +359,146 @@ export function AuditView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {filtered.map((row) => (
-                  <tr key={row.seq} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-                      {row.seq}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {formatDateTime(row.at)}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {row.action}
-                    </td>
-                    <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      <EntityName id={row.actor_id} />
-                    </td>
-                    <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 max-w-[200px]">
-                      <EntityName id={row.target} />
-                    </td>
-                    <td className="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400 max-w-[260px] truncate" title={row.detail}>
-                      {row.detail || '—'}
-                    </td>
-                    <td className="px-4 py-2.5 text-right">
-                      <StatusText tone={row.allowed ? 'ok' : 'error'}>
-                        {row.allowed ? '許可' : '拒否'}
-                      </StatusText>
-                    </td>
-                  </tr>
-                ))}
+                {visible.map((row) => {
+                  const focused = row.seq === focusSeq || row.seq === selectedSeq;
+                  return (
+                    <tr
+                      key={row.seq}
+                      id={`audit-seq-${row.seq}`}
+                      onClick={() => setSelectedSeq(row.seq)}
+                      className={`cursor-pointer transition-colors ${
+                        focused
+                          ? 'bg-blue-50/70 dark:bg-blue-950/25'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <td className="px-4 py-2.5 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        <div>{formatDateTime(row.at)}</div>
+                        <div className="text-[10px] text-slate-400">#{row.seq}</div>
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        <div>{describeAuditAction(row.action)}</div>
+                        <div className="font-mono text-[10px] text-slate-400">{row.action}</div>
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        <EntityName id={row.actor_id} fallback={row.actor_name} />
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-700 dark:text-slate-300 max-w-[220px]">
+                        {row.target_label ? (
+                          <RefLink
+                            type={row.target_type}
+                            id={row.target}
+                            label={row.target_label}
+                            showTypeBadge={false}
+                            showCopy={false}
+                          />
+                        ) : row.target ? (
+                          <EntityName id={row.target} />
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400 max-w-[260px] truncate" title={row.detail}>
+                        {row.detail || '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <StatusText tone={row.allowed ? 'ok' : 'error'}>
+                          {row.allowed ? '許可' : '拒否'}
+                        </StatusText>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
+        {hasMore && !initialLoading && (
+          <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+            <Button variant="secondary" onClick={() => void loadMore()} disabled={loadingMore}>
+              {loadingMore ? '読み込み中...' : 'もっと読み込む（さらに古い200件）'}
+            </Button>
+          </div>
+        )}
       </div>
+
+      {/* Readable detail drawer */}
+      {selected && (
+        <div className="fixed inset-0 z-50 flex justify-end">
+          <div className="fixed inset-0 bg-slate-950/40" onClick={() => setSelectedSeq(null)} aria-hidden="true" />
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label={`監査ログ #${selected.seq} の詳細`}
+            className="relative z-10 w-full max-w-lg h-full overflow-y-auto bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-xl p-5 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  {describeAuditAction(selected.action)}
+                </h2>
+                <p className="mt-0.5 text-xs font-mono text-slate-500 dark:text-slate-400">
+                  #{selected.seq} · {selected.action} · {formatDateTime(selected.at)}
+                </p>
+              </div>
+              <Button size="sm" variant="ghost" onClick={() => setSelectedSeq(null)} aria-label="詳細を閉じる">
+                <X className="w-4 h-4" />
+              </Button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <StatusText tone={selected.allowed ? 'ok' : 'error'}>
+                {selected.allowed ? '許可' : '拒否'}
+              </StatusText>
+              {isAuditNoise(selected) && (
+                <span className="inline-flex items-center rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300">
+                  閲覧ログ
+                </span>
+              )}
+            </div>
+
+            <dl className="space-y-2 text-xs">
+              <div>
+                <dt className="text-slate-500 dark:text-slate-400">実行者</dt>
+                <dd className="mt-0.5 text-slate-900 dark:text-slate-100">
+                  <EntityName id={selected.actor_id} fallback={selected.actor_name} showKind />
+                </dd>
+              </div>
+              <div>
+                <dt className="text-slate-500 dark:text-slate-400">対象</dt>
+                <dd className="mt-0.5 text-slate-900 dark:text-slate-100">
+                  {selected.target_label ? (
+                    <RefLink type={selected.target_type} id={selected.target} label={selected.target_label} />
+                  ) : selected.target ? (
+                    <RefLink id={selected.target} label={selected.target} type={selected.target_type} />
+                  ) : (
+                    '—'
+                  )}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium text-slate-600 dark:text-slate-400">詳細</p>
+              <pre className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-all">
+                {selected.detail || '（詳細なし）'}
+              </pre>
+            </div>
+
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  navigate(`/audit?seq=${selected.seq}`);
+                }}
+              >
+                このログへのリンク
+              </Button>
+            </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }
