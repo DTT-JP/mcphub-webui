@@ -30,7 +30,7 @@ export function ReauthModal() {
       role="dialog"
       aria-modal="true"
       aria-labelledby="reauth-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-0 sm:p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 h-[100dvh] max-h-[100dvh] z-50 flex items-center justify-center bg-slate-950/60 p-0 sm:p-4 backdrop-blur-[1px]"
     >
       <form
         onSubmit={(e) => void onSubmit(e)}

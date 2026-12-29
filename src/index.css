@@ -116,7 +116,10 @@ label {
   touch-action: manipulation;
 }
 
-body {
+/* Apply overscroll-behavior to the root scroller (html), never to body:
+   when body is a scroll container, `overscroll-behavior-y: none` on it blocks
+   scroll chaining to the viewport and freezes vertical scrolling. */
+html {
   overscroll-behavior-y: none;
 }
 
@@ -129,9 +132,14 @@ body {
 }
 
 @media (max-width: 639px) {
-  html,
-  body {
+  /* Clip horizontal overflow on the root scroller only. Putting overflow-x:hidden
+     on body too turns body into a scroll container (overflow-y computes to auto),
+     which breaks vertical page scrolling on mobile browsers (#16 follow-up). */
+  html {
     overflow-x: hidden;
+  }
+  body {
+    overflow-x: clip;
   }
 
   /* iOS Safari zooms into inputs below 16px */

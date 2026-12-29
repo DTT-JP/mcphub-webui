@@ -38,7 +38,7 @@ export function ConfirmModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-0 sm:p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 h-[100dvh] max-h-[100dvh] z-50 flex items-center justify-center bg-slate-950/50 p-0 sm:p-4 backdrop-blur-[1px]"
     >
       <div className="panel w-full h-full max-w-none rounded-none border-0 p-5 overflow-y-auto pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:h-auto sm:max-w-md sm:rounded-xl sm:border sm:p-6 sm:shadow-xl sm:pb-6">
         <h2

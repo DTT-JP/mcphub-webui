@@ -44,7 +44,7 @@ export function LockOverlay() {
       role="dialog"
       aria-modal="true"
       aria-labelledby="lock-screen-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-100 dark:bg-slate-950 p-0 sm:p-4"
+      className="fixed inset-0 h-[100dvh] max-h-[100dvh] z-50 flex items-center justify-center bg-slate-100 dark:bg-slate-950 p-0 sm:p-4"
     >
       <form
         onSubmit={(e) => void onSubmit(e)}
