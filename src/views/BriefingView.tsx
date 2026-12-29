@@ -4,6 +4,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronLeft,
   FileText,
   Mail,
   Pencil,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { useLiveEvents } from '../hooks/useLiveEvents';
+import { useIsMobile } from '../hooks/useIsMobile';
 import { parseDomainSsePayload } from '../lib/sse';
 import { formatDateTime } from '../lib/rules';
 import { diffLines, summarizeDiff } from '../lib/diff';
@@ -79,6 +81,9 @@ export function BriefingView() {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [guides, setGuides] = useState<GuideSummary[]>([]);
   const [selectedGuide, setSelectedGuide] = useState<GuideDetail | null>(null);
+  /** #16 mobile: guide list → tap → detail → back. */
+  const isMobile = useIsMobile();
+  const [mobileDetail, setMobileDetail] = useState(false);
   const [guideLoading, setGuideLoading] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -746,7 +751,7 @@ export function BriefingView() {
 
           {docTab === 'guides' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <section className="lg:col-span-4 panel rounded-xl overflow-hidden min-w-0">
+              <section className={`${isMobile && mobileDetail ? 'hidden' : ''} lg:col-span-4 panel rounded-xl overflow-hidden min-w-0`}>
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                     <BookOpen className="w-4 h-4 text-slate-400" />
@@ -764,7 +769,10 @@ export function BriefingView() {
                         <li key={g.id}>
                           <button
                             type="button"
-                            onClick={() => void openGuide(g.id)}
+                            onClick={() => {
+                              setMobileDetail(true);
+                              void openGuide(g.id);
+                            }}
                             className={`w-full text-left px-4 py-3 transition-colors ${
                               active
                                 ? 'bg-slate-100 dark:bg-slate-800'
@@ -785,7 +793,17 @@ export function BriefingView() {
                 )}
               </section>
 
-              <section className="lg:col-span-8 space-y-6 min-w-0">
+              <section className={`${isMobile && !mobileDetail ? 'hidden' : ''} lg:col-span-8 space-y-6 min-w-0`}>
+                {isMobile && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileDetail(false)}
+                    className="sm:hidden inline-flex items-center gap-1 min-h-[44px] px-1 -ml-1 text-sm font-medium text-blue-700 dark:text-blue-300"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    ガイド一覧へ戻る
+                  </button>
+                )}
                 <div className="panel rounded-xl p-5 space-y-3 min-w-0 max-w-full">
                   {guideLoading ? (
                     <SkeletonRows rows={3} />

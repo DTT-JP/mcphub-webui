@@ -44,11 +44,11 @@ export function LockOverlay() {
       role="dialog"
       aria-modal="true"
       aria-labelledby="lock-screen-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-100 dark:bg-slate-950 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-100 dark:bg-slate-950 p-0 sm:p-4"
     >
       <form
         onSubmit={(e) => void onSubmit(e)}
-        className="panel rounded-2xl w-full max-w-md p-7 shadow-xl space-y-5"
+        className="panel w-full h-full max-w-none rounded-none border-0 p-5 flex flex-col justify-center overflow-y-auto pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:h-auto sm:max-w-md sm:rounded-2xl sm:border sm:p-7 sm:shadow-xl sm:pb-7 space-y-5"
       >
         <div className="flex items-start gap-3">
           <div className="rounded-xl bg-amber-50 dark:bg-amber-950/50 p-2.5 text-amber-600 dark:text-amber-400 shrink-0">

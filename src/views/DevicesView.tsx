@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveEvents } from '../hooks/useLiveEvents';
+import { useIsMobile } from '../hooks/useIsMobile';
 import {
   ArrowUp,
   Camera,
+  ChevronLeft,
   ClipboardCopy,
   ClipboardPaste,
   FolderOpen,
@@ -115,6 +117,9 @@ export function DevicesView() {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [tab, setTab] = useState<DeviceTab>('screen');
+  /** #16 mobile: target/window list → tap → operation pane → back. */
+  const isMobile = useIsMobile();
+  const [mobileDetail, setMobileDetail] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -1621,7 +1626,7 @@ export function DevicesView() {
 
           {tab === 'screen' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <section className="lg:col-span-4 space-y-4">
+              <section className={`${isMobile && mobileDetail ? 'hidden' : ''} lg:col-span-4 space-y-4`}>
                 <div className="panel rounded-xl overflow-hidden">
                   <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
                     <h2 className="text-sm font-semibold">画面全体</h2>
@@ -1633,7 +1638,10 @@ export function DevicesView() {
                         <li key={target.id}>
                           <button
                             type="button"
-                            onClick={() => setSelectedWindowId(target.id)}
+                            onClick={() => {
+                              setSelectedWindowId(target.id);
+                              setMobileDetail(true);
+                            }}
                             className={`w-full text-left px-4 py-2.5 transition-colors ${
                               active
                                 ? 'bg-slate-100 dark:bg-slate-800'
@@ -1676,7 +1684,10 @@ export function DevicesView() {
                           <li key={w.window_id}>
                             <button
                               type="button"
-                              onClick={() => setSelectedWindowId(w.window_id)}
+                              onClick={() => {
+                                setSelectedWindowId(w.window_id);
+                                setMobileDetail(true);
+                              }}
                               className={`w-full text-left px-4 py-3 transition-colors ${
                                 active
                                   ? 'bg-slate-100 dark:bg-slate-800'
@@ -1701,7 +1712,17 @@ export function DevicesView() {
                 </div>
               </section>
 
-              <section className="lg:col-span-8 panel rounded-xl p-5 space-y-4">
+              <section className={`${isMobile && !mobileDetail ? 'hidden' : ''} lg:col-span-8 panel rounded-xl p-5 space-y-4`}>
+                {isMobile && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileDetail(false)}
+                    className="sm:hidden inline-flex items-center gap-1 min-h-[44px] px-1 -ml-1 text-sm font-medium text-blue-700 dark:text-blue-300"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    対象一覧へ戻る
+                  </button>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
@@ -2581,7 +2602,7 @@ export function DevicesView() {
                 ) : adminJobs.length === 0 ? (
                   <EmptyState title="ジョブ履歴はありません" description="mcphub v0.1.6 の全 PC 横断ジョブがここに表示されます。" />
                 ) : (
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto mobile-cards">
                     <table className="w-full text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
@@ -2659,7 +2680,7 @@ export function DevicesView() {
                 ) : adminSigns.length === 0 ? (
                   <EmptyState title="設定中の表札はありません" description="各 PC の使用中/禁止表札がここに一覧表示されます。" />
                 ) : (
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto mobile-cards">
                     <table className="w-full text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
@@ -2706,7 +2727,7 @@ export function DevicesView() {
                 ) : transfers.length === 0 ? (
                   <EmptyState title="転送履歴はありません" description="選択中の PC で実行された file_push / file_pull の進捗履歴が表示されます。" />
                 ) : (
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto mobile-cards">
                     <table className="w-full text-xs">
                       <thead>
                         <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">

@@ -50,8 +50,8 @@ export function Button({
       'bg-transparent text-slate-600 dark:text-slate-300 border border-transparent hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100',
   };
   const sizes = {
-    sm: 'px-3 py-1.5 text-xs gap-1.5 min-h-[36px]',
-    md: 'px-4 py-2 text-sm gap-2 min-h-[40px]',
+    sm: 'px-3 py-1.5 text-xs gap-1.5 min-h-[44px] sm:min-h-[36px]',
+    md: 'px-4 py-2 text-sm gap-2 min-h-[44px] sm:min-h-[40px]',
   };
   return (
     <button
@@ -94,10 +94,10 @@ export function Field({
 }
 
 export const inputClass =
-  'w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none min-h-[40px]';
+  'w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none min-h-[44px] sm:min-h-[40px]';
 
 export const textareaClass =
-  'w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none';
+  'w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:border-blue-500 focus:outline-none min-h-[44px]';
 
 export function CopyButton({ value, label = 'コピー' }: { value: string; label?: string }) {
   const [copied, setCopied] = useState(false);
@@ -214,7 +214,7 @@ export function SegmentedTabs<T extends string>({
     <div
       role="tablist"
       aria-label={ariaLabel}
-      className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+      className="inline-flex max-w-full items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto sm:flex-wrap sm:overflow-visible"
     >
       {options.map((opt) => {
         const active = opt.value === value;

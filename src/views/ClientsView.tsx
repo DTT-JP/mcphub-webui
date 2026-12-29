@@ -285,7 +285,7 @@ export function ClientsView() {
                 description="新しい端末からペアリングを開始すると、ここに自動で表示されます。"
               />
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto mobile-cards">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
@@ -376,7 +376,7 @@ export function ClientsView() {
           ) : clients.length === 0 ? (
             <EmptyState title="登録済みクライアントはありません" description="ペアリングされた端末がここに表示されます。" />
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto mobile-cards">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
@@ -434,7 +434,7 @@ export function ClientsView() {
           ) : sessions.length === 0 ? (
             <EmptyState title="有効なログインセッションはありません" description="現在ログイン中のオーナー (Owner) セッションがここに表示されます。" />
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto mobile-cards">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
@@ -488,7 +488,7 @@ export function ClientsView() {
             ) : oauthRequests.length === 0 ? (
               <EmptyState title="承認待ちの OAuth リクエストはありません" description="外部 MCP クライアントからの認可要求がここに表示されます。" />
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto mobile-cards">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
@@ -538,7 +538,7 @@ export function ClientsView() {
             ) : oauthClients.length === 0 ? (
               <EmptyState title="登録済み OAuth クライアントはありません" description="認可済みの外部 MCP クライアントがここに表示されます。" />
             ) : (
-              <div className="overflow-x-auto">
+              <div className="overflow-x-auto mobile-cards">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">

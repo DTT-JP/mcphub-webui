@@ -85,7 +85,28 @@ export const LiveScreen = memo(function LiveScreen({
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [errorCount, setErrorCount] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [manualPause, setManualPause] = useState(false);
+  const manualPauseRef = useRef(false);
+  manualPauseRef.current = manualPause;
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const [liveInfo, setLiveInfo] = useState<{ captureId: string; width: number; height: number; mime: string } | null>(null);
+
+  useEffect(() => {
+    const onChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
+  const toggleFullscreen = () => {
+    const el = wrapRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen?.().catch(() => undefined);
+    } else {
+      void el.requestFullscreen?.().catch(() => undefined);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -128,6 +149,10 @@ export const LiveScreen = memo(function LiveScreen({
 
     const tick = async () => {
       if (cancelled || token !== sessionRef.current) return;
+      if (manualPauseRef.current) {
+        schedule(500);
+        return;
+      }
       if (document.visibilityState === 'hidden') {
         setPaused(true);
         schedule(500);
@@ -212,10 +237,10 @@ export const LiveScreen = memo(function LiveScreen({
     };
   }, []);
 
-  const canvasClass = `w-full h-auto block ${viewOnly ? 'cursor-default' : 'cursor-crosshair'}`;
+  const canvasClass = `h-auto block ${viewOnly ? 'cursor-default' : 'cursor-crosshair'}`;
 
   return (
-    <div className="space-y-2">
+    <div ref={wrapRef} className="space-y-2 max-w-full">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
         <span
           className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-sans font-medium whitespace-nowrap ${
@@ -233,19 +258,39 @@ export const LiveScreen = memo(function LiveScreen({
           配信: {maxWidth}px 上限 / JPEG 品質 {quality}
         </span>
       </div>
-      <div className="overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950 relative">
+      <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950 relative flex items-center justify-center max-w-full">
         <canvas
           ref={canvasA}
           onClick={viewOnly ? undefined : onImageClick}
-          className={canvasClass}
+          className={`${canvasClass} w-full max-h-[68vh] landscape:max-h-[92dvh] object-contain ${isFullscreen ? '!max-h-[100dvh]' : ''}`}
           aria-label={`ライブ画面 ${windowId}`}
         />
         <canvas
           ref={canvasB}
           onClick={viewOnly ? undefined : onImageClick}
-          className={`${canvasClass} absolute top-0 left-0`}
+          className={`${canvasClass} w-full max-h-[68vh] landscape:max-h-[92dvh] object-contain absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${isFullscreen ? '!max-h-[100dvh]' : ''}`}
           aria-label={`ライブ画面 ${windowId}（バックバッファ）`}
         />
+      </div>
+      {/* Mobile quick control bar (#16): portrait keeps aspect ratio, landscape/fullscreen maximizes */}
+      <div className="sm:hidden sticky bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-10 grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 p-1.5 shadow backdrop-blur">
+        <button
+          type="button"
+          onClick={() => {
+            setManualPause((v) => !v);
+            manualPauseRef.current = !manualPause;
+          }}
+          className="min-h-[44px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-800 dark:text-slate-100"
+        >
+          {manualPause ? 'ライブ再開' : '一時停止'}
+        </button>
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          className="min-h-[44px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-800 dark:text-slate-100"
+        >
+          {isFullscreen ? '全画面を終了' : '全画面（横で最大化）'}
+        </button>
       </div>
       {liveInfo && (
         <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 break-words max-w-full">

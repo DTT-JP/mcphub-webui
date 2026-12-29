@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { useEffect } from 'react';
 import { HubProvider, useHub } from './context/HubContext';
 import { AppShell } from './components/AppShell';
 import { AuthScreen } from './components/AuthScreen';
@@ -13,7 +14,7 @@ import { SessionExpiredModal } from './components/SessionExpiredModal';
 import { ToastHost } from './components/ToastHost';
 import { OverviewView } from './views/OverviewView';
 import { ActivityView } from './views/ActivityView';
-import { ScreenLogsView } from './views/ScreenLogsView';
+import { LogsView } from './views/LogsView';
 import { BriefingView } from './views/BriefingView';
 import { ApprovalsView } from './views/ApprovalsView';
 import { StopsView } from './views/StopsView';
@@ -24,8 +25,18 @@ import { AiTasksView } from './views/AiTasksView';
 import { PrincipalsView } from './views/PrincipalsView';
 import { ClientsView } from './views/ClientsView';
 import { SettingsView } from './views/SettingsView';
-import { AuditView } from './views/AuditView';
 import { KeysView } from './views/KeysView';
+import { screenLogsRedirectTarget } from './lib/route';
+
+/** Legacy `/screen-logs` entry → unified audit log `/audit?kind=op` (#8). */
+function ScreenLogsRedirect() {
+  const { route, navigate } = useHub();
+  const target = screenLogsRedirectTarget(route.search);
+  useEffect(() => {
+    navigate(target, { replace: true });
+  }, [target, navigate]);
+  return null;
+}
 
 function RouterContent() {
   const { isAuthenticated, isLocked, route } = useHub();
@@ -47,7 +58,7 @@ function RouterContent() {
       view = <ActivityView />;
       break;
     case '/screen-logs':
-      view = <ScreenLogsView />;
+      view = <ScreenLogsRedirect />;
       break;
     case '/briefing':
       view = <BriefingView />;
@@ -86,7 +97,7 @@ function RouterContent() {
       view = <SettingsView />;
       break;
     case '/audit':
-      view = <AuditView />;
+      view = <LogsView />;
       break;
     case '/keys':
       view = <KeysView />;

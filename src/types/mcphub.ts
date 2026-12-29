@@ -1313,3 +1313,107 @@ export interface WriteTextFileResult {
   created_at: string;
 }
 
+/* ---- mcphub v0.2.2 #25: unified audit log (GET /api/admin/logs) — WebUI #8 ---- */
+
+/** Kind vocabulary accepted by GET /api/admin/logs (kind=). */
+export type UnifiedLogKind =
+  | 'all'
+  | 'op'
+  | 'command'
+  | 'mail'
+  | 'call'
+  | 'board'
+  | 'file'
+  | 'approval'
+  | 'stop'
+  | 'security'
+  | 'admin';
+
+export interface UnifiedLogRef {
+  type: string;
+  id: string;
+  exists?: boolean;
+  label?: string;
+  sub?: string;
+  route?: string;
+}
+
+export interface UnifiedLogImage {
+  /** GET /api/admin/screen/logs/{logId}/image (blob; fetched through the signed client). */
+  url: string;
+  mime?: string;
+  width?: number;
+  height?: number;
+}
+
+export interface UnifiedLogDetail {
+  text?: string;
+  action?: string;
+  target?: string;
+  command?: string;
+  cwd?: string;
+  elevated?: boolean;
+  exit_code?: number;
+  job_id?: string;
+  job_state?: string;
+  payload_summary?: string;
+  action_detail?: unknown;
+  app?: string;
+  capture_id?: string;
+  [key: string]: unknown;
+}
+
+/** One row of the unified audit log (audit + screen_logs merged by the Hub). */
+export interface UnifiedLogItem {
+  /** `audit:<seq>` for audit rows, the screen log id for op/command rows. */
+  id: string;
+  seq: number;
+  at: string;
+  source: 'audit' | 'op' | string;
+  kind: UnifiedLogKind | string;
+  summary: string;
+  actor_id?: string;
+  actor_name?: string;
+  actor_kind?: string;
+  device_id?: string;
+  device_name?: string;
+  window_id?: string;
+  window_title?: string;
+  /** `タイトル（アプリ名） #ID` (Hub-computed, optional). */
+  window_label?: string;
+  ref?: UnifiedLogRef | null;
+  allowed?: boolean;
+  read?: boolean;
+  detail?: UnifiedLogDetail | null;
+  image?: UnifiedLogImage | null;
+  action?: string;
+  target?: string;
+  has_image?: boolean;
+  /** Opaque composite cursor (`lcur_...`) of this row. */
+  cursor?: Cursor;
+  job_id?: string;
+  app?: string;
+}
+
+export interface UnifiedLogListParams {
+  kind?: UnifiedLogKind | string;
+  /** ok/fail (allow/deny alias) — rows with allowed=false are 拒否. */
+  result?: string;
+  /** Actor id or principal name. */
+  actor?: string;
+  q?: string;
+  limit?: number;
+  before?: Cursor;
+  include_read?: boolean;
+}
+
+export interface UnifiedLogListResponse extends ListEnvelope<UnifiedLogItem> {
+  items: UnifiedLogItem[];
+  order?: 'asc' | 'desc' | string;
+  has_more?: boolean;
+  next_before?: Cursor;
+  limit?: number;
+  kind?: string;
+  include_read?: boolean;
+}
+

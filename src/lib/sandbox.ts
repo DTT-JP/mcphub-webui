@@ -81,6 +81,9 @@ import type {
   StopScope,
   TokenInfo,
   UIElement,
+  UnifiedLogListParams,
+  UnifiedLogListResponse,
+  UnifiedLogItem,
   UploadItem,
   VersionedGrants,
   WhoamiInfo,
@@ -91,6 +94,17 @@ import type {
 import { ALL_PERMISSIONS, MAIL_PRIORITIES } from '../types/mcphub';
 import { HubApiError, type AdminEventStreamParams, type AdminStreamEvent, type HubClientAdapter } from './api';
 import { bytesToBase64Url, sha256Hex } from './crypto';
+import {
+  defaultLogFilters,
+  filterLogItems,
+  isLogItemBeforeCursor,
+  decodeLogCursor,
+  logItemCursor,
+  logKindGroupForKind,
+  mergeLogItems,
+  unifiedLogFromAudit,
+  unifiedLogFromScreenLog,
+} from './logs';
 import {
   buildCreateCallPayload,
   decodeCursorSeq,
@@ -781,6 +795,26 @@ export class SandboxHubClient implements HubClientAdapter {
       has_image: false,
       size: 0,
     },
+    {
+      seq: 3,
+      cursor: 3,
+      id: 'slog_demo03',
+      at: agoIso(9),
+      actor_id: 'owner_01',
+      actor_kind: 'admin',
+      actor_name: 'owner',
+      device_id: 'dev_win01',
+      device_name: 'workstation-win11',
+      window_id: '',
+      capture_id: '',
+      action: 'command',
+      command: 'git status --short',
+      payload_summary: 'git status --short',
+      action_detail: { command: 'git status --short', cwd: 'C:\\work\\mcphub', elevated: false },
+      has_image: false,
+      size: 0,
+      ...({ job_id: 'job_demo_cmd' } as object),
+    },
   ];
   private deviceCapabilities = new Map<string, DeviceCapabilities>([
     ['dev_win01', { os: 'windows', display: 'desktop', capabilities: ['screenshot', 'input', 'command', 'files', 'clipboard'] }],
@@ -1203,6 +1237,30 @@ export class SandboxHubClient implements HubClientAdapter {
     };
     this.jobs.set(id, st);
     this.pushAudit('owner_01', params.elevated ? 'cmd.admin' : 'cmd.run', deviceId, true, params.command);
+    // #25 parity: Hub records a command row in screen_logs (action='command') for the unified log.
+    const cmdLogSeq = this.screenLogs.reduce((m, l) => Math.max(m, l.seq), 0) + 1;
+    this.screenLogs.unshift({
+      seq: cmdLogSeq,
+      cursor: cmdLogSeq,
+      id,
+      at: new Date().toISOString(),
+      actor_id: 'owner_01',
+      actor_kind: 'admin',
+      device_id: deviceId,
+      window_id: '',
+      capture_id: '',
+      action: 'command',
+      command: params.command,
+      action_detail: {
+        command: params.command,
+        cwd: params.cwd ?? '',
+        elevated: Boolean(params.elevated),
+      },
+      payload_summary: params.command,
+      has_image: false,
+      size: 0,
+      ...({ job_id: id } as object),
+    });
     return st;
   }
 
@@ -2774,6 +2832,53 @@ export class SandboxHubClient implements HubClientAdapter {
 
   async listAuditActionTypes(): Promise<string[]> {
     return Array.from(new Set(this.audit.map((a) => a.action))).sort();
+  }
+
+  /**
+   * GET /api/admin/logs — unified audit log (mcphub v0.2.2 #25, WebUI #8).
+   * Merges the sandbox audit entries and screen logs into the Hub's common row shape.
+   */
+  async listLogs(params?: UnifiedLogListParams): Promise<UnifiedLogListResponse> {
+    const kind = String(params?.kind ?? 'all').trim().toLowerCase() || 'all';
+    const limit = Math.max(1, params?.limit ?? 50);
+    const auditRows: UnifiedLogItem[] = this.audit.map((r) => unifiedLogFromAudit(this.enrichAudit(r)));
+    const screenRows: UnifiedLogItem[] = this.screenLogs.map((l) =>
+      unifiedLogFromScreenLog({
+        ...l,
+        actor_name: l.actor_name ?? this.principals.find((p) => p.id === l.actor_id)?.name,
+        device_name: l.device_name ?? this.devices.find((d) => d.id === l.device_id)?.name,
+      }),
+    );
+    const merged = mergeLogItems(auditRows, screenRows);
+    const resFilter = String(params?.result ?? '').trim().toLowerCase();
+    const result: 'all' | 'allowed' | 'denied' =
+      ['true', '1', 'allow', 'allowed', 'ok', 'success'].includes(resFilter)
+        ? 'allowed'
+        : ['false', '0', 'deny', 'denied', 'fail', 'failed', 'error'].includes(resFilter)
+          ? 'denied'
+          : 'all';
+    const filters = defaultLogFilters({
+      kindGroup: logKindGroupForKind(kind),
+      result,
+      actor: params?.actor ?? '',
+      q: params?.q ?? '',
+      hideNoise: params?.include_read !== true,
+    });
+    let filtered = filterLogItems(merged, filters);
+    const cur = decodeLogCursor(params?.before);
+    if (cur) filtered = filtered.filter((item) => isLogItemBeforeCursor(item, cur));
+    const hasMore = filtered.length > limit;
+    const page = filtered.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      items: page,
+      order: 'desc',
+      has_more: hasMore,
+      next_before: last ? (logItemCursor(last) ?? undefined) : undefined,
+      limit,
+      kind,
+      include_read: params?.include_read === true,
+    };
   }
 
   async getBriefing(): Promise<BriefingResponse> {

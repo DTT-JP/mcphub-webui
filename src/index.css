@@ -91,3 +91,128 @@
   background-color: var(--surface-subtle);
   border: 1px solid var(--border-hairline);
 }
+
+/* =========================================================================
+   Mobile-first (#16) — <640px: 1-column, bottom tab bar, 44px tap targets,
+   16px inputs (no iOS zoom), stacked card rows instead of wide tables.
+   Unlayered on purpose so these rules win over Tailwind utility classes.
+   ========================================================================= */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+a[href],
+[role="button"],
+select,
+summary,
+label {
+  touch-action: manipulation;
+}
+
+body {
+  overscroll-behavior-y: none;
+}
+
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top);
+}
+
+@media (max-width: 639px) {
+  html,
+  body {
+    overflow-x: hidden;
+  }
+
+  /* iOS Safari zooms into inputs below 16px */
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+
+  /* Touch targets: buttons and selects at least 44px tall (inline text links opt out with .tap-compact) */
+  button:not(.tap-compact),
+  [role="button"]:not(.tap-compact),
+  select {
+    min-height: 44px;
+  }
+
+  input[type="checkbox"],
+  input[type="radio"] {
+    min-width: 20px;
+    min-height: 20px;
+  }
+
+  /* overflow-x-auto is desktop-only: mobile never scrolls the page horizontally (#16) */
+  .overflow-x-auto {
+    overflow-x: visible;
+  }
+
+  /* Tables flagged with .mobile-cards turn into stacked card rows on mobile */
+  .mobile-cards {
+    overflow-x: visible !important;
+  }
+  .mobile-cards table {
+    display: block;
+    width: 100%;
+  }
+  .mobile-cards thead {
+    display: none;
+  }
+  .mobile-cards tbody {
+    display: block;
+  }
+  .mobile-cards tr {
+    display: block;
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--border-hairline);
+    min-height: 48px;
+  }
+  .mobile-cards tr:last-child {
+    border-bottom: 0;
+  }
+  .mobile-cards td {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.25rem 0.75rem;
+    padding: 0.125rem 0 !important;
+    border: 0 !important;
+    max-width: none !important;
+    width: auto !important;
+    white-space: normal !important;
+    text-align: left !important;
+    overflow-wrap: anywhere;
+  }
+  .mobile-cards td > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .mobile-cards td:empty {
+    display: none;
+  }
+  .mobile-cards td.truncate,
+  .mobile-cards td .truncate {
+    white-space: normal !important;
+    overflow: visible;
+    text-overflow: clip;
+  }
+}
+
+@media (min-width: 640px) {
+  .mobile-cards {
+    overflow-x: auto;
+  }
+}

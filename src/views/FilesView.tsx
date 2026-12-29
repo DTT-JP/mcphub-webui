@@ -577,7 +577,7 @@ export function FilesView() {
               }
             />
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto mobile-cards">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
@@ -681,7 +681,7 @@ export function FilesView() {
               description="未完了・放置された分割アップロードがここに表示され、容量解放のために削除できます。"
             />
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto mobile-cards">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
