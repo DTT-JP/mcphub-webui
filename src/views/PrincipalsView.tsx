@@ -775,7 +775,7 @@ export function PrincipalsView() {
                       <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-2">
                         発行済みトークン（{principalTokens.length}件）
                       </p>
-                      <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+                      <div className="overflow-x-auto mobile-cards border border-slate-200 dark:border-slate-800 rounded-lg">
                         <table className="w-full text-xs">
                           <thead>
                             <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">

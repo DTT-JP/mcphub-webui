@@ -88,7 +88,7 @@ export function VersionPanel({ devices = [] }: { devices?: DeviceInfo[] }) {
           互換性の注意: この WebUI（v{webuiVersion}）は Hub が示す互換下限（v{hubMeta?.min_webui_version}）より古いです。最新の WebUI を読み込んでください。
         </div>
       )}
-      <div className="overflow-x-auto">
+      <div className="overflow-x-auto mobile-cards">
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">

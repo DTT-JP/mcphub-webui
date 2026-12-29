@@ -9,6 +9,7 @@ import {
   refRoute,
   refTypeLabel,
   resolveDeepLinkedWindow,
+  screenLogsRedirectTarget,
   withRouteParams,
 } from './route';
 
@@ -39,7 +40,7 @@ test('refRoute builds the agreed one-click deep links for every reference type',
   assert.equal(refRoute('device', 'dev_1', { windowId: 'hwnd_1' }), '/devices?device=dev_1&window=hwnd_1');
   assert.equal(refRoute('job', 'job_1', { deviceId: 'dev_1' }), '/devices?device=dev_1&job=job_1');
   assert.equal(refRoute('principal', 'p_1'), '/principals?principal=p_1');
-  assert.equal(refRoute('screen_log', 'slog_1'), '/screen-logs?log=slog_1');
+  assert.equal(refRoute('screen_log', 'slog_1'), '/audit?kind=op&log=slog_1');
   assert.equal(refRoute('audit', '77'), '/audit?seq=77');
   assert.equal(refRoute('ai_task', 'ai_1'), '/ai?task=ai_1');
   assert.equal(refRoute('stop', 'stp_1'), '/stops?stop=stp_1');
@@ -49,6 +50,16 @@ test('refRoute builds the agreed one-click deep links for every reference type',
   assert.equal(refRoute('mail', ''), null);
   assert.equal(refRoute('other', 'no_prefix'), null);
   assert.equal(refRoute('audit', 'not-a-number'), '/audit');
+});
+
+test('screenLogsRedirectTarget maps the legacy /screen-logs URL into the unified audit log (#8)', () => {
+  assert.equal(screenLogsRedirectTarget(''), '/audit?kind=op');
+  assert.equal(screenLogsRedirectTarget('?log=slog_1'), '/audit?kind=op&log=slog_1');
+  assert.equal(
+    screenLogsRedirectTarget('?device=dev_1&actor=p_1&image=with&log=slog_2'),
+    '/audit?kind=op&log=slog_2&device=dev_1&actor=p_1',
+  );
+  assert.equal(screenLogsRedirectTarget('?job=job_9'), '/audit?kind=op&job=job_9');
 });
 
 test('canonicalRefType / refTypeLabel normalize aliases and Japanese labels', () => {

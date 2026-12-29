@@ -318,7 +318,7 @@ export function ApprovalsView() {
               description="全主体の承認依頼・許可・拒否がここに表示されます。"
             />
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto mobile-cards">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">

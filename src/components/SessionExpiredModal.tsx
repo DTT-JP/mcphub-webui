@@ -15,9 +15,9 @@ export function SessionExpiredModal() {
       role="dialog"
       aria-modal="true"
       aria-labelledby="session-expired-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-0 sm:p-4 backdrop-blur-[1px]"
     >
-      <div className="panel rounded-xl w-full max-w-md p-6 shadow-xl space-y-4">
+      <div className="panel w-full h-full max-w-none rounded-none border-0 p-5 overflow-y-auto pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:h-auto sm:max-w-md sm:rounded-xl sm:border sm:p-6 sm:shadow-xl sm:pb-6 space-y-4">
         <div className="flex items-start gap-3">
           <div className="rounded-lg bg-amber-50 dark:bg-amber-950/60 p-2 text-amber-600 dark:text-amber-400 shrink-0">
             <ShieldAlert className="w-5 h-5" />
@@ -31,7 +31,7 @@ export function SessionExpiredModal() {
             </p>
           </div>
         </div>
-        <div className="flex items-center justify-end gap-2">
+        <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
           <Button variant="secondary" onClick={acknowledgeSessionExpired}>
             あとで
           </Button>

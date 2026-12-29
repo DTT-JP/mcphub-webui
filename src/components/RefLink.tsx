@@ -104,7 +104,7 @@ export function RefLink({
             if (stopPropagation) e.stopPropagation();
             navigate(route);
           }}
-          className="inline-flex items-center gap-0.5 text-left text-blue-700 dark:text-blue-300 hover:underline underline-offset-2 rounded-[2px] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          className="tap-compact inline-flex items-center gap-0.5 text-left text-blue-700 dark:text-blue-300 hover:underline underline-offset-2 rounded-[2px] focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
         >
           <span className="break-words">{displayLabel}</span>
           <ArrowUpRight className="w-3 h-3 shrink-0 opacity-70" />
@@ -121,7 +121,7 @@ export function RefLink({
           title={`IDをコピー: ${cleanId}`}
           aria-label="IDをコピー"
           onClick={(e) => void handleCopy(e)}
-          className="inline-flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
+          className="tap-compact inline-flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3 h-3" />}
         </button>

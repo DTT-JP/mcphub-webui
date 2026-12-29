@@ -318,7 +318,7 @@ export function OverviewView() {
             >
               見守り要注意 <span className="font-mono font-semibold tabular-nums">{badges?.flagged_activity ?? 0}</span>
             </button>
-            <button type="button" onClick={() => navigate('/screen-logs')} className="hover:text-slate-900 dark:hover:text-slate-100">
+            <button type="button" onClick={() => navigate('/audit?kind=op')} className="hover:text-slate-900 dark:hover:text-slate-100">
               画面操作ログ
             </button>
             <button type="button" onClick={() => navigate('/briefing')} className="hover:text-slate-900 dark:hover:text-slate-100">
@@ -499,7 +499,7 @@ export function OverviewView() {
           ) : audit.length === 0 ? (
             <EmptyState title="監査ログはまだありません" description="ログインや権限変更・操作履歴がここに記録されます。" />
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto mobile-cards">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">

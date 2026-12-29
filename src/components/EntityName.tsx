@@ -156,7 +156,7 @@ export function EntityName({
             e.stopPropagation();
             navigate(route);
           }}
-          className="text-left cursor-pointer border-b border-dotted border-slate-400/70 dark:border-slate-500/70 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-[2px]"
+          className="tap-compact text-left cursor-pointer border-b border-dotted border-slate-400/70 dark:border-slate-500/70 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-[2px]"
         >
           {info.name}
           {showKind && kindLabel && (
@@ -168,7 +168,7 @@ export function EntityName({
           title={`IDをコピー: ${id}`}
           aria-label="IDをコピー"
           onClick={(e) => void handleCopy(e)}
-          className="inline-flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors self-center"
+          className="tap-compact inline-flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors self-center"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3 h-3" />}
         </button>
@@ -186,7 +186,7 @@ export function EntityName({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`text-left cursor-pointer border-b border-dotted border-slate-400/70 dark:border-slate-500/70 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-[2px] ${
+        className={`tap-compact text-left cursor-pointer border-b border-dotted border-slate-400/70 dark:border-slate-500/70 hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-300 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-[2px] ${
           info.known ? '' : 'font-mono'
         }`}
       >

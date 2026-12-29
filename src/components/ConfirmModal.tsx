@@ -38,9 +38,9 @@ export function ConfirmModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-0 sm:p-4 backdrop-blur-[1px]"
     >
-      <div className="panel rounded-xl w-full max-w-md p-6 shadow-xl">
+      <div className="panel w-full h-full max-w-none rounded-none border-0 p-5 overflow-y-auto pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:h-auto sm:max-w-md sm:rounded-xl sm:border sm:p-6 sm:shadow-xl sm:pb-6">
         <h2
           id="confirm-modal-title"
           className="text-base font-semibold text-slate-900 dark:text-slate-100"
@@ -50,7 +50,7 @@ export function ConfirmModal({
         <div className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
           {description}
         </div>
-        <div className="mt-6 flex items-center justify-end gap-2">
+        <div className="mt-6 flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
           <Button variant="secondary" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </Button>

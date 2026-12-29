@@ -79,10 +79,10 @@ export const SSE_INVALIDATE_PREFIXES: Readonly<Record<string, readonly string[]>
   guide: ['/api/v1/guides'],
   session: ['/api/admin/sessions', '/api/admin/tokens'],
   transfer: ['/api/admin/jobs', '/api/admin/devices'],
-  screen_log: ['/api/admin/screen/logs'],
-  job: ['/api/admin/jobs', '/api/v1/jobs'],
+  screen_log: ['/api/admin/screen/logs', '/api/admin/logs'],
+  job: ['/api/admin/jobs', '/api/v1/jobs', '/api/admin/logs'],
   activity: ['/api/admin/activity'],
-  audit: ['/api/admin/audit'],
+  audit: ['/api/admin/audit', '/api/admin/logs'],
 };
 
 /** Returns the cache prefixes to invalidate for an SSE event name ([] when none). */

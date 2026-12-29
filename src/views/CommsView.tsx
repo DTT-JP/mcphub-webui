@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronLeft,
   Lock,
   Mail as MailIcon,
   MessageSquare,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { useLiveEvents } from '../hooks/useLiveEvents';
+import { useIsMobile } from '../hooks/useIsMobile';
 import { HubApiError } from '../lib/api';
 import { parseDomainSsePayload } from '../lib/sse';
 import {
@@ -175,6 +177,9 @@ export function CommsView() {
   const [mailDetailLoading, setMailDetailLoading] = useState(false);
   const [threads, setThreads] = useState<BoardThreadItem[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState('');
+  /** #16 mobile: 2-pane screens show list → tap → full-screen detail → back. */
+  const isMobile = useIsMobile();
+  const [mobileDetail, setMobileDetail] = useState(false);
   const [threadDetail, setThreadDetail] = useState<BoardThreadDetail | null>(null);
   const [threadLoading, setThreadLoading] = useState(false);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
@@ -701,6 +706,7 @@ export function CommsView() {
     if (!focusMailParam || !client) return;
     setTab('mail');
     setSelectedMailId(focusMailParam);
+    setMobileDetail(true);
     if (!v016Fallback) void loadMailDetail(focusMailParam, { skipCache: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusMailParam, client]);
@@ -729,6 +735,7 @@ export function CommsView() {
     setTab('board');
     setSelectedThreadId(focusThreadParam);
     setFocusPostId(focusPostParam);
+    setMobileDetail(true);
     void loadThreadDetail(focusThreadParam, { skipCache: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusThreadParam, focusPostParam, client]);
@@ -746,7 +753,13 @@ export function CommsView() {
   }, [tab, focusPostId, threadDetail]);
 
   const changeTab = (next: CommsTab) => {
+    // #8: 「監査履歴」タブは統合監査ログ（/audit）へ誘導する
+    if (next === 'activity') {
+      navigate('/audit');
+      return;
+    }
     setTab(next);
+    setMobileDetail(false);
     navigate(
       withRouteParams('/comms', route.search, {
         tab: next,
@@ -761,6 +774,7 @@ export function CommsView() {
 
   const selectMail = (id: string) => {
     setSelectedMailId(id);
+    setMobileDetail(true);
     if (!v016Fallback) void loadMailDetail(id);
     navigate(withRouteParams('/comms', route.search, { tab: 'mail', mail: id }), { replace: true });
   };
@@ -769,6 +783,7 @@ export function CommsView() {
     setSelectedThreadId(id);
     setFocusPostId('');
     setReplyToPost(null);
+    setMobileDetail(true);
     void loadThreadDetail(id);
     navigate(withRouteParams('/comms', route.search, { tab: 'board', thread: id, post: undefined }), { replace: true });
   };
@@ -1276,7 +1291,7 @@ export function CommsView() {
             { value: 'calls', label: v016Fallback ? '呼び出し（自分宛）' : '全主体呼び出し', count: calls.length },
             { value: 'mail', label: v016Fallback ? 'メール（自分宛）' : '全主体メール', count: adminMail.length },
             { value: 'board', label: '掲示板', count: threads.length },
-            { value: 'activity', label: '監査履歴', count: auditLoadedRef.current ? activityEntries.length : undefined },
+            { value: 'activity', label: '監査ログ', count: undefined },
           ]}
         />
       </div>
@@ -1537,7 +1552,7 @@ export function CommsView() {
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
             {/* #11 left: folders + unread toggle + new mail */}
-            <aside className="lg:col-span-2 panel rounded-xl p-3 space-y-1" aria-label="メールのフォルダ">
+            <aside className={`${isMobile && mobileDetail ? 'hidden' : ''} lg:col-span-2 panel rounded-xl p-3 space-y-1`} aria-label="メールのフォルダ">
               <p className="px-2 py-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">フォルダ</p>
               {([
                 { value: 'inbox' as const, label: '自分宛て（受信）', icon: MailIcon },
@@ -1584,7 +1599,7 @@ export function CommsView() {
             </aside>
 
             {/* #11 center: list */}
-            <section className="lg:col-span-4 panel rounded-xl overflow-hidden min-w-0">
+            <section className={`${isMobile && mobileDetail ? 'hidden' : ''} lg:col-span-4 panel rounded-xl overflow-hidden min-w-0`}>
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold">
@@ -1681,7 +1696,17 @@ export function CommsView() {
             </section>
 
             {/* #11 right: detail + compose */}
-            <section className="lg:col-span-6 space-y-4 min-w-0">
+            <section className={`${isMobile && !mobileDetail ? 'hidden' : ''} lg:col-span-6 space-y-4 min-w-0`}>
+              {isMobile && (
+                <button
+                  type="button"
+                  onClick={() => setMobileDetail(false)}
+                  className="sm:hidden inline-flex items-center gap-1 min-h-[44px] px-1 -ml-1 text-sm font-medium text-blue-700 dark:text-blue-300"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                  メール一覧へ戻る
+                </button>
+              )}
               {showCompose && (
 <form onSubmit={(e) => void handleSendMail(e)} className="panel rounded-xl p-5 space-y-4">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -2302,7 +2327,7 @@ export function CommsView() {
           )}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <section className="lg:col-span-5 panel rounded-xl overflow-hidden min-w-0">
+            <section className={`${isMobile && mobileDetail ? 'hidden' : ''} lg:col-span-5 panel rounded-xl overflow-hidden min-w-0`}>
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">掲示板スレッド</h2>
                 <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">{threads.length} 件</span>
@@ -2352,7 +2377,17 @@ export function CommsView() {
               )}
             </section>
 
-            <section className="lg:col-span-7 panel rounded-xl overflow-hidden min-w-0">
+            <section className={`${isMobile && !mobileDetail ? 'hidden' : ''} lg:col-span-7 panel rounded-xl overflow-hidden min-w-0`}>
+              {isMobile && (
+                <button
+                  type="button"
+                  onClick={() => setMobileDetail(false)}
+                  className="sm:hidden w-full flex items-center gap-1 min-h-[44px] px-4 border-b border-slate-200 dark:border-slate-800 text-sm font-medium text-blue-700 dark:text-blue-300"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                  スレッド一覧へ戻る
+                </button>
+              )}
               {!selectedThreadId || !threadDetail ? (
                 <EmptyState
                   title="スレッドを選択してください"
@@ -2556,72 +2591,14 @@ export function CommsView() {
       )}
 
       {tab === 'activity' && (
-        <div className="panel rounded-xl overflow-hidden">
-          {auditError && (
-            <div className="p-4">
-              <ErrorNotice title="監査履歴の取得に失敗しました" detail={auditError} onRetry={() => void loadAuditTab(false)} />
-            </div>
-          )}
-          {auditLoading && audit.length === 0 ? (
-            <SkeletonRows rows={4} />
-          ) : activityEntries.length === 0 ? (
-            <EmptyState
-              title="該当する監査アクティビティはありません"
-              description="全主体の呼び出し・メール・掲示板・ファイル・承認イベントが記録されるとここに表示されます。"
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-xs text-slate-500 dark:text-slate-400">
-                    <th className="px-5 py-3 font-medium">時刻</th>
-                    <th className="px-4 py-3 font-medium">主体</th>
-                    <th className="px-4 py-3 font-medium">操作</th>
-                    <th className="px-4 py-3 font-medium">対象</th>
-                    <th className="px-4 py-3 font-medium">結果</th>
-                    <th className="px-5 py-3 font-medium">詳細</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {activityEntries.map((e) => (
-                    <tr key={e.seq} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-5 py-3 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {formatDateTime(e.at)}
-                      </td>
-                      <td className="px-4 py-3 text-xs whitespace-nowrap">
-                        <EntityName id={e.actor_id} />
-                      </td>
-                      <td className="px-4 py-3 font-mono text-xs text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                        {e.action}
-                      </td>
-                      <td className="px-4 py-3 text-xs whitespace-nowrap">
-                        {e.target ? <EntityName id={e.target} /> : '—'}
-                      </td>
-                      <td className="px-4 py-3 text-xs whitespace-nowrap">
-                        <StatusText tone={e.allowed ? 'ok' : 'error'}>
-                          {e.allowed ? '許可' : '拒否/要承認'}
-                        </StatusText>
-                      </td>
-                      <td className="px-5 py-3 text-xs text-slate-600 dark:text-slate-400 max-w-sm truncate" title={e.detail || ''}>
-                        {e.detail || '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          {auditHasMore && !auditLoading && (
-            <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex justify-center">
-              <Button
-                variant="secondary"
-                onClick={() => void loadAuditTab(true)}
-                disabled={loadingMoreKind === 'activity'}
-              >
-                {loadingMoreKind === 'activity' ? '読み込み中...' : 'もっと読み込む'}
-              </Button>
-            </div>
-          )}
+        <div className="panel rounded-xl p-6 text-center space-y-3">
+          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">監査履歴は「監査ログ」に統合しました</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+            画面操作・コマンド実行・メール・呼び出し・掲示板・ファイル・承認・セキュリティを1本の時系列（統合監査ログ）で確認できます。
+          </p>
+          <Button variant="primary" onClick={() => navigate('/audit')}>
+            監査ログを開く
+          </Button>
         </div>
       )}
 

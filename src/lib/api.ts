@@ -80,6 +80,8 @@ import type {
   StopEntry,
   StopScope,
   TokenInfo,
+  UnifiedLogListParams,
+  UnifiedLogListResponse,
   UnlockedKeyMaterial,
   UploadItem,
   VersionedGrants,
@@ -146,6 +148,7 @@ export const CACHEABLE_LIST_PATHS: ReadonlySet<string> = new Set([
   '/api/v1/ai/tasks',
   '/api/v1/board/threads',
   '/api/admin/audit',
+  '/api/admin/logs',
   '/api/admin/activity',
   '/api/admin/screen/logs',
   '/api/v1/directory',
@@ -343,6 +346,8 @@ export interface HubClientAdapter {
   getSettings(opts?: CacheOptions): Promise<SettingsMap>;
   putSettings(patch: Record<string, number>): Promise<SettingsMap>;
   listAudit(params?: AuditListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<AuditEntry>>;
+  /** GET /api/admin/logs — unified audit log (audit + screen_logs, mcphub v0.2.2 #25 / WebUI #8). */
+  listLogs(params?: UnifiedLogListParams, opts?: CacheOptions): Promise<UnifiedLogListResponse>;
 
   // v0.1.8 / v0.2.0 — monitoring timeline, screen logs, briefing, guides & access pre-check
   listActivity(params?: ActivityListParams | Cursor, opts?: CacheOptions): Promise<ListEnvelope<ActivityItem>>;
@@ -2198,6 +2203,21 @@ export class McpHubApiClient implements HubClientAdapter {
   }
 
   // ---- v0.1.8 / v0.2.0 monitoring, briefing, screen logs, guides & access check ----
+
+  /** GET /api/admin/logs — unified audit log (audit + screen_logs). 404/405/501 on older Hubs. */
+  async listLogs(params?: UnifiedLogListParams, opts?: CacheOptions): Promise<UnifiedLogListResponse> {
+    const qs = appendQuery('', {
+      kind: params?.kind,
+      result: params?.result,
+      actor: params?.actor,
+      q: params?.q,
+      limit: params?.limit,
+      before: params?.before === undefined || params?.before === null || params?.before === '' ? undefined : String(params.before),
+      include_read: params?.include_read,
+    });
+    const { data } = await this.request<UnifiedLogListResponse>('GET', `/api/admin/logs${qs}`, opts);
+    return { ...data, items: data.items ?? [] };
+  }
 
   async listActivity(params?: ActivityListParams | Cursor, opts?: CacheOptions): Promise<ListEnvelope<ActivityItem>> {
     const obj = params && typeof params === 'object' ? params : undefined;

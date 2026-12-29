@@ -41,6 +41,24 @@ export function buildRouteUrl(path: string, params?: RouteParams): string {
 }
 
 /**
+ * Legacy `/screen-logs` entry redirected into the unified audit log (#8).
+ * `/screen-logs` → `/audit?kind=op`; a `?log=` / `?device=` / `?actor=` deep link is preserved.
+ */
+export function screenLogsRedirectTarget(search: string): string {
+  const qs = parseRouteSearch(search);
+  const params: RouteParams = { kind: 'op' };
+  const log = (qs.get('log') ?? '').trim();
+  if (log) params.log = log;
+  const device = (qs.get('device') ?? '').trim();
+  if (device) params.device = device;
+  const actor = (qs.get('actor') ?? '').trim();
+  if (actor) params.actor = actor;
+  const job = (qs.get('job') ?? '').trim();
+  if (job) params.job = job;
+  return buildRouteUrl('/audit', params);
+}
+
+/**
  * Updates some query params of a path, preserving the rest of the current query.
  * Passing `undefined`, `null` or `''` removes the key.
  */
@@ -182,7 +200,7 @@ export function refRoute(
     case 'principal':
       return buildRouteUrl('/principals', { principal: cleanId });
     case 'screen_log':
-      return buildRouteUrl('/screen-logs', { log: cleanId });
+      return buildRouteUrl('/audit', { kind: 'op', log: cleanId });
     case 'stop':
       return buildRouteUrl('/stops', { stop: cleanId });
     case 'ai_task':

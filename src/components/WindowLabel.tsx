@@ -53,7 +53,7 @@ export function WindowLabel({
           title={`ウィンドウIDをコピー: ${id}`}
           aria-label="ウィンドウIDをコピー"
           onClick={(e) => void copy(e)}
-          className="inline-flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors self-center shrink-0"
+          className="tap-compact inline-flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors self-center shrink-0"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="w-3 h-3" />}
         </button>

@@ -286,11 +286,11 @@ export function FilePreviewModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="file-preview-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-0 sm:p-4 backdrop-blur-[1px]"
       onClick={onClose}
     >
       <div
-        className="panel rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden"
+        className="panel w-full h-full max-w-none rounded-none border-0 sm:h-auto sm:max-w-4xl sm:max-h-[88vh] sm:rounded-xl sm:border flex flex-col sm:shadow-2xl overflow-hidden pb-[env(safe-area-inset-bottom)] sm:pb-0"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4 px-5 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
@@ -366,7 +366,7 @@ export function FilePreviewModal({
                 バージョン履歴を取得できませんでした（v0.1.6 以降・file.read 権限が必要です）。
               </div>
             ) : (
-              <div className="panel rounded-xl overflow-hidden">
+              <div className="panel rounded-xl overflow-hidden mobile-cards">
                 <table className="w-full text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-left text-slate-500 dark:text-slate-400">
