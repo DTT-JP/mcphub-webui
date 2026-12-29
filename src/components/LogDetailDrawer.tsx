@@ -276,13 +276,13 @@ export function LogDetailDrawer({
   const outputRoute = model.jobId ? buildRouteUrl('/devices', { device: outputDeviceId || undefined, job: model.jobId }) : null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
+    <div className="fixed inset-0 z-50 flex justify-end h-[100dvh] max-h-[100dvh]">
       <div className="fixed inset-0 bg-slate-950/50" onClick={onClose} aria-hidden="true" />
       <aside
         role="dialog"
         aria-modal="true"
         aria-label={`監査ログ ${item.id} の詳細`}
-        className="relative z-10 w-full h-full sm:w-[480px] sm:max-w-[520px] mt-8 sm:mt-0 rounded-t-2xl sm:rounded-none bg-white dark:bg-slate-900 border-t sm:border-t-0 sm:border-l border-slate-200 dark:border-slate-800 shadow-xl flex flex-col min-w-0 overflow-hidden"
+        className="relative z-10 w-full h-[calc(100dvh-2rem)] sm:w-[480px] sm:max-w-[520px] sm:h-full mt-8 sm:mt-0 rounded-t-2xl sm:rounded-none bg-white dark:bg-slate-900 border-t sm:border-t-0 sm:border-l border-slate-200 dark:border-slate-800 shadow-xl flex flex-col min-w-0 overflow-hidden"
       >
         {/* Sticky header */}
         <div className="shrink-0 px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
@@ -335,7 +335,7 @@ export function LogDetailDrawer({
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4 min-w-0">
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-4 py-4 space-y-4 min-w-0 pb-[max(1rem,env(safe-area-inset-bottom))]">
           {/* Screenshot */}
           {hasImage && (
             <section className="space-y-2">

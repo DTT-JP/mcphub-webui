@@ -286,7 +286,7 @@ export function FilePreviewModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="file-preview-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-0 sm:p-4 backdrop-blur-[1px]"
+      className="fixed inset-0 h-[100dvh] max-h-[100dvh] z-50 flex items-center justify-center bg-slate-950/65 p-0 sm:p-4 backdrop-blur-[1px]"
       onClick={onClose}
     >
       <div

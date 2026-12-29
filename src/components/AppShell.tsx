@@ -74,6 +74,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [mobileOpen]);
 
+  // Lock background scroll only while the mobile drawer is open, and always restore on close/unmount.
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const root = document.documentElement;
+    const prevOverflow = root.style.overflow;
+    root.style.overflow = 'hidden';
+    return () => {
+      root.style.overflow = prevOverflow;
+    };
+  }, [mobileOpen]);
+
   const pendingClientAuthCount = (badges?.pending_pairings ?? 0) + (badges?.pending_oauth ?? 0);
   const navItems: NavItem[] = [
     { path: '/', label: '概要', icon: Activity, group: '運用', mobilePrimary: true },
@@ -182,7 +193,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </button>
       </div>
 
-      <nav aria-label="メインナビゲーション" className="flex-1 overflow-y-auto px-3 py-4 space-y-5 overscroll-contain">
+      <nav aria-label="メインナビゲーション" className="flex-1 min-h-0 overflow-y-auto px-3 py-4 space-y-5 overscroll-contain">
         {groups.map((group) => {
           const items = navItems.filter((i) => i.group === group);
           return (
@@ -251,17 +262,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   );
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-x-hidden">
+    <div className="min-h-dvh flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-x-clip">
       {/* Desktop sidebar */}
       <aside className="hidden lg:block w-[248px] shrink-0 sticky top-0 h-screen">
         {sidebarContent}
       </aside>
 
-      {/* Mobile drawer (その他) */}
+      {/* Mobile drawer (その他): sits above the fixed bottom tab bar (z-40) */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-40 lg:hidden flex" role="dialog" aria-modal="true" aria-label="メニュー（その他）">
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex h-[100dvh] max-h-[100dvh]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="メニュー（その他）"
+        >
           <div className="fixed inset-0 bg-slate-950/50" onClick={() => setMobileOpen(false)} aria-hidden="true" />
-          <div className="relative z-10 w-[280px] max-w-[85vw] h-full shadow-xl">{sidebarContent}</div>
+          <div className="relative z-10 w-[280px] max-w-[85vw] h-full max-h-[100dvh] shadow-xl">{sidebarContent}</div>
         </div>
       )}
 
