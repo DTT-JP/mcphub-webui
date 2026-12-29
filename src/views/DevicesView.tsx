@@ -34,6 +34,7 @@ import {
   validateWindowTextInput,
 } from '../lib/rules';
 import { getRouteParam, resolveDeepLinkedWindow, withRouteParams } from '../lib/route';
+import { pickAgentVersion } from '../lib/version';
 import {
   DEVICE_DISPLAY_OPTIONS,
   DEVICE_OS_OPTIONS,
@@ -56,6 +57,7 @@ import {
 } from '../types/mcphub';
 import { ActionDetailBlock } from '../components/ActionDetailBlock';
 import { EntityName } from '../components/EntityName';
+import { LiveScreen } from '../components/LiveScreen';
 import { WindowLabel } from '../components/WindowLabel';
 import { RefLink } from '../components/RefLink';
 import {
@@ -72,6 +74,14 @@ import {
 } from '../components/ui';
 
 type DeviceTab = 'screen' | 'command' | 'files' | 'admin';
+
+function readLocal(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
 
 function parseKeysInput(raw: string): string[] {
   return raw
@@ -189,10 +199,18 @@ export function DevicesView() {
   const [loadingAdminTab, setLoadingAdminTab] = useState(false);
 
   // ---- Live screen monitoring (OFF by default) ----
-  type LiveIntervalMs = 0 | 1000 | 500 | 250;
+  type LiveIntervalMs = 0 | 100 | 200 | 500;
   const [liveIntervalMs, setLiveIntervalMs] = useState<LiveIntervalMs>(0);
   const [livePaused, setLivePaused] = useState(false);
-  const [liveFrame, setLiveFrame] = useState<{ url: string; capture: ScreenshotResult } | null>(null);
+  const [liveMaxWidth, setLiveMaxWidth] = useState<1280 | 1600 | 1920>(() => {
+    const saved = Number(readLocal('mcphub.devices.liveMaxWidth'));
+    return saved === 1280 || saved === 1600 || saved === 1920 ? saved : 1600;
+  });
+  const [liveQuality, setLiveQuality] = useState<'low' | 'medium' | 'high'>(() => {
+    const saved = readLocal('mcphub.devices.liveQuality');
+    return saved === 'low' || saved === 'medium' || saved === 'high' ? saved : 'medium';
+  });
+  const liveFrame = null as { url: string; capture: ScreenshotResult } | null;
   const liveFrameRef = useRef<{ url: string; capture: ScreenshotResult } | null>(null);
   const liveSessionRef = useRef(0);
   const liveFrameTimesRef = useRef<number[]>([]);
@@ -201,19 +219,43 @@ export function DevicesView() {
   const [liveLastUpdated, setLiveLastUpdated] = useState<number | null>(null);
   const [liveErrorCount, setLiveErrorCount] = useState(0);
   const liveConsecutiveErrorsRef = useRef(0);
+  /** Latest live frame capture (written by LiveScreen callback, read by input handlers without re-render). */
+  const latestLiveCaptureRef = useRef<ScreenshotResult | null>(null);
+  const onLiveCapture = useCallback((c: ScreenshotResult) => {
+    latestLiveCaptureRef.current = c;
+  }, []);
 
-  // Clears the last live frame and releases its Blob URL (if any).
-  const clearLiveFrame = useCallback(() => {
-    const last = liveFrameRef.current?.url;
-    if (last && last.startsWith('blob:')) {
-      try {
-        URL.revokeObjectURL(last);
-      } catch {
-        // ignore
-      }
+  // #7: 閲覧のみ (view-only) toggle — default ON for phones/tablets (coarse pointer), OFF for desktop.
+  const [viewOnly, setViewOnly] = useState<boolean>(() => {
+    const saved = readLocal('mcphub.devices.viewOnly');
+    if (saved === 'true') return true;
+    if (saved === 'false') return false;
+    try {
+      return window.matchMedia('(pointer: coarse)').matches;
+    } catch {
+      return false;
     }
-    liveFrameRef.current = null;
-    setLiveFrame(null);
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('mcphub.devices.viewOnly', String(viewOnly));
+    } catch {
+      // ignore quota/private mode
+    }
+  }, [viewOnly]);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('mcphub.devices.liveMaxWidth', String(liveMaxWidth));
+      window.localStorage.setItem('mcphub.devices.liveQuality', liveQuality);
+    } catch {
+      // ignore
+    }
+  }, [liveMaxWidth, liveQuality]);
+  const liveQualityNum = liveQuality === 'low' ? 40 : liveQuality === 'high' ? 90 : 70;
+
+  // Clears the last live capture ref (LiveScreen owns the canvas/bitmaps).
+  const clearLiveFrame = useCallback(() => {
+    latestLiveCaptureRef.current = null;
   }, []);
 
   // ---- Lazy loaded shared files (only when the file-pull picker opens) ----
@@ -440,6 +482,10 @@ export function DevicesView() {
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
   const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
+  const liveActive = liveIntervalMs > 0;
+  // #7: input handlers use the latest live frame's capture_id when live mode is running.
+  const getActiveCapture = (): ScreenshotResult | null =>
+    liveActive && latestLiveCaptureRef.current ? latestLiveCaptureRef.current : capture;
 
   useEffect(() => {
     const caps = capabilitiesByDevice[selectedId];
@@ -455,20 +501,22 @@ export function DevicesView() {
   }, [selectedId, capabilitiesByDevice]);
 
   const screenTargets = useMemo(() => {
-    const monitorSet = new Set<number>([0, 1]);
+    // #7: monitor choices follow the monitors actually reported by the agent's windows.
+    const monitorSet = new Set<number>();
     for (const w of windows) {
       if (typeof w.monitor === 'number' && Number.isInteger(w.monitor) && w.monitor >= 0) {
         monitorSet.add(w.monitor);
       }
     }
+    if (monitorSet.size === 0) monitorSet.add(0);
     const sortedMonitors = Array.from(monitorSet).sort((a, b) => a - b);
     return [
-      { id: 'screen', label: formatWindowLabel('screen'), meta: 'screen · 閲覧専用' },
-      { id: 'screen:all', label: formatWindowLabel('screen:all'), meta: 'screen:all · 閲覧専用' },
+      { id: 'screen', label: formatWindowLabel('screen'), meta: 'screen · 主モニタ全体' },
+      { id: 'screen:all', label: formatWindowLabel('screen:all'), meta: 'screen:all · 全モニタ仮想デスクトップ' },
       ...sortedMonitors.map((idx) => ({
         id: `monitor:${idx}`,
         label: formatWindowLabel(`monitor:${idx}`),
-        meta: `monitor:${idx} · 閲覧専用`,
+        meta: `monitor:${idx} · モニタ ${idx}`,
       })),
     ];
   }, [windows]);
@@ -569,9 +617,7 @@ export function DevicesView() {
       setLastClickCoord(null);
       pushToast({
         tone: 'success',
-        title: isScreenTarget(selectedWindowId)
-          ? '画面全体を撮影しました（閲覧専用）'
-          : 'スクリーンショットを撮影しました',
+        title: isScreenTarget(selectedWindowId) ? '画面全体を撮影しました' : 'スクリーンショットを撮影しました',
         detail: `${res.width}×${res.height} · ${res.capture_id}`,
       });
     } catch (err) {
@@ -711,137 +757,7 @@ export function DevicesView() {
     setLiveLastUpdated(null);
   }, [selectedId, selectedWindowId, clearLiveFrame]);
 
-  // ---- Live screen monitoring (double-buffered, single-flight, auto-pause when hidden) ----
-  useEffect(() => {
-    if (!client || !selectedId || !selectedWindowId || liveIntervalMs === 0) return;
-    let cancelled = false;
-    let timer: number | null = null;
-    let inFlight = false;
-    let backoffMs = 0;
-    const token = ++liveSessionRef.current;
-    const schedule = (ms: number) => {
-      if (!cancelled) timer = window.setTimeout(() => void tick(), ms);
-    };
-
-    const commitFrame = async (res: ScreenshotResult, elapsedMs: number) => {
-      // Build a Blob URL from the frame so the swap is a pure src change.
-      let blobUrl: string | null = null;
-      try {
-        if (res.image_base64) {
-          const binary = atob(res.image_base64);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          blobUrl = URL.createObjectURL(new Blob([bytes], { type: res.mime_type || 'image/png' }));
-        } else if (res.image_url.startsWith('data:')) {
-          const blob = await (await fetch(res.image_url)).blob();
-          blobUrl = URL.createObjectURL(blob);
-        }
-      } catch {
-        blobUrl = null;
-      }
-      const url = blobUrl ?? res.image_url;
-      if (!url) return;
-      // Decode offscreen BEFORE swapping so there is zero blank flash / flicker.
-      await new Promise<void>((resolve) => {
-        const off = new Image();
-        off.onload = () => resolve();
-        off.onerror = () => resolve();
-        off.src = url;
-        if (typeof off.decode === 'function') {
-          off.decode().then(() => resolve()).catch(() => resolve());
-        }
-      });
-      if (cancelled || liveSessionRef.current !== token) {
-        if (blobUrl) {
-          try {
-            URL.revokeObjectURL(blobUrl);
-          } catch {
-            // ignore
-          }
-        }
-        return;
-      }
-      const prevUrl = liveFrameRef.current?.url;
-      const next = { url, capture: res };
-      liveFrameRef.current = next;
-      setLiveFrame(next);
-      setCapture(res);
-      // Revoke the previous Blob URL only after the new frame has been committed.
-      if (prevUrl && prevUrl.startsWith('blob:') && prevUrl !== url) {
-        window.setTimeout(() => {
-          try {
-            URL.revokeObjectURL(prevUrl);
-          } catch {
-            // ignore
-          }
-        }, 1500);
-      }
-      // Telemetry (measured FPS over the last 2 seconds)
-      const now = performance.now();
-      liveFrameTimesRef.current = [...liveFrameTimesRef.current.filter((t) => now - t <= 2000), now];
-      const times = liveFrameTimesRef.current;
-      setLiveFps(times.length >= 2 ? Math.round(((times.length - 1) / ((times[times.length - 1] - times[0]) / 1000)) * 10) / 10 : 0);
-      setLiveLatencyMs(Math.round(elapsedMs));
-      setLiveLastUpdated(Date.now());
-    };
-
-    const tick = async () => {
-      if (cancelled || token !== liveSessionRef.current) return;
-      if (document.visibilityState === 'hidden') {
-        // Auto-pause while the tab is hidden; keep the loop alive and resume when visible.
-        setLivePaused(true);
-        schedule(500);
-        return;
-      }
-      setLivePaused(false);
-      if (inFlight) {
-        schedule(30);
-        return;
-      }
-      const cur = selectedWindowId;
-      if (!cur) return;
-      inFlight = true;
-      const started = performance.now();
-      try {
-        // Single-flight: wait for the current frame before scheduling the next tick.
-        const res = await client.takeScreenshot(selectedId, cur, { live: true });
-        if (cancelled || token !== liveSessionRef.current) return;
-        const fetchElapsed = performance.now() - started;
-        await commitFrame(res, fetchElapsed);
-        if (cancelled || token !== liveSessionRef.current) return;
-        liveConsecutiveErrorsRef.current = 0;
-        backoffMs = 0;
-        // Wait until the current frame (fetch + decode + swap) is done before scheduling the next tick.
-        const remaining = Math.max(0, liveIntervalMs - (performance.now() - started));
-        schedule(remaining);
-      } catch (err) {
-        if (cancelled || token !== liveSessionRef.current) return;
-        liveConsecutiveErrorsRef.current += 1;
-        setLiveErrorCount((c) => c + 1);
-        // Back off gracefully on 429 / transient errors without killing the live session.
-        const payload = (err as { payload?: { status?: number; code?: string } } | null)?.payload;
-        const rateLimited = payload?.status === 429 || payload?.code === 'rate_limited';
-        if (rateLimited) {
-          backoffMs = Math.min(5000, Math.max(backoffMs * 2, liveIntervalMs * 2 || 500));
-        } else {
-          backoffMs = Math.min(3000, Math.max(300, liveIntervalMs));
-        }
-        schedule(backoffMs);
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    setLivePaused(document.visibilityState === 'hidden');
-    setLiveErrorCount(0);
-    liveConsecutiveErrorsRef.current = 0;
-    liveFrameTimesRef.current = [];
-    schedule(0);
-    return () => {
-      cancelled = true;
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [client, selectedId, selectedWindowId, liveIntervalMs]);
+  // #18: live frames are fetched, decoded and drawn inside the memoized <LiveScreen> component.
 
   // Stop / leave live mode -> release the last Blob URL and reset telemetry.
   useEffect(() => {
@@ -868,37 +784,47 @@ export function DevicesView() {
     };
   }, []);
 
-  const handleImageClick = async (e: React.MouseEvent<HTMLImageElement>) => {
-    if (!client || !selectedId || !selectedWindowId || !capture) return;
-    if (isScreenTarget(capture.window_id) || isScreenTarget(selectedWindowId)) {
+  const handleImageClick = async (e: React.MouseEvent<HTMLImageElement | HTMLCanvasElement>) => {
+    if (!client || !selectedId || !selectedWindowId) return;
+    const cap = getActiveCapture();
+    if (!cap) return;
+    if (viewOnly) {
       pushToast({
         tone: 'info',
-        title: '画面全体の撮影は閲覧専用です',
-        detail: 'クリック操作する場合は左のウィンドウ一覧から対象ウィンドウを選んで撮影してください。',
+        title: '「閲覧のみ」がONのためクリックを送信しません',
+        detail: '操作する場合は「閲覧のみ」をOFFにしてください。',
       });
       return;
     }
     const rect = e.currentTarget.getBoundingClientRect();
-    const mapped = clientPixelToWindowPixel(
-      e.clientX - rect.left,
-      e.clientY - rect.top,
-      rect.width,
-      rect.height,
-      capture.width,
-      capture.height,
-    );
+    const fracX = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const fracY = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+    let mapped: { x: number; y: number };
+    if (coordMode === 'normalized') {
+      mapped = { x: Math.round(fracX * 1000), y: Math.round(fracY * 1000) };
+    } else {
+      mapped = clientPixelToWindowPixel(
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        rect.width,
+        rect.height,
+        cap.width,
+        cap.height,
+      );
+    }
     setLastClickCoord(mapped);
     try {
       await client.sendWindowInput(selectedId, selectedWindowId, {
-        capture_id: capture.capture_id,
+        capture_id: cap.capture_id,
         action: clickButton === 'double' ? 'double_click' : 'click',
         button: clickButton === 'double' ? 'left' : clickButton,
         at: { x: mapped.x, y: mapped.y },
+        ...(coordMode === 'normalized' ? { coord_mode: 'normalized' } : {}),
       });
       pushToast({
         tone: 'info',
         title: `クリック送信 (${mapped.x}, ${mapped.y})`,
-        detail: `${clickButton} · capture_id=${capture.capture_id}`,
+        detail: `${clickButton}${coordMode === 'normalized' ? ' · 0..1000 正規化' : ' px'} · capture_id=${cap.capture_id}`,
       });
     } catch (err) {
       handleError(err);
@@ -906,12 +832,13 @@ export function DevicesView() {
   };
 
   const handleSendText = async () => {
-    if (!client || !selectedId || !selectedWindowId || !inputText || isScreenCaptureTarget) return;
-    if (!capture?.capture_id || capture.window_id !== selectedWindowId) {
+    if (!client || !selectedId || !selectedWindowId || !inputText || viewOnly) return;
+    const cap = getActiveCapture();
+    if (!cap?.capture_id || cap.window_id !== selectedWindowId) {
       pushToast({
         tone: 'warning',
-        title: '先に対象ウィンドウを撮影してください',
-        detail: 'mcphub v0.1.5 の入力操作には有効な capture_id が必要です。',
+        title: '先に対象を撮影してください',
+        detail: '文字入力には現在のフレームの capture_id が必要です。',
       });
       return;
     }
@@ -923,7 +850,7 @@ export function DevicesView() {
     }
     try {
       const payload = buildWindowTextInputPayload({
-        captureId: capture.capture_id,
+        captureId: cap.capture_id,
         mode: inputMode,
         text: inputText,
         delayMs: check.delayMs,
@@ -946,12 +873,13 @@ export function DevicesView() {
   };
 
   const handleSendKey = async () => {
-    if (!client || !selectedId || !selectedWindowId || !inputKey || isScreenCaptureTarget) return;
-    if (!capture?.capture_id || capture.window_id !== selectedWindowId) {
+    if (!client || !selectedId || !selectedWindowId || !inputKey || viewOnly) return;
+    const cap = getActiveCapture();
+    if (!cap?.capture_id || cap.window_id !== selectedWindowId) {
       pushToast({
         tone: 'warning',
-        title: '先に対象ウィンドウを撮影してください',
-        detail: 'mcphub v0.1.5 のキー送信には有効な capture_id が必要です。',
+        title: '先に対象を撮影してください',
+        detail: 'キー送信には現在のフレームの capture_id が必要です。',
       });
       return;
     }
@@ -959,7 +887,7 @@ export function DevicesView() {
     if (keys.length === 0) return;
     try {
       await client.sendWindowInput(selectedId, selectedWindowId, {
-        capture_id: capture.capture_id,
+        capture_id: cap.capture_id,
         action: 'keys',
         keys,
       });
@@ -1203,17 +1131,22 @@ export function DevicesView() {
 
   const sendBatchActions = async () => {
     if (!client || !selectedId || !selectedWindowId) return;
+    if (viewOnly) {
+      pushToast({ tone: 'info', title: '「閲覧のみ」がONのため送信しません', detail: '操作する場合は「閲覧のみ」をOFFにしてください。' });
+      return;
+    }
     if (batchActions.length === 0) {
       pushToast({ tone: 'warning', title: '送信するアクションを追加してください' });
       return;
     }
+    const cap = getActiveCapture();
     const needsCapture = batchActions.some(
       (a) => !['mouse_move_rel', 'key_down', 'key_up', 'key_press', 'type_text', 'paste', 'system_action', 'wait'].includes(String(a.action)),
     );
-    if (needsCapture && (!capture?.capture_id || capture.window_id !== selectedWindowId)) {
+    if (needsCapture && (!cap?.capture_id || cap.window_id !== selectedWindowId)) {
       pushToast({
         tone: 'warning',
-        title: '先に対象ウィンドウを原寸撮影してください',
+        title: '先に対象を撮影してください',
         detail: '座標指定アクションを含む場合は capture_id が必要です。',
       });
       return;
@@ -1224,8 +1157,8 @@ export function DevicesView() {
         coord_mode: coordMode,
         actions: batchActions,
       };
-      if (capture?.capture_id && capture.window_id === selectedWindowId) {
-        payload.capture_id = capture.capture_id;
+      if (cap?.capture_id && cap.window_id === selectedWindowId) {
+        payload.capture_id = cap.capture_id;
       }
       await client.sendWindowInput(selectedId, selectedWindowId, payload);
       pushToast({ tone: 'success', title: `${batchActions.length} 件のアクションをまとめて送信しました` });
@@ -1463,6 +1396,8 @@ export function DevicesView() {
                     {devices.map((d) => (
                       <option key={d.id} value={d.id}>
                         {d.name}
+                        {pickAgentVersion(d) ? `（Agent v${pickAgentVersion(d)}）` : '（Agent v—）'}
+                        {d.online === false ? ' · オフライン' : ''}
                       </option>
                     ))}
                   </select>
@@ -1551,10 +1486,10 @@ export function DevicesView() {
                     </span>
                   </>
                 )}
-                {selectedDevice.version && (
+                {pickAgentVersion(selectedDevice) && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">v{selectedDevice.version}</span>
+                    <span className="font-mono tabular-nums">Agent v{pickAgentVersion(selectedDevice)}</span>
                   </>
                 )}
                 {currentSign?.set_by && (
@@ -1781,7 +1716,7 @@ export function DevicesView() {
                     <select
                       aria-label="クリック種別"
                       value={clickButton}
-                      disabled={isScreenCaptureTarget}
+                      disabled={viewOnly}
                       onChange={(e) => setClickButton(e.target.value as typeof clickButton)}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] shrink-0 disabled:opacity-50"
                     >
@@ -1790,6 +1725,21 @@ export function DevicesView() {
                       <option value="right">右クリック</option>
                       <option value="middle">中クリック</option>
                     </select>
+                    <select
+                      aria-label="クリック座標モード"
+                      value={coordMode}
+                      disabled={viewOnly}
+                      onChange={(e) => setCoordMode(e.target.value as 'pixel' | 'normalized')}
+                      title="クリック座標の送り方（pixel: 画像ピクセル / normalized: 0..1000 正規化）"
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] shrink-0 disabled:opacity-50"
+                    >
+                      <option value="pixel">座標: pixel</option>
+                      <option value="normalized">座標: 0..1000 正規化</option>
+                    </select>
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none px-1" title="ONの間はクリック・文字・キー送信を無効にします（誤操作防止）">
+                      <input type="checkbox" checked={viewOnly} onChange={(e) => setViewOnly(e.target.checked)} />
+                      <span>閲覧のみ</span>
+                    </label>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {(['focus', 'minimize', 'maximize', 'restore', 'close'] as const).map((act) => (
@@ -1814,65 +1764,51 @@ export function DevicesView() {
                   </div>
                 </div>
 
-                {/* Live screen monitoring (API polling, OFF by default) */}
+                {/* #18: Live screen monitoring with live settings (resolution / quality / interval) */}
                 <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-medium text-slate-700 dark:text-slate-300">ライブ画面監視</span>
                     <select
                       aria-label="ライブ画面監視の間隔"
                       value={liveIntervalMs}
-                      onChange={(e) => {
-                        const next = Number(e.target.value) as 0 | 1000 | 500 | 250;
-                        setLiveIntervalMs(next);
-                        if (next > 0) {
-                          setLiveErrorCount(0);
-                          setLiveLastUpdated(null);
-                        }
-                      }}
+                      onChange={(e) => setLiveIntervalMs(Number(e.target.value) as 0 | 100 | 200 | 500)}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
                     >
                       <option value={0}>OFF</option>
-                      <option value={1000}>1秒（1 fps）</option>
-                      <option value={500}>0.5秒（2 fps）</option>
-                      <option value={250}>0.25秒（4 fps）</option>
+                      <option value={100}>100ms（最大10 fps）</option>
+                      <option value={200}>200ms（最大5 fps）</option>
+                      <option value={500}>500ms（最大2 fps）</option>
                     </select>
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
-                        liveIntervalMs === 0
-                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                          : livePaused
-                            ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
-                            : 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300'
-                      }`}
+                    <select
+                      aria-label="ライブの解像度（max_width）"
+                      value={liveMaxWidth}
+                      onChange={(e) => setLiveMaxWidth(Number(e.target.value) as 1280 | 1600 | 1920)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
                     >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          liveIntervalMs === 0 ? 'bg-slate-400' : livePaused ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
-                        }`}
-                        aria-hidden="true"
-                      />
-                      {liveIntervalMs === 0 ? '停止' : livePaused ? '一時停止' : '監視中'}
-                    </span>
+                      <option value={1280}>解像度 1280px</option>
+                      <option value={1600}>解像度 1600px</option>
+                      <option value={1920}>解像度 1920px</option>
+                    </select>
+                    <select
+                      aria-label="ライブの画質（JPEG quality）"
+                      value={liveQuality}
+                      onChange={(e) => setLiveQuality(e.target.value as 'low' | 'medium' | 'high')}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
+                    >
+                      <option value="low">品質 低 (40)</option>
+                      <option value="medium">品質 中 (70)</option>
+                      <option value="high">品質 高 (90)</option>
+                    </select>
                     {liveIntervalMs > 0 && (
-                      <>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">実測 {liveFps.toFixed(1)} fps</span>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">遅延 {liveLatencyMs} ms</span>
-                        <span className="text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                          最終更新 {liveLastUpdated ? formatRelativeTime(new Date(liveLastUpdated).toISOString()) : '—'}
-                        </span>
-                        <span className={`text-[11px] font-mono tabular-nums ${liveErrorCount > 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-600 dark:text-slate-300'}`}>
-                          エラー {liveErrorCount} 件
-                        </span>
-                        <Button size="sm" variant="danger" className="ml-auto" onClick={() => setLiveIntervalMs(0)}>
-                          <Square className="w-3 h-3" />
-                          停止
-                        </Button>
-                      </>
+                      <Button size="sm" variant="danger" className="ml-auto" onClick={() => setLiveIntervalMs(0)}>
+                        <Square className="w-3 h-3" />
+                        停止
+                      </Button>
                     )}
                   </div>
                   {liveIntervalMs > 0 && (
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      次のフレームを裏で読み込み・デコードしてから差し替えるため、ちらつきません。タブを隠すと自動で一時停止し、429 や通信エラーはバックオフして自動再開します。
+                      バイナリ（JPEG）受信 → createImageBitmap → canvas 二重バッファで描画します。タブを隠すと自動で一時停止し、429 や通信エラーはバックオフして自動再開します。FPS・遅延は映像の上に表示されます。
                     </p>
                   )}
                 </div>
@@ -1924,41 +1860,44 @@ export function DevicesView() {
                   </Button>
                 </div>
 
-                {isScreenCaptureTarget && (
-                  <p className="text-xs text-slate-600 dark:text-slate-400 rounded-lg bg-slate-100 dark:bg-slate-800/70 px-3 py-2 break-words">
-                    画面全体の撮影（{formatWindowLabel(selectedWindowId)}）は閲覧専用です。クリック・文字入力・ウィンドウ操作を行う場合は、左のウィンドウ一覧から対象ウィンドウを選択してください。
+                {viewOnly && (
+                  <p className="text-xs text-amber-800 dark:text-amber-300 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 px-3 py-2 break-words">
+                    閲覧のみがONです。クリック・文字入力・キー送信は無効になっています（OFFにすると画面全体 {formatWindowLabel(selectedWindowId)} でも操作できます）。ウィンドウ操作（移動・リサイズ・最小化など）は画面全体では利用できません。
                   </p>
                 )}
 
-                {shownCapture || shownLiveFrame ? (
+                {liveIntervalMs > 0 ? (
+                  <LiveScreen
+                    client={client!}
+                    deviceId={selectedId}
+                    windowId={selectedWindowId}
+                    intervalMs={liveIntervalMs}
+                    maxWidth={liveMaxWidth}
+                    quality={liveQualityNum}
+                    onCapture={onLiveCapture}
+                    onImageClick={(e) => void handleImageClick(e)}
+                    viewOnly={viewOnly}
+                  />
+                ) : shownCapture ? (
                   <div className="space-y-2">
                     <div className="overflow-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950">
                       <img
-                        src={shownLiveFrame?.url || shownCapture?.image_url || ''}
-                        alt={`撮影対象 ${(shownLiveFrame?.capture ?? shownCapture)?.window_id ?? selectedWindowId} のスクリーンショット`}
+                        src={shownCapture.image_url}
+                        alt={`撮影対象 ${shownCapture.window_id} のスクリーンショット`}
                         onClick={(e) => void handleImageClick(e)}
-                        className={`w-full h-auto block ${
-                          isScreenTarget((shownLiveFrame?.capture ?? shownCapture)?.window_id ?? selectedWindowId) ? 'cursor-default' : 'cursor-crosshair'
-                        }`}
+                        className={`w-full h-auto block ${viewOnly ? 'cursor-default' : 'cursor-crosshair'}`}
                         referrerPolicy="no-referrer"
                       />
                     </div>
-                    {shownCapture && (
-                      <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 break-words max-w-full">
-                        target: {formatWindowLabel(shownCapture.window_id, windows.find((w) => w.window_id === shownCapture.window_id)?.title, windows.find((w) => w.window_id === shownCapture.window_id)?.process)} · capture_id: {shownCapture.capture_id} · {shownCapture.width}×{shownCapture.height} px
-                        {shownCapture.dpi ? ` · ${shownCapture.dpi} DPI` : ''}
-                        {liveIntervalMs > 0 ? ` · ライブ ${liveFps.toFixed(1)} fps` : ''}
-                        {lastClickCoord ? ` · 直前クリック (${lastClickCoord.x}, ${lastClickCoord.y})` : ''}
-                      </p>
-                    )}
-                  </div>
-                ) : liveIntervalMs > 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-sm text-slate-500 dark:text-slate-400">
-                    ライブ監視を開始しています…（最初のフレームを待機中）
+                    <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 break-words max-w-full">
+                      target: {formatWindowLabel(shownCapture.window_id, windows.find((w) => w.window_id === shownCapture.window_id)?.title, windows.find((w) => w.window_id === shownCapture.window_id)?.process)} · capture_id: {shownCapture.capture_id} · {shownCapture.width}×{shownCapture.height} px
+                      {shownCapture.dpi ? ` · ${shownCapture.dpi} DPI` : ''}
+                      {lastClickCoord ? ` · 直前クリック (${lastClickCoord.x}, ${lastClickCoord.y})` : ''}
+                    </p>
                   </div>
                 ) : (
                   <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 py-16 text-center text-sm text-slate-500 dark:text-slate-400">
-                    左の「画面全体」または「ウィンドウ一覧」から対象を選び、「原寸撮影」を実行してください。ライブ監視を選ぶと自動更新できます。
+                    左の「画面全体」または「ウィンドウ一覧」から対象を選び、「原寸撮影」を実行するかライブ監視を開始してください。
                   </div>
                 )}
 
@@ -1967,7 +1906,7 @@ export function DevicesView() {
                     <select
                       aria-label="文字入力方式"
                       value={inputMode}
-                      disabled={isScreenCaptureTarget}
+                      disabled={viewOnly}
                       onChange={(e) => setInputMode(e.target.value as WindowInputMode)}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none min-h-[36px] shrink-0 disabled:opacity-50"
                     >
@@ -1980,7 +1919,7 @@ export function DevicesView() {
                         <input
                           type="checkbox"
                           checked={restoreClipboard}
-                          disabled={isScreenCaptureTarget}
+                          disabled={viewOnly}
                           onChange={(e) => setRestoreClipboard(e.target.checked)}
                           className="rounded border-slate-300 dark:border-slate-600"
                         />
@@ -1996,7 +1935,7 @@ export function DevicesView() {
                           min={0}
                           max={200}
                           value={typeDelayMs}
-                          disabled={isScreenCaptureTarget}
+                          disabled={viewOnly}
                           onChange={(e) => setTypeDelayMs(e.target.value)}
                           className="w-16 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-blue-500 focus:outline-none disabled:opacity-50"
                         />
@@ -2010,7 +1949,7 @@ export function DevicesView() {
                         type="text"
                         aria-label="入力テキスト"
                         value={inputText}
-                        disabled={isScreenCaptureTarget}
+                        disabled={viewOnly}
                         onChange={(e) => setInputText(e.target.value)}
                         placeholder={
                           inputMode === 'paste'
@@ -2023,7 +1962,7 @@ export function DevicesView() {
                       />
                       <Button
                         variant="secondary"
-                        disabled={!selectedWindowId || !inputText || isScreenCaptureTarget}
+                        disabled={!selectedWindowId || !inputText || viewOnly}
                         onClick={() => void handleSendText()}
                       >
                         {inputMode === 'paste' ? '貼付送信' : inputMode === 'type_keys' ? '打鍵送信' : '文字送信'}
@@ -2034,14 +1973,14 @@ export function DevicesView() {
                         type="text"
                         aria-label="送信キー"
                         value={inputKey}
-                        disabled={isScreenCaptureTarget}
+                        disabled={viewOnly}
                         onChange={(e) => setInputKey(e.target.value)}
                         placeholder="例: Ctrl+C, Return"
                         className={`${inputClass} font-mono`}
                       />
                       <Button
                         variant="secondary"
-                        disabled={!selectedWindowId || !inputKey || isScreenCaptureTarget}
+                        disabled={!selectedWindowId || !inputKey || viewOnly}
                         onClick={() => void handleSendKey()}
                       >
                         キー送信

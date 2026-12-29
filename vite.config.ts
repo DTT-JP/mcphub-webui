@@ -5,7 +5,13 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')) as { version?: string };
+  const webuiVersion = pkg.version || '0.0.0';
   return {
+    // #20: bake the WebUI version into the bundle (sidebar / version comparison panel).
+    define: {
+      __WEBUI_VERSION__: JSON.stringify(webuiVersion),
+    },
     plugins: [
       react(),
       tailwindcss(),

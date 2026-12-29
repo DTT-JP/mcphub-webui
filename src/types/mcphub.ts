@@ -167,6 +167,12 @@ export interface SettingBound {
   default: number;
   min: number;
   max: number;
+  /** mcphub v0.2.2 #36: Japanese display metadata. Optional for older Hubs / sandbox. */
+  title?: string;
+  description?: string;
+  unit?: string;
+  category?: string;
+  deprecated?: boolean;
 }
 
 export type SettingsMap = Record<string, SettingBound>;
@@ -206,7 +212,10 @@ export interface DeviceInfo {
   warning?: string;
   online?: boolean;
   stopped?: boolean;
+  /** Legacy alias. v0.2.2 Hubs send `agent_version` (#30). */
   version?: string;
+  /** Agent binary version reported by mcphub v0.2.2 (#30, #20). */
+  agent_version?: string;
   cpu?: number;
   mem_used?: number;
   mem_total?: number;
@@ -252,6 +261,26 @@ export interface ScreenshotResult {
   image_base64?: string;
   image_url: string;
   captured_at: string;
+  window_title?: string;
+  app?: string;
+}
+
+/** Options for POST .../screenshot (mcphub v0.2.2 #26/#27). */
+export interface ScreenshotOptions {
+  live?: boolean;
+  /** Force a raw binary response (image/*) with X-Mcphub-* metadata headers. */
+  binary?: boolean;
+  format?: 'png' | 'jpeg';
+  /** JPEG quality 1..100 (only for format=jpeg). */
+  quality?: number;
+  /** Downscale so the width is at most this (320..3840). */
+  max_width?: number;
+}
+
+/** A binary live frame: Blob + parsed X-Mcphub-* metadata. */
+export interface LiveScreenshotFrame {
+  blob: Blob;
+  capture: ScreenshotResult;
 }
 
 export interface JobOutputChunk {
@@ -487,8 +516,10 @@ export interface CallListParams extends ListQueryParams {
   to?: string;
 }
 
+export type MailBox = 'inbox' | 'sent' | 'others' | 'all' | 'unread';
+
 export interface MailListParams extends ListQueryParams {
-  box?: 'inbox' | 'sent' | 'all';
+  box?: MailBox;
   thread_id?: string;
   unread_only?: boolean;
   from?: string;
@@ -634,6 +665,12 @@ export interface AdminMailItem {
   cc_names?: Record<string, string>;
   bcc_names?: Record<string, string>;
   is_bcc?: boolean;
+  /** mcphub v0.2.2 #41: Owner already read this mail (as a recipient). */
+  read_by_owner?: boolean;
+  /** mcphub v0.2.2 #41: Number of mails in the same thread (>=1). */
+  thread_count?: number;
+  /** mcphub v0.2.2 #41: Mail carries at least one attachment. */
+  has_attachments?: boolean;
   created_at: string;
 }
 
@@ -730,6 +767,28 @@ export interface AdminFileItem extends SharedFileItem {
   logical_id?: string;
   version?: number;
   is_latest?: boolean;
+  /** Resolved owner display name (v0.2.2 #38 stats / directory fallback). */
+  owner_name?: string;
+}
+
+export interface FileOwnerStats {
+  owner_id: string;
+  owner_name?: string;
+  file_count: number;
+  used_bytes: number;
+}
+
+/** GET /api/admin/files/stats (mcphub v0.2.2 #38). */
+export interface FileStats {
+  limit_bytes: number;
+  used_bytes: number;
+  free_bytes: number;
+  file_count: number;
+  version_count: number;
+  upload_pending_count: number;
+  upload_pending_bytes: number;
+  by_owner: FileOwnerStats[];
+  updated_at?: string;
 }
 
 export interface FileVersionItem {
@@ -861,6 +920,14 @@ export interface BoardThreadItem {
   post_count: number;
   created_at: string;
   updated_at: string;
+  /** Optional last-post preview fields (sandbox / future Hub enrichment, #15). */
+  last_post_excerpt?: string;
+  last_post_author_id?: string;
+  last_post_author_name?: string;
+  last_post_at?: string;
+  /** True when the Owner has unread posts in this thread (#15). */
+  unread?: boolean;
+  unread_count?: number;
 }
 
 export interface BoardPostItem {
@@ -1000,6 +1067,10 @@ export interface AdminBadges {
   unread_calls: number;
   flagged_activity: number;
   active_stops: number;
+  /** mcphub v0.2.2 #42: board threads with unread posts for the Owner (#15). */
+  unread_threads?: number;
+  /** mcphub v0.2.2 #41: unread mails addressed to the Owner. */
+  unread_mail_owner?: number;
 }
 
 export interface ScreenLogItem {
@@ -1076,11 +1147,28 @@ export interface BriefingResponse {
     kind: PrincipalKind;
     board_id?: string;
   };
+  /** mcphub v0.2.2: Hub version included in the briefing (#31/#20). */
+  hub_version?: string;
   unread_calls: number;
   unread_mail: number;
+  unread_threads?: number;
   devices: BriefingDevice[];
   active_stops: BriefingStop[];
   permissions_summary: BriefingPermissionsSummary;
+  /** Headings only (progressive retrieval, v0.2.2 #37). */
+  guides?: GuideSummary[];
+  guides_hint?: string;
+}
+
+/** GET /api/v1/meta (public Hub identity & compatibility, mcphub v0.2.2 #31). */
+export interface HubMeta {
+  name: string;
+  version: string;
+  api_version?: string;
+  min_hubctl_version?: string;
+  min_webui_version?: string;
+  min_agent_version?: string;
+  time?: string;
 }
 
 export interface AccessCheckRequest {
@@ -1101,10 +1189,58 @@ export interface GuideSummary {
   id: string;
   title: string;
   summary: string;
+  when_to_use?: string;
 }
 
 export interface GuideDetail extends GuideSummary {
   body: string;
+  kind?: string;
+  sort_order?: number;
+  version?: number;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+export type GuideProposalStatus = 'pending' | 'approved' | 'rejected' | 'withdrawn';
+
+export interface GuideProposalItem {
+  id: string;
+  guide_id: string;
+  action: 'update' | 'create' | string;
+  base_version: number;
+  title: string;
+  summary: string;
+  when_to_use: string;
+  status: GuideProposalStatus | string;
+  author_id: string;
+  author_name?: string;
+  note: string;
+  created_at: string;
+  decided_by?: string;
+  decided_by_name?: string;
+  decided_at?: string;
+  decision_reason?: string;
+  revised_from?: string;
+  applied_version?: number;
+}
+
+export interface GuideProposalDetail extends GuideProposalItem {
+  body: string;
+  /** Current guide when the proposal targets an existing guide (or null). */
+  current_guide?: GuideDetail | null;
+  /** True when current_guide.version > base_version (#37). */
+  base_version_stale?: boolean;
+}
+
+export interface GuideProposalInput {
+  guide_id?: string;
+  title: string;
+  summary?: string;
+  when_to_use?: string;
+  body: string;
+  base_version?: number;
+  note?: string;
+  revised_from?: string;
 }
 
 export interface ClipboardJobResponse {

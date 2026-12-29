@@ -1,5 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Lock, MessageSquare, Pin, RefreshCw, Send, ShieldAlert, Trash2, Unlock } from 'lucide-react';
+import {
+  Lock,
+  Mail as MailIcon,
+  MessageSquare,
+  Paperclip,
+  Pencil,
+  Pin,
+  Plus,
+  Quote,
+  RefreshCw,
+  Reply,
+  Search,
+  Send,
+  ShieldAlert,
+  Trash2,
+  Unlock,
+} from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { useLiveEvents } from '../hooks/useLiveEvents';
 import { HubApiError } from '../lib/api';
@@ -9,6 +25,7 @@ import {
   filterAuditByPrefixes,
   formatDateTime,
   formatInputActionSummary,
+  formatRelativeTime,
   isUnsupportedApiError,
 } from '../lib/rules';
 import { getRouteParam, parseDetailRef, withRouteParams } from '../lib/route';
@@ -22,11 +39,13 @@ import {
   type AdminMailDetail,
   type AdminMailItem,
   type AuditEntry,
+  type BoardPostItem,
   type BoardThreadDetail,
   type BoardThreadItem,
   type CallItem,
   type CallKind,
   type Cursor,
+  type MailBox,
   type MailPriority,
   type MailRef,
   type MailStatusTag,
@@ -36,6 +55,7 @@ import {
 } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { FilePreviewModal } from '../components/FilePreviewModal';
+import { Markdown } from '../components/Markdown';
 import { RefLink } from '../components/RefLink';
 import { EntityName } from '../components/EntityName';
 import {
@@ -141,7 +161,12 @@ function RecipientCsvPicker({
 export function CommsView() {
   const { client, route, navigate, grantOwnerPermissions, refreshDirectory, refreshBadges, pushToast, handleError } = useHub();
   const tabParam = getRouteParam(route.search, 'tab');
-  const initialTab: CommsTab = tabParam === 'mail' || tabParam === 'board' || tabParam === 'activity' ? tabParam : 'calls';
+  const initialTab: CommsTab =
+    tabParam === 'mail' || tabParam === 'board' || tabParam === 'activity'
+      ? tabParam
+      : route.path === '/board'
+        ? 'board'
+        : 'calls';
   const [tab, setTab] = useState<CommsTab>(initialTab);
   const hasInitialLoadedRef = useRef(false);
   const [calls, setCalls] = useState<CallItem[]>([]);
@@ -215,6 +240,47 @@ export function CommsView() {
   const [mailRefs, setMailRefs] = useState<MailRef[]>([]);
   const [mailAlsoCall, setMailAlsoCall] = useState(true);
   const [mailAttachments, setMailAttachments] = useState<string[]>([]);
+
+  // Mail app-like folders (#11)
+  const [mailBox, setMailBox] = useState<'inbox' | 'sent' | 'others' | 'all'>('inbox');
+  const [mailUnreadOnly, setMailUnreadOnly] = useState(false);
+  const [mailQuery, setMailQuery] = useState('');
+  const [mailQueryApplied, setMailQueryApplied] = useState('');
+  const [showCompose, setShowCompose] = useState(false);
+  const [threadMessages, setThreadMessages] = useState<AdminMailItem[]>([]);
+  const [deleteMailTarget, setDeleteMailTarget] = useState<{ id: string; subject: string } | null>(null);
+  const [deletingMail, setDeletingMail] = useState(false);
+
+  // Board UX (#15)
+  const [boardQuery, setBoardQuery] = useState('');
+  const [boardQueryApplied, setBoardQueryApplied] = useState('');
+  const [replyToPost, setReplyToPost] = useState<BoardPostItem | null>(null);
+  const [deletePostTarget, setDeletePostTarget] = useState<BoardPostItem | null>(null);
+  const [deletingPost, setDeletingPost] = useState(false);
+  // Fallback for Hubs whose thread list has no per-thread unread flag: remember the
+  // updated_at we last opened each thread at (#15).
+  const [localBoardReads, setLocalBoardReads] = useState<Record<string, string>>(() => {
+    try {
+      const raw = window.localStorage.getItem('mcphub.board.readAt');
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const localBoardReadsRef = useRef(localBoardReads);
+  localBoardReadsRef.current = localBoardReads;
+  const markLocalBoardRead = (threadId: string, updatedAt: string) => {
+    setLocalBoardReads((prev) => {
+      const next = { ...prev, [threadId]: updatedAt };
+      try {
+        window.localStorage.setItem('mcphub.board.readAt', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+  const replyTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Board forms
   const [newThreadTitle, setNewThreadTitle] = useState('');
@@ -298,8 +364,17 @@ export function CommsView() {
           ...prev,
         ];
       });
+      // #11: thread messages list in the detail pane (same thread_id).
+      const tid = detail.thread_id || detail.id;
+      try {
+        const th = await client.listAdminMail({ order: 'asc', limit: 50, thread_id: tid }, { skipCache: true });
+        setThreadMessages(th.items ?? []);
+      } catch {
+        setThreadMessages([]);
+      }
     } catch {
       setMailDetail(null);
+      setThreadMessages([]);
     } finally {
       setMailDetailLoading(false);
     }
@@ -311,6 +386,10 @@ export function CommsView() {
     try {
       const detail = await client.getBoardThread(id, 0, opts);
       setThreadDetail(detail);
+      // Opening a thread marks it read on the Hub (#42) — refresh the nav badge.
+      setThreads((prev) => prev.map((t) => (t.id === id ? { ...t, unread: false, unread_count: 0 } : t)));
+      markLocalBoardRead(id, detail.thread.updated_at);
+      void refreshBadges();
     } catch (err) {
       handleError(err);
       setThreadDetail(null);
@@ -359,15 +438,23 @@ export function CommsView() {
       let items: AdminMailItem[] = [];
       let more = false;
       let nextBefore: Cursor | undefined;
+      const box: MailBox = mailUnreadOnly && mailBox === 'all' ? 'unread' : mailBox;
+      const q = mailQueryApplied.trim() || undefined;
       try {
-        const res = await client.listAdminMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined }, opts);
+        const res = await client.listAdminMail(
+          { order: 'desc', limit: 50, before: append ? mailNextBefore : undefined, box, q },
+          opts,
+        );
         items = res.items ?? [];
         more = Boolean(res.has_more);
         nextBefore = res.next_before;
       } catch (err) {
         if (!isUnsupportedApiError(err)) throw err;
         setV016Fallback(true);
-        const legacy = await client.listMail({ order: 'desc', limit: 50, before: append ? mailNextBefore : undefined }, opts);
+        const legacy = await client.listMail(
+          { order: 'desc', limit: 50, before: append ? mailNextBefore : undefined, box: box === 'sent' ? 'sent' : box === 'inbox' || box === 'unread' ? 'inbox' : 'all', q },
+          opts,
+        );
         items = legacy.items.map((m) => ({
           seq: m.seq,
           id: m.id,
@@ -392,9 +479,12 @@ export function CommsView() {
       setMailNextBefore(nextBefore);
       if (!append && items.length > 0) {
         const focus = getRouteParam(route.search, 'mail');
-        const targetId = focus || selectedMailId || items[0].id;
+        const targetId = focus || (items.some((m) => m.id === selectedMailId) ? selectedMailId : items[0].id);
         setSelectedMailId(targetId);
         if (!v016Fallback || focus) void loadMailDetail(targetId);
+      } else if (!append && items.length === 0) {
+        setSelectedMailId('');
+        setMailDetail(null);
       }
     } catch (err) {
       setMailForbidden((prev) => prev || (err instanceof HubApiError && (err.payload.status === 403 || err.payload.code === 'forbidden')));
@@ -414,8 +504,9 @@ export function CommsView() {
     if (!client) return;
     if (append) setLoadingMoreKind('board');
     try {
+      const q = boardQueryApplied.trim() || undefined;
       const res = await client
-        .listBoardThreads({ order: 'desc', limit: 50, before: append ? threadsNextBefore : undefined }, opts)
+        .listBoardThreads({ order: 'desc', limit: 50, before: append ? threadsNextBefore : undefined, q }, opts)
         .catch((err) => {
           if (!isUnsupportedApiError(err)) throw err;
           return { items: [] as BoardThreadItem[], has_more: false, next_before: undefined, next_after: 0 };
@@ -430,9 +521,15 @@ export function CommsView() {
       setThreadsNextBefore(res.next_before);
       if (!append && items.length > 0) {
         const focusThread = getRouteParam(route.search, 'thread');
-        const targetThread = focusThread || selectedThreadId || items[0].id;
-        setSelectedThreadId(targetThread);
-        void loadThreadDetail(targetThread);
+        const targetThread = focusThread && items.some((t) => t.id === focusThread) ? focusThread : items[0].id;
+        setSelectedThreadId((prev) => {
+          if (focusThread) return focusThread;
+          return items.some((t) => t.id === prev) ? prev : targetThread;
+        });
+        if (!focusThread && !selectedThreadId) void loadThreadDetail(targetThread);
+      } else if (!append && items.length === 0) {
+        setSelectedThreadId('');
+        setThreadDetail(null);
       }
     } catch (err) {
       if (append) handleError(err);
@@ -671,8 +768,110 @@ export function CommsView() {
   const selectThread = (id: string) => {
     setSelectedThreadId(id);
     setFocusPostId('');
+    setReplyToPost(null);
     void loadThreadDetail(id);
     navigate(withRouteParams('/comms', route.search, { tab: 'board', thread: id, post: undefined }), { replace: true });
+  };
+
+  // #11: debounce mail/board search text → applied query (server q=).
+  useEffect(() => {
+    const t = window.setTimeout(() => setMailQueryApplied(mailQuery.trim()), 300);
+    return () => window.clearTimeout(t);
+  }, [mailQuery]);
+  useEffect(() => {
+    const t = window.setTimeout(() => setBoardQueryApplied(boardQuery.trim()), 300);
+    return () => window.clearTimeout(t);
+  }, [boardQuery]);
+
+  // #11: reload the mail list whenever the folder, unread-only toggle or search changes.
+  useEffect(() => {
+    if (!client || tab !== 'mail') return;
+    void loadMail(false, { skipCache: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mailBox, mailUnreadOnly, mailQueryApplied]);
+
+  // #15: reload the board threads whenever the search changes.
+  useEffect(() => {
+    if (!client || tab !== 'board') return;
+    void loadThreads(false, { skipCache: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boardQueryApplied]);
+
+  // Deep links from the guide proposal share buttons: ?refType=&refId=&refLabel= / ?callRef=
+  const refIdParam = getRouteParam(route.search, 'refId');
+  const refTypeParam = getRouteParam(route.search, 'refType');
+  const refLabelParam = getRouteParam(route.search, 'refLabel');
+  const callRefParam = getRouteParam(route.search, 'callRef');
+  useEffect(() => {
+    if (!refIdParam) return;
+    setMailRefs((prev) => {
+      if (prev.some((r) => r.id === refIdParam)) return prev;
+      return [...prev, { type: refTypeParam || 'other', id: refIdParam, label: refLabelParam || '' }];
+    });
+    if (tab === 'mail') setShowCompose(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refIdParam, refTypeParam, refLabelParam]);
+  useEffect(() => {
+    if (callRefParam) setCallDetailRef(callRefParam);
+  }, [callRefParam]);
+
+  const handleDeleteMail = async () => {
+    if (!client || !deleteMailTarget) return;
+    setDeletingMail(true);
+    try {
+      await client.adminDeleteMail(deleteMailTarget.id);
+      const removedId = deleteMailTarget.id;
+      setDeleteMailTarget(null);
+      setAdminMail((prev) => prev.filter((m) => m.id !== removedId));
+      if (selectedMailId === removedId) {
+        setSelectedMailId('');
+        setMailDetail(null);
+        setThreadMessages([]);
+      }
+      pushToast({ tone: 'info', title: 'メールを削除しました', detail: deleteMailTarget.subject });
+      void refreshBadges();
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setDeletingMail(false);
+    }
+  };
+
+  const handleDeletePost = async () => {
+    if (!client || !deletePostTarget || !selectedThreadId) return;
+    setDeletingPost(true);
+    try {
+      await client.adminDeleteBoardPost(deletePostTarget.id);
+      const removedId = deletePostTarget.id;
+      setDeletePostTarget(null);
+      if (replyToPost?.id === removedId) setReplyToPost(null);
+      pushToast({ tone: 'info', title: '投稿を削除しました' });
+      await Promise.all([loadThreadDetail(selectedThreadId, { skipCache: true }), loadThreads(false, { skipCache: true })]);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setDeletingPost(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (att: { id: string; name: string }) => {
+    if (!client) return;
+    try {
+      await client.downloadSharedFile(att.id, att.name);
+      pushToast({ tone: 'info', title: '添付ファイルのダウンロードを開始しました', detail: att.name });
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const startQuoteReply = (post: BoardPostItem) => {
+    setReplyToPost(post);
+    window.setTimeout(() => replyTextareaRef.current?.focus(), 0);
+  };
+
+  const jumpToPost = (postId: string) => {
+    const el = document.getElementById(`comms-post-${postId}`);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
   };
 
   const handleGrantComms = async () => {
@@ -868,6 +1067,7 @@ export function CommsView() {
   const startReplyToMail = (detail: AdminMailDetail | null, summary: AdminMailItem | undefined) => {
     const target = detail?.id ?? summary?.id ?? '';
     if (!target) return;
+    setShowCompose(true);
     setMailReplyTo(target);
     setMailThreadId(detail?.thread_id ?? summary?.thread_id ?? target);
     setMailSubject(`Re: ${detail?.subject || summary?.subject || ''}`);
@@ -914,11 +1114,13 @@ export function CommsView() {
     try {
       const res = await client.createBoardPost(selectedThreadId, {
         body: replyBody,
+        reply_to: replyToPost?.id,
         urgency: replyUrgency,
         notify_targets: replyNotify.length > 0 ? replyNotify : undefined,
       });
       setReplyBody('');
       setReplyNotify([]);
+      setReplyToPost(null);
       pushToast({
         tone: 'success',
         title: '返信を投稿しました',
@@ -929,6 +1131,7 @@ export function CommsView() {
         loadThreads(false, { skipCache: true }),
         res.calls && res.calls.length > 0 ? loadCalls(false, { skipCache: true }) : Promise.resolve(),
       ]);
+      void refreshBadges();
     } catch (err) {
       handleError(err);
     }
@@ -962,6 +1165,7 @@ export function CommsView() {
       setDeleteThreadTarget(null);
       setThreads((prev) => prev.filter((x) => x.id !== removedId));
       pushToast({ tone: 'info', title: 'スレッドを削除しました' });
+      void refreshBadges();
     } catch (err) {
       handleError(err);
     } finally {
@@ -969,7 +1173,80 @@ export function CommsView() {
     }
   };
 
+  // #11: folder + unread + local search filtering (server already filters q; this also covers legacy fallback).
+  const visibleMail = useMemo(() => {
+    const q = mailQueryApplied.trim().toLowerCase();
+    return adminMail.filter((m) => {
+      if (mailUnreadOnly && mailBox !== 'all' && m.read_by_owner === true) return false;
+      if (!q) return true;
+      return (
+        (m.subject || '').toLowerCase().includes(q) ||
+        (m.excerpt || '').toLowerCase().includes(q) ||
+        (m.sender_name || m.sender_id || '').toLowerCase().includes(q)
+      );
+    });
+  }, [adminMail, mailUnreadOnly, mailBox, mailQueryApplied]);
+
+  const pinnedThreads = useMemo(() => threads.filter((t) => t.pinned), [threads]);
+  const normalThreads = useMemo(() => threads.filter((t) => !t.pinned), [threads]);
+
   const selectedSummary = adminMail.find((m) => m.id === selectedMailId);
+
+  const renderThreadRow = (t: BoardThreadItem) => {
+    const active = t.id === selectedThreadId;
+    const savedReadAt = localBoardReads[t.id];
+    const locallyUnread =
+      t.unread === undefined &&
+      (savedReadAt === undefined || Date.parse(t.updated_at) > Date.parse(savedReadAt));
+    const unread = t.unread === true || (t.unread_count ?? 0) > 0 || locallyUnread;
+    const lastAuthor = t.last_post_author_name || t.last_post_author_id;
+    return (
+      <li key={t.id}>
+        <button
+          type="button"
+          onClick={() => selectThread(t.id)}
+          className={`w-full text-left px-4 py-3 transition-colors ${
+            active ? 'bg-slate-100 dark:bg-slate-800' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
+            {unread && <span className="w-2 h-2 rounded-full bg-blue-600 dark:bg-blue-400 shrink-0" aria-label="未読" />}
+            {t.pinned && <Pin className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />}
+            {t.locked && <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />}
+            <span className={`truncate ${unread ? 'font-semibold' : ''}`}>{t.title}</span>
+            <span className="ml-auto shrink-0 rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+              返信 {t.post_count}
+            </span>
+          </div>
+          {t.last_post_excerpt && (
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">{t.last_post_excerpt}</p>
+          )}
+          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            {lastAuthor && (
+              <>
+                <span>
+                  最終投稿: <EntityName id={t.last_post_author_id} fallback={t.last_post_author_name} staticOnly />
+                </span>
+                <span>·</span>
+              </>
+            )}
+            {!lastAuthor && (
+              <>
+                <span>
+                  作成者: <EntityName id={t.creator_id} fallback={t.creator_name} staticOnly />
+                </span>
+                <span>·</span>
+              </>
+            )}
+            <span className="font-mono tabular-nums" title={formatDateTime(t.last_post_at || t.updated_at)}>
+              {formatRelativeTime(t.last_post_at || t.updated_at)}
+            </span>
+            {t.unread_count && t.unread_count > 0 ? <span className="text-blue-600 dark:text-blue-400 font-mono">未読 {t.unread_count}</span> : null}
+          </p>
+        </button>
+      </li>
+    );
+  };
 
   return (
     <div>
@@ -1238,7 +1515,7 @@ export function CommsView() {
       )}
 
       {tab === 'mail' && (
-        <div className="space-y-6">
+        <div className="space-y-4">
           {mailForbidden && (
             <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="flex items-start gap-3">
@@ -1258,71 +1535,140 @@ export function CommsView() {
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <section className="lg:col-span-5 panel rounded-xl overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold">{v016Fallback ? '受信箱' : '全主体メール'}</h2>
-                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  {adminMail.length} 件
-                </span>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            {/* #11 left: folders + unread toggle + new mail */}
+            <aside className="lg:col-span-2 panel rounded-xl p-3 space-y-1" aria-label="メールのフォルダ">
+              <p className="px-2 py-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">フォルダ</p>
+              {([
+                { value: 'inbox' as const, label: '自分宛て（受信）', icon: MailIcon },
+                { value: 'sent' as const, label: '送信済み', icon: Send },
+                { value: 'others' as const, label: '他同士', icon: MessageSquare },
+                { value: 'all' as const, label: 'すべて', icon: MessageSquare },
+              ]).map((f) => {
+                const Icon = f.icon;
+                const active = mailBox === f.value;
+                return (
+                  <button
+                    key={f.value}
+                    type="button"
+                    onClick={() => {
+                      setMailBox(f.value);
+                      setMailUnreadOnly(false);
+                    }}
+                    aria-current={active ? 'true' : undefined}
+                    className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs text-left transition-colors ${
+                      active
+                        ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 font-medium'
+                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{v016Fallback && f.value !== 'all' ? f.label.replace('他同士', 'すべて') : f.label}</span>
+                  </button>
+                );
+              })}
+              <label className="flex items-center gap-2 px-2.5 py-2 text-xs text-slate-700 dark:text-slate-300 border-t border-slate-200 dark:border-slate-800 pt-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mailUnreadOnly}
+                  onChange={(e) => setMailUnreadOnly(e.target.checked)}
+                />
+                <span>未読のみ</span>
+              </label>
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                <Button size="sm" variant="primary" className="w-full" onClick={() => setShowCompose((v) => !v)}>
+                  <Pencil className="w-3.5 h-3.5" />
+                  {showCompose ? '作成を閉じる' : '新規メール'}
+                </Button>
+              </div>
+            </aside>
+
+            {/* #11 center: list */}
+            <section className="lg:col-span-4 panel rounded-xl overflow-hidden min-w-0">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold">
+                    {mailBox === 'inbox' ? '自分宛て（受信）' : mailBox === 'sent' ? '送信済み' : mailBox === 'others' ? '他同士' : 'すべて'}
+                    {mailUnreadOnly ? ' · 未読のみ' : ''}
+                  </h2>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {visibleMail.length} 件
+                  </span>
+                </div>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+                  <input
+                    type="search"
+                    aria-label="メールを検索"
+                    value={mailQuery}
+                    onChange={(e) => setMailQuery(e.target.value)}
+                    placeholder="件名・本文・差出人で検索"
+                    className={`${inputClass} pl-8 min-h-[34px] py-1.5 text-xs`}
+                  />
+                </div>
               </div>
               {loading ? (
                 <SkeletonRows rows={3} />
-              ) : adminMail.length === 0 ? (
-                <EmptyState title="メールはありません" description="送受信されたメールがここに表示されます。" />
+              ) : visibleMail.length === 0 ? (
+                <EmptyState
+                  title="このフォルダにメールはありません"
+                  description="フォルダを変えるか、検索条件・未読のみを解除してみてください。"
+                />
               ) : (
                 <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {adminMail.map((m) => (
-                    <li key={m.id}>
-                      <button
-                        type="button"
-                        onClick={() => selectMail(m.id)}
-                        className={`w-full text-left px-4 py-3 transition-colors ${
-                          m.id === selectedMailId
-                            ? 'bg-slate-100 dark:bg-slate-800'
-                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                        }`}
-                      >
-                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                          {m.subject || '(件名なし)'}
-                        </p>
-                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 truncate">
-                          <EntityName id={m.sender_id} fallback={m.sender_name} staticOnly />
-                          {m.recipients.length > 0 && (
-                            <>
-                              {' → '}
-                              {m.recipients.map((rid, idx) => (
-                                <span key={rid}>
-                                  {idx > 0 ? ', ' : ''}
-                                  <EntityName id={rid} fallback={m.to_names?.[rid]} staticOnly />
-                                </span>
-                              ))}
-                            </>
-                          )}
-                        </p>
-                        {(m.priority && m.priority !== 'normal') || m.status_tag ? (
-                          <p className="mt-1 flex flex-wrap gap-1 text-[10px] font-mono">
-                            {m.priority && m.priority !== 'normal' && (
+                  {visibleMail.map((m) => {
+                    const unread = m.read_by_owner === false;
+                    const tcount = m.thread_count ?? 1;
+                    const hasAtt = m.has_attachments === true || (m.attachment_ids?.length ?? 0) > 0 || (m.attachments?.length ?? 0) > 0;
+                    return (
+                      <li key={m.id}>
+                        <button
+                          type="button"
+                          onClick={() => selectMail(m.id)}
+                          className={`w-full text-left px-4 py-3 transition-colors ${
+                            m.id === selectedMailId
+                              ? 'bg-slate-100 dark:bg-slate-800'
+                              : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {unread && <span className="w-2 h-2 rounded-full bg-blue-600 dark:bg-blue-400 shrink-0" aria-label="未読" />}
+                            <span className={`truncate ${unread ? 'font-semibold' : ''}`}>{m.subject || '(件名なし)'}</span>
+                          </div>
+                          <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400 flex items-center gap-1.5 min-w-0">
+                            <EntityName id={m.sender_id} fallback={m.sender_name} staticOnly />
+                            <span className="ml-auto shrink-0 font-mono tabular-nums text-[11px] text-slate-400">
+                              {formatRelativeTime(m.sent_at || m.created_at)}
+                            </span>
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">{m.excerpt}</p>
+                          <p className="mt-1 flex flex-wrap items-center gap-1 text-[10px] font-mono">
+                            {tcount > 1 && (
                               <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
-                                priority:{m.priority}
+                                スレッド {tcount}
+                              </span>
+                            )}
+                            {hasAtt && (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-slate-600 dark:text-slate-300">
+                                <Paperclip className="w-3 h-3" />
+                                添付
+                              </span>
+                            )}
+                            {m.priority && m.priority !== 'normal' && (
+                              <span className="rounded bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                                {m.priority === 'urgent' ? '至急' : m.priority === 'info' ? 'お知らせ' : m.priority}
                               </span>
                             )}
                             {m.status_tag && (
                               <span className="rounded bg-blue-50 dark:bg-blue-950/60 px-1.5 py-0.5 text-blue-700 dark:text-blue-300">
-                                status:{m.status_tag}
+                                {m.status_tag}
                               </span>
                             )}
                           </p>
-                        ) : null}
-                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {m.excerpt}
-                        </p>
-                        <p className="mt-1 text-[11px] font-mono tabular-nums text-slate-400">
-                          {formatDateTime(m.created_at)}
-                        </p>
-                      </button>
-                    </li>
-                  ))}
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
               {mailHasMore && !loading && (
@@ -1334,199 +1680,10 @@ export function CommsView() {
               )}
             </section>
 
-            <section className="lg:col-span-7 space-y-6">
-              {(selectedSummary || mailDetail) && (
-                <article className="panel rounded-xl p-5 space-y-3">
-                  <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                      {mailDetail?.subject || selectedSummary?.subject || '(件名なし)'}
-                    </h2>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5">
-                      <span>
-                        差出人:{' '}
-                        <EntityName
-                          id={mailDetail?.sender_id || selectedSummary?.sender_id}
-                          fallback={mailDetail?.sender_name || selectedSummary?.sender_name}
-                          showKind
-                        />
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono">{labelUrgency(String(mailDetail?.urgency || selectedSummary?.urgency || 'normal'))}</span>
-                      {(mailDetail?.priority || selectedSummary?.priority) && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">優先度:{(mailDetail?.priority || selectedSummary?.priority) === 'normal' ? '通常' : (mailDetail?.priority || selectedSummary?.priority) === 'urgent' ? '至急' : (mailDetail?.priority || selectedSummary?.priority) === 'info' ? 'お知らせ' : mailDetail?.priority || selectedSummary?.priority}</span>
-                        </>
-                      )}
-                      {(mailDetail?.status_tag || selectedSummary?.status_tag) && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">状態:{mailDetail?.status_tag || selectedSummary?.status_tag}</span>
-                        </>
-                      )}
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">{formatDateTime(mailDetail?.created_at || selectedSummary?.created_at)}</span>
-                    </p>
-                    {(mailDetail?.thread_id || mailDetail?.reply_to) && (
-                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
-                        {mailDetail?.thread_id && (
-                          <span>
-                            スレッド:{' '}
-                            <RefLink
-                              type="mail"
-                              id={mailDetail.thread_id}
-                              label={mailDetail.thread_subject || 'スレッドの先頭メール'}
-                              showTypeBadge={false}
-                              showCopy
-                            />
-                          </span>
-                        )}
-                        {mailDetail?.reply_to && (
-                          <span>
-                            返信先:{' '}
-                            <RefLink
-                              type="mail"
-                              id={mailDetail.reply_to}
-                              label={mailDetail.reply_to_subject}
-                              showTypeBadge={false}
-                              showCopy
-                            />
-                          </span>
-                        )}
-                      </p>
-                    )}
-                    {mailDetail && (mailDetail.read_status ?? mailDetail.recipients).length > 0 && (
-                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
-                        <span>宛先・既読:</span>
-                        {(mailDetail.read_status ?? mailDetail.recipients).map((r) => (
-                          <span key={`${r.principal_id}-${r.role ?? 'to'}`} className="inline-flex items-center gap-1">
-                            <span className="font-mono text-[10px] uppercase text-slate-400">{r.role || 'to'}</span>
-                            <EntityName id={r.principal_id} fallback={r.name} />
-                            <span className={r.read ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
-                              ({r.read ? '既読' : '未読'})
-                            </span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {mailDetail && (mailDetail.cc?.length || mailDetail.bcc?.length || mailDetail.refs?.length) ? (
-                      <div className="mt-1.5 space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-                        {mailDetail.cc && mailDetail.cc.length > 0 && (
-                          <p className="flex flex-wrap items-center gap-x-1.5">
-                            CC:
-                            {mailDetail.cc.map((id) => (
-                              <EntityName key={id} id={id} fallback={mailDetail.cc_names?.[id]} />
-                            ))}
-                          </p>
-                        )}
-                        {mailDetail.bcc && mailDetail.bcc.length > 0 && (
-                          <p className="flex flex-wrap items-center gap-x-1.5">
-                            BCC:
-                            {mailDetail.bcc.map((id) => (
-                              <EntityName key={id} id={id} fallback={mailDetail.bcc_names?.[id]} />
-                            ))}
-                          </p>
-                        )}
-                        {mailDetail.refs && mailDetail.refs.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                            <span>参照:</span>
-                            {mailDetail.refs.map((r, i) => (
-                              <RefLink
-                                key={`${r.type}-${r.id}-${i}`}
-                                type={r.type}
-                                id={r.id}
-                                label={r.resolved_label || r.label}
-                                showTypeBadge
-                                showCopy
-                              />
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ) : null}
-                    {(mailDetail || selectedSummary) && (
-                      <div className="mt-2">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          onClick={() =>
-                            startReplyToMail(
-                              mailDetail,
-                              selectedSummary ??
-                                (mailDetail
-                                  ? ({
-                                      id: mailDetail.id,
-                                      sender_id: mailDetail.sender_id,
-                                      sender_name: mailDetail.sender_name,
-                                      subject: mailDetail.subject,
-                                      thread_id: mailDetail.thread_id,
-                                    } as AdminMailItem)
-                                  : undefined),
-                            )
-                          }
-                        >
-                          このメールに返信
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                  {mailDetailLoading ? (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">本文を読み込み中...</p>
-                  ) : (
-                    <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
-                      {mailDetail?.body ?? selectedSummary?.excerpt ?? ''}
-                    </p>
-                  )}
-                  {mailDetail && (mailDetail.attachment_ids?.length > 0 || (mailDetail.attachments?.length ?? 0) > 0) && (
-                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span>添付:</span>
-                      {mailDetail.attachments && mailDetail.attachments.length > 0
-                        ? mailDetail.attachments.map((att) => (
-                            <button
-                              key={att.id}
-                              type="button"
-                              onClick={() =>
-                                setPreviewAttachment({
-                                  id: att.id,
-                                  owner_id: mailDetail.sender_id,
-                                  name: att.name || att.id,
-                                  size: att.size ?? 0,
-                                  sha256: '',
-                                  version: att.version,
-                                })
-                              }
-                              className="text-blue-700 dark:text-blue-300 hover:underline underline-offset-2"
-                              title="クリックしてプレビュー"
-                            >
-                              {att.name || att.id}
-                              {att.version && att.version > 1 ? ` (v${att.version})` : ''}
-                            </button>
-                          ))
-                        : mailDetail.attachment_ids.map((aid) => (
-                            <button
-                              key={aid}
-                              type="button"
-                              onClick={() =>
-                                setPreviewAttachment({
-                                  id: aid,
-                                  owner_id: mailDetail.sender_id,
-                                  name: '添付ファイル',
-                                  size: 0,
-                                  sha256: '',
-                                })
-                              }
-                              className="text-blue-700 dark:text-blue-300 hover:underline underline-offset-2"
-                              title="クリックしてプレビュー"
-                            >
-                              <EntityName id={aid} staticOnly />
-                            </button>
-                          ))}
-                    </div>
-                  )}
-                </article>
-              )}
-
-              <form onSubmit={(e) => void handleSendMail(e)} className="panel rounded-xl p-5 space-y-4">
+            {/* #11 right: detail + compose */}
+            <section className="lg:col-span-6 space-y-4 min-w-0">
+              {showCompose && (
+<form onSubmit={(e) => void handleSendMail(e)} className="panel rounded-xl p-5 space-y-4">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <h2 className="text-sm font-semibold">新規メール送信</h2>
                   <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
@@ -1797,252 +1954,604 @@ export function CommsView() {
                   </Button>
                 </div>
               </form>
+              )}
+
+              {(selectedSummary || mailDetail) && (
+                <article className="panel rounded-xl p-5 space-y-3">
+                  <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 min-w-0 break-words">
+                        {mailDetail?.subject || selectedSummary?.subject || '(件名なし)'}
+                      </h2>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          setDeleteMailTarget({
+                            id: mailDetail?.id || selectedSummary?.id || '',
+                            subject: mailDetail?.subject || selectedSummary?.subject || '',
+                          })
+                        }
+                        aria-label="このメールを削除"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                        削除
+                      </Button>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                      <span>
+                        差出人:{' '}
+                        <EntityName
+                          id={mailDetail?.sender_id || selectedSummary?.sender_id}
+                          fallback={mailDetail?.sender_name || selectedSummary?.sender_name}
+                          showKind
+                        />
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">{labelUrgency(String(mailDetail?.urgency || selectedSummary?.urgency || 'normal'))}</span>
+                      {(mailDetail?.priority || selectedSummary?.priority) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">優先度:{(mailDetail?.priority || selectedSummary?.priority) === 'normal' ? '通常' : (mailDetail?.priority || selectedSummary?.priority) === 'urgent' ? '至急' : (mailDetail?.priority || selectedSummary?.priority) === 'info' ? 'お知らせ' : mailDetail?.priority || selectedSummary?.priority}</span>
+                        </>
+                      )}
+                      {(mailDetail?.status_tag || selectedSummary?.status_tag) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono">状態:{mailDetail?.status_tag || selectedSummary?.status_tag}</span>
+                        </>
+                      )}
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums" title={formatDateTime(mailDetail?.created_at || selectedSummary?.created_at)}>
+                        {formatDateTime(mailDetail?.sent_at || mailDetail?.created_at || selectedSummary?.sent_at || selectedSummary?.created_at)}
+                      </span>
+                    </p>
+                    {/* #11: To / CC / BCC names with RefLink */}
+                    <div className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                      {(mailDetail?.to?.length ?? selectedSummary?.to?.length ?? 0) > 0 && (
+                        <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <span className="text-slate-400 font-mono text-[10px] uppercase">To</span>
+                          {(mailDetail?.to ?? selectedSummary?.to ?? []).map((id) => (
+                            <RefLink key={id} type="principal" id={id} label={mailDetail?.to_names?.[id] || selectedSummary?.to_names?.[id]} showTypeBadge={false} showCopy={false} />
+                          ))}
+                        </p>
+                      )}
+                      {(mailDetail?.cc?.length ?? selectedSummary?.cc?.length ?? 0) > 0 && (
+                        <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <span className="text-slate-400 font-mono text-[10px] uppercase">CC</span>
+                          {(mailDetail?.cc ?? selectedSummary?.cc ?? []).map((id) => (
+                            <RefLink key={id} type="principal" id={id} label={mailDetail?.cc_names?.[id] || selectedSummary?.cc_names?.[id]} showTypeBadge={false} showCopy={false} />
+                          ))}
+                        </p>
+                      )}
+                      {(mailDetail?.bcc?.length ?? selectedSummary?.bcc?.length ?? 0) > 0 && (
+                        <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                          <span className="text-slate-400 font-mono text-[10px] uppercase">BCC</span>
+                          {(mailDetail?.bcc ?? selectedSummary?.bcc ?? []).map((id) => (
+                            <RefLink key={id} type="principal" id={id} label={mailDetail?.bcc_names?.[id] || selectedSummary?.bcc_names?.[id]} showTypeBadge={false} showCopy={false} />
+                          ))}
+                        </p>
+                      )}
+                    </div>
+                    {(mailDetail?.thread_id || mailDetail?.reply_to) && (
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {mailDetail?.thread_id && (
+                          <span>
+                            スレッド:{' '}
+                            <RefLink
+                              type="mail"
+                              id={mailDetail.thread_id}
+                              label={mailDetail.thread_subject || 'スレッドの先頭メール'}
+                              showTypeBadge={false}
+                              showCopy
+                            />
+                          </span>
+                        )}
+                        {mailDetail?.reply_to && (
+                          <span>
+                            返信先:{' '}
+                            <RefLink
+                              type="mail"
+                              id={mailDetail.reply_to}
+                              label={mailDetail.reply_to_subject}
+                              showTypeBadge={false}
+                              showCopy
+                            />
+                          </span>
+                        )}
+                      </p>
+                    )}
+                    {mailDetail && (mailDetail.read_status ?? mailDetail.recipients).length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-400">
+                        <span>宛先・既読:</span>
+                        {(mailDetail.read_status ?? mailDetail.recipients).map((r) => (
+                          <span key={`${r.principal_id}-${r.role ?? 'to'}`} className="inline-flex items-center gap-1">
+                            <span className="font-mono text-[10px] uppercase text-slate-400">{r.role || 'to'}</span>
+                            <EntityName id={r.principal_id} fallback={r.name} />
+                            <span className={r.read ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                              ({r.read ? '既読' : '未読'})
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {mailDetail && (mailDetail.refs?.length ?? 0) > 0 && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        <span>参照:</span>
+                        {mailDetail.refs!.map((r, i) => (
+                          <RefLink
+                            key={`${r.type}-${r.id}-${i}`}
+                            type={r.type}
+                            id={r.id}
+                            label={r.resolved_label || r.label}
+                            showTypeBadge
+                            showCopy
+                          />
+                        ))}
+                      </div>
+                    )}
+                    {(mailDetail || selectedSummary) && (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() =>
+                            startReplyToMail(
+                              mailDetail,
+                              selectedSummary ??
+                                (mailDetail
+                                  ? ({
+                                      id: mailDetail.id,
+                                      sender_id: mailDetail.sender_id,
+                                      sender_name: mailDetail.sender_name,
+                                      subject: mailDetail.subject,
+                                      thread_id: mailDetail.thread_id,
+                                    } as AdminMailItem)
+                                  : undefined),
+                            )
+                          }
+                        >
+                          <Reply className="w-3.5 h-3.5" />
+                          このメールに返信
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                  {mailDetailLoading ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400">本文を読み込み中...</p>
+                  ) : (
+                    <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed break-words">
+                      {mailDetail?.body ?? selectedSummary?.excerpt ?? ''}
+                    </p>
+                  )}
+                  {mailDetail && (mailDetail.attachment_ids?.length > 0 || (mailDetail.attachments?.length ?? 0) > 0) && (
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+                      <Paperclip className="w-3.5 h-3.5" />
+                      <span>添付:</span>
+                      {mailDetail.attachments && mailDetail.attachments.length > 0
+                        ? mailDetail.attachments.map((att) => (
+                            <span key={att.id} className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewAttachment({
+                                    id: att.id,
+                                    owner_id: mailDetail.sender_id,
+                                    name: att.name || att.id,
+                                    size: att.size ?? 0,
+                                    sha256: '',
+                                    version: att.version,
+                                  })
+                                }
+                                className="text-blue-700 dark:text-blue-300 hover:underline underline-offset-2"
+                                title="クリックしてプレビュー"
+                              >
+                                {att.name || att.id}
+                                {att.version && att.version > 1 ? ` (v${att.version})` : ''}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDownloadAttachment({ id: att.id, name: att.name || att.id })}
+                                className="text-[11px] text-slate-500 dark:text-slate-400 hover:underline"
+                              >
+                                ダウンロード
+                              </button>
+                            </span>
+                          ))
+                        : mailDetail.attachment_ids.map((aid) => (
+                            <span key={aid} className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewAttachment({
+                                    id: aid,
+                                    owner_id: mailDetail.sender_id,
+                                    name: '添付ファイル',
+                                    size: 0,
+                                    sha256: '',
+                                  })
+                                }
+                                className="text-blue-700 dark:text-blue-300 hover:underline underline-offset-2"
+                                title="クリックしてプレビュー"
+                              >
+                                <EntityName id={aid} staticOnly />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDownloadAttachment({ id: aid, name: '添付ファイル' })}
+                                className="text-[11px] text-slate-500 dark:text-slate-400 hover:underline"
+                              >
+                                ダウンロード
+                              </button>
+                            </span>
+                          ))}
+                    </div>
+                  )}
+                  {/* #11: messages in the same thread */}
+                  {threadMessages.length > 1 && (
+                    <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                      <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        スレッド内のメール（{threadMessages.length} 件）
+                      </p>
+                      <ul className="space-y-1">
+                        {threadMessages.map((tm) => (
+                          <li key={tm.id}>
+                            <button
+                              type="button"
+                              onClick={() => selectMail(tm.id)}
+                              className={`w-full text-left rounded-md px-2 py-1.5 text-xs flex flex-wrap items-center gap-x-2 gap-y-0.5 ${
+                                tm.id === selectedMailId
+                                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                                  : 'hover:bg-slate-50 dark:hover:bg-slate-800/50 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              <span className="font-medium truncate max-w-full">{tm.subject || '(件名なし)'}</span>
+                              <span className="text-[11px] text-slate-400">
+                                <EntityName id={tm.sender_id} fallback={tm.sender_name} staticOnly />
+                              </span>
+                              <span className="ml-auto font-mono tabular-nums text-[11px] text-slate-400">
+                                {formatRelativeTime(tm.sent_at || tm.created_at)}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </article>
+              )}
+              {!selectedSummary && !mailDetail && !mailDetailLoading && (
+                <div className="panel rounded-xl">
+                  <EmptyState
+                    title="メールを選択してください"
+                    description="中央の一覧からメールを選ぶと、本文・添付・スレッド・返信・削除を操作できます。"
+                  />
+                </div>
+              )}
             </section>
           </div>
         </div>
       )}
 
       {tab === 'board' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <section className="lg:col-span-5 panel rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold">掲示板スレッド</h2>
-              <Button size="sm" variant="secondary" onClick={() => setShowNewThread((v) => !v)}>
-                {showNewThread ? '閉じる' : '新規スレッド'}
-              </Button>
+        <div className="space-y-4">
+          <div className="panel rounded-xl p-3 flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[220px] max-w-md">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="掲示板スレッドを検索"
+                value={boardQuery}
+                onChange={(e) => setBoardQuery(e.target.value)}
+                placeholder="タイトル・本文で検索"
+                className={`${inputClass} pl-8 min-h-[34px] py-1.5 text-xs`}
+              />
             </div>
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">{threads.length} 件</span>
+            <Button size="sm" variant="primary" className="ml-auto" onClick={() => setShowNewThread((v) => !v)}>
+              <Plus className="w-3.5 h-3.5" />
+              {showNewThread ? '閉じる' : '新規スレッド'}
+            </Button>
+          </div>
 
-            {showNewThread && (
-              <form onSubmit={(e) => void handleCreateThread(e)} className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/70 dark:bg-slate-900/40">
-                <Field label="タイトル" htmlFor="board-new-title">
-                  <input id="board-new-title" type="text" value={newThreadTitle} onChange={(e) => setNewThreadTitle(e.target.value)} className={inputClass} required />
-                </Field>
-                <Field label="本文" htmlFor="board-new-body">
-                  <textarea id="board-new-body" rows={3} value={newThreadBody} onChange={(e) => setNewThreadBody(e.target.value)} className={textareaClass} required />
-                </Field>
-                {receivablePrincipals.length > 0 && (
-                  <div>
-                    <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-                      通知先（notify_targets・呼び出し作成）
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {receivablePrincipals.map((p) => {
-                        const checked = newThreadNotify.includes(p.id);
+          {showNewThread && (
+            <form onSubmit={(e) => void handleCreateThread(e)} className="panel rounded-xl p-4 space-y-3">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">新規スレッド</h2>
+              <Field label="タイトル" htmlFor="board-new-title">
+                <input id="board-new-title" type="text" value={newThreadTitle} onChange={(e) => setNewThreadTitle(e.target.value)} className={inputClass} required />
+              </Field>
+              <Field label="本文" htmlFor="board-new-body">
+                <textarea id="board-new-body" rows={3} value={newThreadBody} onChange={(e) => setNewThreadBody(e.target.value)} className={textareaClass} required />
+              </Field>
+              {receivablePrincipals.length > 0 && (
+                <div>
+                  <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                    通知先（呼び出しを作る相手・未選択なら通知なし）
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {receivablePrincipals.map((p) => {
+                      const checked = newThreadNotify.includes(p.id);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          title={`ID: ${p.id}`}
+                          onClick={() => toggleNotifyTarget(p.id, setNewThreadNotify)}
+                          className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                            checked
+                              ? 'border-blue-600 bg-blue-600 text-white'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {p.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <select value={newThreadUrgency} onChange={(e) => setNewThreadUrgency(e.target.value as Urgency)} className={`${inputClass} w-auto`}>
+                  {URGENCY_OPTIONS.map((u) => (
+                    <option key={u} value={u}>{u}</option>
+                  ))}
+                </select>
+                <Button type="submit" size="sm" variant="primary">作成</Button>
+              </div>
+            </form>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+            <section className="lg:col-span-5 panel rounded-xl overflow-hidden min-w-0">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">掲示板スレッド</h2>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">{threads.length} 件</span>
+              </div>
+
+              {loading ? (
+                <SkeletonRows rows={3} />
+              ) : threads.length === 0 ? (
+                <div className="p-6">
+                  <EmptyState
+                    title="掲示板はまだ使われていません"
+                    description="全体共有・方針決定・あとから参照するメモはここ。個別の連絡はメールへ。"
+                  />
+                </div>
+              ) : (
+                <div>
+                  {pinnedThreads.length > 0 && (
+                    <>
+                      <p className="px-4 pt-3 pb-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                        <Pin className="w-3 h-3" /> ピン留め
+                      </p>
+                      <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {pinnedThreads.map((t) => renderThreadRow(t))}
+                      </ul>
+                    </>
+                  )}
+                  {normalThreads.length > 0 && (
+                    <>
+                      {pinnedThreads.length > 0 && (
+                        <p className="px-4 pt-3 pb-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-t border-slate-200 dark:border-slate-800">
+                          スレッド
+                        </p>
+                      )}
+                      <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {normalThreads.map((t) => renderThreadRow(t))}
+                      </ul>
+                    </>
+                  )}
+                </div>
+              )}
+              {threadsHasMore && !loading && (
+                <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex justify-center">
+                  <Button variant="secondary" size="sm" onClick={() => void loadThreads(true)} disabled={loadingMoreKind === 'board'}>
+                    {loadingMoreKind === 'board' ? '読み込み中...' : 'もっと読み込む'}
+                  </Button>
+                </div>
+              )}
+            </section>
+
+            <section className="lg:col-span-7 panel rounded-xl overflow-hidden min-w-0">
+              {!selectedThreadId || !threadDetail ? (
+                <EmptyState
+                  title="スレッドを選択してください"
+                  description="左の一覧からスレッドを開いて閲覧・返信・ピン留め・ロックができます。全体共有・方針決定・あとから参照するメモはここ。個別の連絡はメールへ。"
+                />
+              ) : (
+                <div>
+                  <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                        {threadDetail.thread.pinned && <Pin className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />}
+                        {threadDetail.thread.locked && <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />}
+                        <span className="break-words">{threadDetail.thread.title}</span>
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        作成者: <EntityName id={threadDetail.thread.creator_id} fallback={threadDetail.thread.creator_name} /> ·{' '}
+                        <span className="font-mono tabular-nums">{formatDateTime(threadDetail.thread.created_at)}</span> · {threadDetail.posts.length} 投稿
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          void handleToggleThreadFlag(
+                            { ...threadDetail.thread, post_count: threadDetail.posts.length },
+                            'pinned',
+                          )
+                        }
+                      >
+                        <Pin className="w-3.5 h-3.5" />
+                        {threadDetail.thread.pinned ? 'ピン解除' : 'ピン留め'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() =>
+                          void handleToggleThreadFlag(
+                            { ...threadDetail.thread, post_count: threadDetail.posts.length },
+                            'locked',
+                          )
+                        }
+                      >
+                        {threadDetail.thread.locked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                        {threadDetail.thread.locked ? 'ロック解除' : 'ロック'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          setDeleteThreadTarget({ ...threadDetail.thread, post_count: threadDetail.posts.length })
+                        }
+                        aria-label="スレッドを削除"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                      </Button>
+                    </div>
+                  </div>
+
+                  {threadLoading ? (
+                    <SkeletonRows rows={2} />
+                  ) : (
+                    <ul className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {threadDetail.posts.map((post) => {
+                        const quoted = post.reply_to ? threadDetail.posts.find((p) => p.id === post.reply_to) : undefined;
                         return (
-                          <button
-                            key={p.id}
-                            type="button"
-                            onClick={() => toggleNotifyTarget(p.id, setNewThreadNotify)}
-                            className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
-                              checked
-                                ? 'border-blue-600 bg-blue-600 text-white'
-                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                          <li
+                            key={post.id}
+                            id={`comms-post-${post.id}`}
+                            className={`px-5 py-4 space-y-2 ${
+                              post.id === focusPostId ? 'bg-blue-50/60 dark:bg-blue-950/20 ring-2 ring-inset ring-blue-400/60' : ''
                             }`}
                           >
-                            {p.name}
-                          </button>
+                            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                <EntityName id={post.author_id} fallback={post.author_name} showKind />
+                              </span>
+                              <span className="font-mono tabular-nums" title={formatDateTime(post.created_at)}>
+                                {formatRelativeTime(post.created_at)}
+                              </span>
+                            </div>
+                            {post.reply_to && (
+                              <button
+                                type="button"
+                                onClick={() => jumpToPost(post.reply_to as string)}
+                                className="w-full text-left rounded-lg border-l-2 border-blue-400 dark:border-blue-600 bg-slate-50 dark:bg-slate-900/60 px-3 py-2 text-xs text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70"
+                                title="元の投稿へジャンプ"
+                              >
+                                <span className="flex items-center gap-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 mb-0.5">
+                                  <Quote className="w-3 h-3" />
+                                  引用: {quoted ? <EntityName id={quoted.author_id} fallback={quoted.author_name} staticOnly /> : post.reply_to}
+                                </span>
+                                <span className="line-clamp-2 break-words">{quoted ? quoted.body : '（元の投稿は削除されました）'}</span>
+                              </button>
+                            )}
+                            <Markdown source={post.body} />
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              <Button size="sm" variant="ghost" onClick={() => { setReplyToPost(null); window.setTimeout(() => replyTextareaRef.current?.focus(), 0); }}>
+                                <Reply className="w-3.5 h-3.5" />
+                                返信
+                              </Button>
+                              <Button size="sm" variant="ghost" onClick={() => startQuoteReply(post)}>
+                                <Quote className="w-3.5 h-3.5" />
+                                引用して返信
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="ml-auto"
+                                onClick={() => setDeletePostTarget(post)}
+                                aria-label="この投稿を削除"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
+                                削除
+                              </Button>
+                            </div>
+                          </li>
                         );
                       })}
-                    </div>
-                  </div>
-                )}
-                <div className="flex items-center justify-between gap-2">
-                  <select value={newThreadUrgency} onChange={(e) => setNewThreadUrgency(e.target.value as Urgency)} className={`${inputClass} w-auto`}>
-                    {URGENCY_OPTIONS.map((u) => (
-                      <option key={u} value={u}>{u}</option>
-                    ))}
-                  </select>
-                  <Button type="submit" size="sm" variant="primary">作成</Button>
-                </div>
-              </form>
-            )}
-
-            {loading ? (
-              <SkeletonRows rows={3} />
-            ) : threads.length === 0 ? (
-              <EmptyState title="スレッドはまだありません" description="「新規スレッド」から共有掲示板に投稿できます。" />
-            ) : (
-              <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                {threads.map((t) => (
-                  <li key={t.id}>
-                    <button
-                      type="button"
-                      onClick={() => selectThread(t.id)}
-                      className={`w-full text-left px-4 py-3 transition-colors ${
-                        t.id === selectedThreadId
-                          ? 'bg-slate-100 dark:bg-slate-800'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
-                      }`}
-                    >
-                      <div className="flex items-center gap-1.5 text-sm font-medium text-slate-900 dark:text-slate-100">
-                        {t.pinned && <Pin className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />}
-                        {t.locked && <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />}
-                        <span className="truncate">{t.title}</span>
-                      </div>
-                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
-                        <EntityName id={t.creator_id} fallback={t.creator_name} staticOnly />
-                        <span>·</span>
-                        <span className="font-mono tabular-nums">{t.post_count}件</span>
-                        <span>·</span>
-                        <span className="font-mono tabular-nums">{formatDateTime(t.updated_at)}</span>
-                      </p>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-            {threadsHasMore && !loading && (
-              <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex justify-center">
-                <Button variant="secondary" size="sm" onClick={() => void loadThreads(true)} disabled={loadingMoreKind === 'board'}>
-                  {loadingMoreKind === 'board' ? '読み込み中...' : 'もっと読み込む'}
-                </Button>
-              </div>
-            )}
-          </section>
-
-          <section className="lg:col-span-7 panel rounded-xl overflow-hidden">
-            {!selectedThreadId || !threadDetail ? (
-              <EmptyState
-                title="スレッドを選択してください"
-                description="左の一覧からスレッドを開いて閲覧・返信・ピン留め・ロックができます。"
-              />
-            ) : (
-              <div>
-                <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                      <MessageSquare className="w-4 h-4 text-slate-400 shrink-0" />
-                      <span>{threadDetail.thread.title}</span>
-                    </h2>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      作成者: <EntityName id={threadDetail.thread.creator_id} fallback={threadDetail.thread.creator_name} /> ·{' '}
-                      <span className="font-mono tabular-nums">{formatDateTime(threadDetail.thread.created_at)}</span>
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() =>
-                        void handleToggleThreadFlag(
-                          { ...threadDetail.thread, post_count: threadDetail.posts.length },
-                          'pinned',
-                        )
-                      }
-                    >
-                      <Pin className="w-3.5 h-3.5" />
-                      {threadDetail.thread.pinned ? 'ピン解除' : 'ピン留め'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() =>
-                        void handleToggleThreadFlag(
-                          { ...threadDetail.thread, post_count: threadDetail.posts.length },
-                          'locked',
-                        )
-                      }
-                    >
-                      {threadDetail.thread.locked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
-                      {threadDetail.thread.locked ? 'ロック解除' : 'ロック'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() =>
-                        setDeleteThreadTarget({ ...threadDetail.thread, post_count: threadDetail.posts.length })
-                      }
-                      aria-label="スレッドを削除"
-                    >
-                      <Trash2 className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
-                    </Button>
-                  </div>
-                </div>
-
-                {threadLoading ? (
-                  <SkeletonRows rows={2} />
-                ) : (
-                  <ul className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {threadDetail.posts.map((post) => (
-                      <li
-                        key={post.id}
-                        id={`comms-post-${post.id}`}
-                        className={`px-5 py-4 space-y-1.5 ${
-                          post.id === focusPostId ? 'bg-blue-50/60 dark:bg-blue-950/20 ring-2 ring-inset ring-blue-400/60' : ''
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                          <span className="font-medium text-slate-800 dark:text-slate-200">
-                            <EntityName id={post.author_id} fallback={post.author_name} showKind />
-                          </span>
-                          <span className="font-mono tabular-nums">{formatDateTime(post.created_at)}</span>
-                        </div>
-                        <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
-                          {post.body}
-                        </p>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-
-                <form onSubmit={(e) => void handleReplyPost(e)} className="p-5 border-t border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/50 dark:bg-slate-900/30">
-                  <Field label="返信を投稿（オーナー (Owner) はロック中でも投稿可）" htmlFor="board-reply-body">
-                    <textarea
-                      id="board-reply-body"
-                      rows={3}
-                      value={replyBody}
-                      onChange={(e) => setReplyBody(e.target.value)}
-                      className={textareaClass}
-                      placeholder="返信内容を入力..."
-                      required
-                    />
-                  </Field>
-                  {receivablePrincipals.length > 0 && (
-                    <div>
-                      <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-                        通知先（notify_targets・呼び出し作成）
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {receivablePrincipals.map((p) => {
-                          const checked = replyNotify.includes(p.id);
-                          return (
-                            <button
-                              key={p.id}
-                              type="button"
-                              onClick={() => toggleNotifyTarget(p.id, setReplyNotify)}
-                              className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
-                                checked
-                                  ? 'border-blue-600 bg-blue-600 text-white'
-                                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
-                              }`}
-                            >
-                              {p.name}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
+                      {threadDetail.posts.length === 0 && (
+                        <li className="px-5 py-6 text-center text-xs text-slate-500 dark:text-slate-400">このスレッドにはまだ投稿がありません。</li>
+                      )}
+                    </ul>
                   )}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <select
-                      aria-label="返信の緊急度"
-                      value={replyUrgency}
-                      onChange={(e) => setReplyUrgency(e.target.value as Urgency)}
-                      className={`${inputClass} w-auto text-xs`}
-                    >
-                      {URGENCY_OPTIONS.map((u) => (
-                        <option key={u} value={u}>{u}</option>
-                      ))}
-                    </select>
-                    <Button type="submit" size="sm" variant="primary">
-                      <Send className="w-3.5 h-3.5" />
-                      返信する
-                    </Button>
-                  </div>
-                </form>
-              </div>
-            )}
-          </section>
+
+                  <form onSubmit={(e) => void handleReplyPost(e)} className="p-5 border-t border-slate-200 dark:border-slate-800 space-y-3 bg-slate-50/50 dark:bg-slate-900/30">
+                    {replyToPost && (
+                      <div className="flex items-start justify-between gap-2 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 px-3 py-2 text-xs">
+                        <div className="min-w-0">
+                          <p className="font-medium text-blue-800 dark:text-blue-200">
+                            引用して返信: <EntityName id={replyToPost.author_id} fallback={replyToPost.author_name} staticOnly />
+                          </p>
+                          <p className="mt-0.5 text-blue-700 dark:text-blue-300 line-clamp-2 break-words">{replyToPost.body}</p>
+                        </div>
+                        <button type="button" onClick={() => setReplyToPost(null)} className="text-blue-700 dark:text-blue-300 text-[11px] hover:underline shrink-0">
+                          引用を外す
+                        </button>
+                      </div>
+                    )}
+                    <Field label="返信を投稿（オーナー (Owner) はロック中でも投稿可）" htmlFor="board-reply-body">
+                      <textarea
+                        id="board-reply-body"
+                        ref={replyTextareaRef}
+                        rows={3}
+                        value={replyBody}
+                        onChange={(e) => setReplyBody(e.target.value)}
+                        className={textareaClass}
+                        placeholder={replyToPost ? '引用への返信内容を入力...' : '返信内容を入力...'}
+                        required
+                      />
+                    </Field>
+                    {receivablePrincipals.length > 0 && (
+                      <div>
+                        <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                          通知先（呼び出しを作る相手・未選択なら通知なし）
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {receivablePrincipals.map((p) => {
+                            const checked = replyNotify.includes(p.id);
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                title={`ID: ${p.id}`}
+                                onClick={() => toggleNotifyTarget(p.id, setReplyNotify)}
+                                className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                                  checked
+                                    ? 'border-blue-600 bg-blue-600 text-white'
+                                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                                }`}
+                              >
+                                {p.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <select
+                        aria-label="返信の緊急度"
+                        value={replyUrgency}
+                        onChange={(e) => setReplyUrgency(e.target.value as Urgency)}
+                        className={`${inputClass} w-auto text-xs`}
+                      >
+                        {URGENCY_OPTIONS.map((u) => (
+                          <option key={u} value={u}>{u}</option>
+                        ))}
+                      </select>
+                      <Button type="submit" size="sm" variant="primary">
+                        <Send className="w-3.5 h-3.5" />
+                        {replyToPost ? '引用して返信する' : '返信する'}
+                      </Button>
+                    </div>
+                  </form>
+                </div>
+              )}
+            </section>
+          </div>
         </div>
       )}
 
@@ -2149,6 +2658,26 @@ export function CommsView() {
         busy={deletingThread}
         onConfirm={() => void handleConfirmDeleteThread()}
         onCancel={() => setDeleteThreadTarget(null)}
+      />
+      <ConfirmModal
+        open={Boolean(deleteMailTarget)}
+        title="メールを削除しますか？"
+        description={`「${deleteMailTarget?.subject ?? ''}」を管理者権限で削除します。元に戻せません。`}
+        confirmLabel="削除する"
+        danger
+        busy={deletingMail}
+        onConfirm={() => void handleDeleteMail()}
+        onCancel={() => setDeleteMailTarget(null)}
+      />
+      <ConfirmModal
+        open={Boolean(deletePostTarget)}
+        title="投稿を削除しますか？"
+        description="この掲示板投稿を管理者権限で削除します。引用していた返信は元の投稿なしの表示になります。"
+        confirmLabel="削除する"
+        danger
+        busy={deletingPost}
+        onConfirm={() => void handleDeletePost()}
+        onCancel={() => setDeletePostTarget(null)}
       />
     </div>
   );

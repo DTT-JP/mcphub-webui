@@ -12,6 +12,7 @@ import {
   Lock,
   Mail,
   Menu,
+  MessageSquare,
   Monitor,
   Moon,
   OctagonAlert,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { formatDurationSec } from '../lib/rules';
+import { formatVersionLabel, getWebuiVersion, isVersionMismatch } from '../lib/version';
 
 interface NavItem {
   path: string;
@@ -47,6 +49,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     pendingApprovalsCount,
     activeStopsCount,
     badges,
+    hubMeta,
     sseStatus,
     lockScreen,
     lockSession,
@@ -55,6 +58,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const nextLockLeftSec = Math.min(idleLockLeftSec, maxAuthLeftSec);
+  const webuiVersion = getWebuiVersion();
+  const hubVersion = hubMeta?.version;
+  const versionMismatch = isVersionMismatch(hubVersion, webuiVersion);
 
   const pendingClientAuthCount = (badges?.pending_pairings ?? 0) + (badges?.pending_oauth ?? 0);
   const navItems: NavItem[] = [
@@ -92,6 +98,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       icon: Mail,
       group: 'リソース',
       badge: badges && badges.unread_calls > 0 ? badges.unread_calls : undefined,
+      badgeTone: 'warn',
+    },
+    {
+      path: '/board',
+      label: '掲示板',
+      icon: MessageSquare,
+      group: 'リソース',
+      badge: badges && (badges.unread_threads ?? 0) > 0 ? badges.unread_threads : undefined,
       badgeTone: 'warn',
     },
     { path: '/ai', label: 'AI タスク', icon: Bot, group: 'リソース' },
@@ -203,6 +217,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             {isSandbox ? 'サンプルデータ表示中' : activeProfile?.hubUrl || ''}
           </p>
         </div>
+        <p
+          className={`text-[11px] font-mono tabular-nums truncate ${
+            versionMismatch ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-slate-500 dark:text-slate-400'
+          }`}
+          title={versionMismatch ? 'Hub と WebUI の版が一致しません' : 'Hub と WebUI の版'}
+        >
+          {formatVersionLabel('Hub', hubVersion)} / {formatVersionLabel('WebUI', webuiVersion)}
+        </p>
       </div>
     </div>
   );

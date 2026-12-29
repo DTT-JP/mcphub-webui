@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import type { ReactNode } from 'react';
 import { Button } from './ui';
 
 export function ConfirmModal({
@@ -14,7 +15,7 @@ export function ConfirmModal({
 }: {
   open: boolean;
   title: string;
-  description: string;
+  description: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
@@ -46,9 +47,9 @@ export function ConfirmModal({
         >
           {title}
         </h2>
-        <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+        <div className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
           {description}
-        </p>
+        </div>
         <div className="mt-6 flex items-center justify-end gap-2">
           <Button variant="secondary" onClick={onCancel} disabled={busy}>
             {cancelLabel}

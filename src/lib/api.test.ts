@@ -583,3 +583,123 @@ test('invalidate(prefix) evicts only the matching cached list and advances the g
   assert.equal(counts.stops, 2);
   assert.equal(counts.clients, 2);
 });
+
+test('Wave 3 API contracts: meta, mail box/delete, files/stats, board read/delete post, guide proposals (#11 #13 #14 #15 #20)', async (t) => {
+  const calls: RecordedCall[] = [];
+  const mock = installMockFetch((url, init, body, recs) => {
+    calls.push({ url, method: init.method ?? 'GET', headers: {}, body });
+    if (url.endsWith('/api/v1/auth/challenge')) {
+      const parsed = body ? (JSON.parse(body) as { count?: number }) : {};
+      if (parsed.count) return jsonResponse({ challenges: Array.from({ length: parsed.count }, (_, i) => `ch_${i}`) });
+      return jsonResponse({ challenge: 'ch_single' });
+    }
+    if (url.endsWith('/api/v1/meta')) {
+      return jsonResponse({ name: 'mcphub', version: '0.2.2', api_version: 'v1', min_hubctl_version: '0.2.0', min_webui_version: '0.2.0', min_agent_version: '0.2.0' });
+    }
+    if (url.includes('/api/admin/mail?')) {
+      return jsonResponse({ items: [{ seq: 1, id: 'm1', sender_id: 's1', subject: 'hi', excerpt: 'e', recipients: [], created_at: 't', read_by_owner: false, thread_count: 2, has_attachments: true }] });
+    }
+    if (url.endsWith('/api/admin/mail/m1') && init.method === 'DELETE') return new Response(null, { status: 204 });
+    if (url.endsWith('/api/admin/files/stats')) {
+      return jsonResponse({ limit_bytes: 100, used_bytes: 40, free_bytes: 50, file_count: 2, version_count: 3, upload_pending_count: 1, upload_pending_bytes: 10, by_owner: [{ owner_id: 'o1', owner_name: 'Owner', file_count: 2, used_bytes: 40 }] });
+    }
+    if (url.endsWith('/api/admin/board/posts/p1') && init.method === 'DELETE') return new Response(null, { status: 204 });
+    if (url.endsWith('/api/v1/board/threads/t1/read')) return jsonResponse({ thread_id: 't1', last_read_seq: 5, read_at: 'now' });
+    if (url.includes('/api/v1/guides/proposals?status=pending')) {
+      return jsonResponse({ items: [{ id: 'g1', guide_id: 'mail', action: 'update', base_version: 1, title: 'T', summary: 'S', when_to_use: '', status: 'pending', author_id: 'a1', note: '', created_at: 't' }] });
+    }
+    if (url.endsWith('/api/v1/guides/proposals/g1') && init.method === 'GET') {
+      return jsonResponse({ id: 'g1', guide_id: 'mail', action: 'update', base_version: 1, title: 'T', summary: 'S', when_to_use: '', status: 'pending', author_id: 'a1', note: '', created_at: 't', body: 'B', current_guide: { id: 'mail', title: 'T', summary: 'S', when_to_use: '', body: 'B0', version: 2 }, base_version_stale: true });
+    }
+    if (url.endsWith('/api/admin/guides/proposals/g1/decision')) return jsonResponse({ id: 'g1', status: 'approved' });
+    if (url.endsWith('/api/v1/guides/mail/proposals')) return jsonResponse({ id: 'g2', status: 'pending' });
+    if (url.endsWith('/api/v1/guides/proposals') && init.method === 'POST') return jsonResponse({ id: 'g3', status: 'pending' });
+    if (url.endsWith('/api/v1/guides/proposals/g1/withdraw')) return jsonResponse({ id: 'g1', status: 'withdrawn' });
+    // binary screenshot
+    if (url.includes('/screenshot') && url.includes('binary=true')) {
+      return new Response(new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/jpeg' }), {
+        status: 200,
+        headers: {
+          'content-type': 'image/jpeg',
+          'x-mcphub-capture-id': 'cap_9',
+          'x-mcphub-width': '1280',
+          'x-mcphub-height': '720',
+          'x-mcphub-rect-x': '10',
+          'x-mcphub-rect-y': '20',
+          'x-mcphub-rect-width': '1920',
+          'x-mcphub-rect-height': '1080',
+          'x-mcphub-window-title': 'Win',
+          'x-mcphub-app': 'App',
+        },
+      });
+    }
+    if (url.includes('/screenshot')) {
+      return jsonResponse({ capture_id: 'cap_json', width: 640, height: 480, image_base64: 'AAAA', mime_type: 'image/png' });
+    }
+    return jsonResponse({ code: 'not_found', message: 'nope' }, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 0 });
+
+  const meta = await client.getMeta();
+  assert.equal(meta.version, '0.2.2');
+  assert.equal(meta.min_agent_version, '0.2.0');
+
+  const mail = await client.listAdminMail({ box: 'inbox', q: 'hi', limit: 50 });
+  assert.equal(mail.items[0].read_by_owner, false);
+  assert.equal(mail.items[0].thread_count, 2);
+  assert.equal(mail.items[0].has_attachments, true);
+  const mailCall = calls.find((c) => c.url.includes('/api/admin/mail?'));
+  assert.ok(mailCall?.url.includes('box=inbox'));
+  assert.ok(mailCall?.url.includes('q=hi'));
+  await client.adminDeleteMail('m1');
+  const delMail = calls.find((c) => c.url.endsWith('/api/admin/mail/m1') && c.method === 'DELETE');
+  assert.ok(delMail);
+
+  const stats = await client.getFileStats();
+  assert.equal(stats.upload_pending_bytes, 10);
+  assert.equal(stats.by_owner[0].owner_name, 'Owner');
+
+  await client.adminDeleteBoardPost('p1');
+  assert.ok(calls.some((c) => c.url.endsWith('/api/admin/board/posts/p1') && c.method === 'DELETE'));
+  const read = await client.markBoardThreadRead('t1', 5);
+  assert.equal(read.last_read_seq, 5);
+  const readCall = calls.find((c) => c.url.endsWith('/api/v1/board/threads/t1/read'));
+  assert.deepEqual(JSON.parse(readCall?.body || '{}'), { last_read_seq: 5 });
+
+  const proposals = await client.listGuideProposals({ status: 'pending' });
+  assert.equal(proposals[0].id, 'g1');
+  const pd = await client.getGuideProposal('g1');
+  assert.equal(pd.base_version_stale, true);
+  assert.equal(pd.current_guide?.version, 2);
+  await client.decideGuideProposal('g1', 'approve');
+  const decCall = calls.find((c) => c.url.endsWith('/api/admin/guides/proposals/g1/decision'));
+  assert.deepEqual(JSON.parse(decCall?.body || '{}'), { decision: 'approve' });
+  await client.submitGuideUpdateProposal('mail', { title: 'T', body: 'B' });
+  assert.ok(calls.some((c) => c.url.endsWith('/api/v1/guides/mail/proposals') && c.method === 'POST'));
+  await client.createGuideProposal({ title: 'T', body: 'B' });
+  await client.withdrawGuideProposal('g1');
+
+  // #18 binary live frame
+  const frame = await client.takeLiveScreenshot('d1', 'screen', { live: true, format: 'jpeg', quality: 70, max_width: 1280 });
+  assert.equal(frame.blob.size, 4);
+  assert.equal(frame.capture.capture_id, 'cap_9');
+  assert.equal(frame.capture.width, 1280);
+  assert.equal(frame.capture.height, 720);
+  assert.deepEqual(frame.capture.rect, { x: 10, y: 20, width: 1920, height: 1080 });
+  assert.equal(frame.capture.window_title, 'Win');
+  const binCall = calls.find((c) => c.url.includes('binary=true'));
+  assert.ok(binCall?.url.includes('format=jpeg'));
+  assert.ok(binCall?.url.includes('quality=70'));
+  assert.ok(binCall?.url.includes('max_width=1280'));
+
+  // #18 screenshot options are sent in the JSON body
+  const shot = await client.takeScreenshot('d1', 'win1', { live: true, format: 'jpeg', quality: 55, max_width: 1600 });
+  assert.equal(shot.capture_id, 'cap_json');
+  const shotCall = calls.find((c) => c.url.includes('/screenshot') && !c.url.includes('binary=true'));
+  const shotBody = JSON.parse(shotCall?.body || '{}');
+  assert.equal(shotBody.format, 'jpeg');
+  assert.equal(shotBody.quality, 55);
+  assert.equal(shotBody.max_width, 1600);
+});

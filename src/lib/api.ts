@@ -42,11 +42,17 @@ import type {
   DeviceTransferItem,
   DirectoryEntry,
   FileListParams,
+  FileStats,
   FileVersionItem,
   Grant,
   GuideDetail,
+  GuideProposalDetail,
+  GuideProposalInput,
+  GuideProposalItem,
   GuideSummary,
+  HubMeta,
   IssuedTokenResult,
+  LiveScreenshotFrame,
   JobListParams,
   JobStatus,
   ListEnvelope,
@@ -63,6 +69,7 @@ import type {
   Principal,
   ScreenLogItem,
   ScreenLogListParams,
+  ScreenshotOptions,
   ScreenshotResult,
   SendMailAndCallParams,
   SendMailParams,
@@ -185,6 +192,8 @@ export interface HubClientAdapter {
   invalidate(prefix?: string): void;
   getWhoami(opts?: CacheOptions): Promise<WhoamiInfo>;
   getDirectory(opts?: CacheOptions): Promise<DirectoryEntry[]>;
+  /** GET /api/v1/meta — public Hub version & compatibility floors (#20). */
+  getMeta(opts?: CacheOptions): Promise<HubMeta>;
 
   // Overview (v0.1.6) / dashboard (v0.2.1)
   getAdminOverview(opts?: CacheOptions): Promise<AdminOverview>;
@@ -240,7 +249,9 @@ export interface HubClientAdapter {
   adminCancelJob(jobId: string): Promise<void>;
   getDeviceTransfers(deviceId: string): Promise<DeviceTransferItem[]>;
   listWindows(deviceId: string): Promise<{ job_id?: string; windows: WindowInfo[]; state?: string }>;
-  takeScreenshot(deviceId: string, windowId: string, opts?: { live?: boolean }): Promise<ScreenshotResult>;
+  takeScreenshot(deviceId: string, windowId: string, opts?: ScreenshotOptions): Promise<ScreenshotResult>;
+  /** Raw binary live frame (fetch → blob + X-Mcphub-* headers, #18/#26/#27). */
+  takeLiveScreenshot(deviceId: string, windowId: string, opts?: ScreenshotOptions): Promise<LiveScreenshotFrame>;
   sendWindowInput(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
   setWindowState(deviceId: string, windowId: string, body: Record<string, unknown>): Promise<JobStatus>;
   createCommandJob(deviceId: string, params: { command: string; cwd?: string; elevated?: boolean; timeout_sec?: number; wait_sec?: number; summary?: string; reason?: string }): Promise<JobStatus>;
@@ -260,6 +271,8 @@ export interface HubClientAdapter {
   // Shared files, admin files, versions, text edit & uploads (v0.1.6)
   listSharedFiles(params?: FileListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<SharedFileItem>>;
   listAdminFiles(after?: Cursor, opts?: CacheOptions): Promise<AdminFileItem[]>;
+  /** GET /api/admin/files/stats — storage usage / count / owner breakdown (#13/#38). */
+  getFileStats(opts?: CacheOptions): Promise<FileStats>;
   fetchSharedFileBlob(fileId: string, signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }>;
   fetchAdminFileBlob(fileId: string, signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }>;
   downloadSharedFile(fileId: string, name: string): Promise<void>;
@@ -287,6 +300,8 @@ export interface HubClientAdapter {
   getMail(id: string, opts?: CacheOptions): Promise<MailItem>;
   listAdminMail(params?: MailListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<AdminMailItem>>;
   getAdminMail(id: string, opts?: CacheOptions): Promise<AdminMailDetail>;
+  /** DELETE /api/admin/mail/{id} — Owner deletes a mail (#41, #11). */
+  adminDeleteMail(id: string): Promise<void>;
   sendMail(params: SendMailParams): Promise<SendMailResult>;
   sendMailAndCall(params: SendMailAndCallParams): Promise<MailAndCallResult>;
   listBoardThreads(params?: BoardListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<BoardThreadItem>>;
@@ -295,6 +310,10 @@ export interface HubClientAdapter {
   createBoardPost(threadId: string, params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; thread_id: string; calls?: CreatedCall[] }>;
   adminUpdateBoardThread(id: string, params: { pinned?: boolean; locked?: boolean }): Promise<{ id: string; pinned: boolean; locked: boolean }>;
   adminDeleteBoardThread(id: string): Promise<void>;
+  /** DELETE /api/admin/board/posts/{id} — Owner deletes a single post (#42, #15). */
+  adminDeleteBoardPost(postId: string): Promise<void>;
+  /** POST /api/v1/board/threads/{id}/read — mark a thread read up to a seq (#42, #15). */
+  markBoardThreadRead(threadId: string, lastReadSeq?: number): Promise<{ thread_id: string; last_read_seq: number; read_at: string }>;
 
   // AI tasks & models (v0.1.6 / v0.2.0)
   listAiModels(opts?: CacheOptions): Promise<AiModelsResponse>;
@@ -335,6 +354,13 @@ export interface HubClientAdapter {
   checkAccess(params: AccessCheckRequest): Promise<AccessCheckResult>;
   listGuides(opts?: CacheOptions): Promise<GuideSummary[]>;
   getGuide(id: string, opts?: CacheOptions): Promise<GuideDetail>;
+  // Guide change proposals (mcphub v0.2.2 #37, #14)
+  listGuideProposals(params?: { status?: string; guide_id?: string }, opts?: CacheOptions): Promise<GuideProposalItem[]>;
+  getGuideProposal(id: string, opts?: CacheOptions): Promise<GuideProposalDetail>;
+  createGuideProposal(input: GuideProposalInput): Promise<{ id: string; status: string }>;
+  submitGuideUpdateProposal(guideId: string, input: GuideProposalInput): Promise<{ id: string; status: string }>;
+  withdrawGuideProposal(id: string): Promise<Record<string, unknown>>;
+  decideGuideProposal(id: string, decision: 'approve' | 'reject', reason?: string): Promise<Record<string, unknown>>;
 }
 
 async function parseError(res: Response): Promise<HubApiError> {
@@ -1133,17 +1159,38 @@ export class McpHubApiClient implements HubClientAdapter {
     };
   }
 
-  async takeScreenshot(deviceId: string, windowId: string, opts?: { live?: boolean }): Promise<ScreenshotResult> {
+  private screenshotQuery(opts?: ScreenshotOptions): string {
+    const params = new URLSearchParams();
+    if (opts?.binary) params.set('binary', 'true');
+    if (opts?.format) params.set('format', opts.format);
+    if (opts?.quality && opts.quality > 0) params.set('quality', String(Math.round(opts.quality)));
+    if (opts?.max_width && opts.max_width > 0) params.set('max_width', String(Math.round(opts.max_width)));
+    const q = params.toString();
+    return q ? `?${q}` : '';
+  }
+
+  private screenshotBody(opts?: ScreenshotOptions): Record<string, unknown> {
+    const body: Record<string, unknown> = {};
+    if (opts?.live) body.live = true;
+    if (opts?.format) body.format = opts.format;
+    if (opts?.quality && opts.quality > 0) body.quality = Math.round(opts.quality);
+    if (opts?.max_width && opts.max_width > 0) body.max_width = Math.round(opts.max_width);
+    return body;
+  }
+
+  async takeScreenshot(deviceId: string, windowId: string, opts?: ScreenshotOptions): Promise<ScreenshotResult> {
     const uri = `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot`;
     let data: Record<string, unknown>;
     const liveBody = opts?.live === true && !this.liveScreenshotUnsupported;
+    const richOpts = Boolean(opts?.format || opts?.quality || opts?.max_width);
+    const body = this.screenshotBody({ ...opts, live: liveBody });
     try {
-      ({ data } = await this.request<Record<string, unknown>>('POST', uri, { json: liveBody ? { live: true } : {} }));
+      ({ data } = await this.request<Record<string, unknown>>('POST', uri, { json: body }));
     } catch (err) {
-      // If a stricter Hub rejects the optional live hint, retry once without it.
-      if (liveBody && err instanceof HubApiError && (err.payload.status === 400 || err.payload.status === 422)) {
-        this.liveScreenshotUnsupported = true;
-        ({ data } = await this.request<Record<string, unknown>>('POST', uri, { json: {} }));
+      // If a stricter Hub rejects the optional live / format / quality hints, retry once without them.
+      if ((liveBody || richOpts) && err instanceof HubApiError && (err.payload.status === 400 || err.payload.status === 422)) {
+        if (liveBody) this.liveScreenshotUnsupported = true;
+        ({ data } = await this.request<Record<string, unknown>>('POST', uri, { json: liveBody ? { live: true } : {} }));
       } else {
         throw err;
       }
@@ -1198,6 +1245,118 @@ export class McpHubApiClient implements HubClientAdapter {
       image_base64: imageBase64,
       image_url: imageUrl,
       captured_at: String(data.captured_at ?? new Date().toISOString()),
+      window_title: typeof data.window_title === 'string' ? data.window_title : undefined,
+      app: typeof data.app === 'string' ? data.app : undefined,
+    };
+  }
+
+  /**
+   * Signed POST that reads the raw response body as a Blob (no JSON parsing) and exposes
+   * response headers. Used for the binary screenshot/live-frame path (#18/#26/#27).
+   */
+  private async signedBinaryPost(uriWithQuery: string, jsonBody: unknown, signal?: AbortSignal): Promise<{ blob: Blob; headers: Headers; contentType: string }> {
+    const rawBody = JSON.stringify(jsonBody);
+    const doFetchOnce = async (): Promise<{ blob: Blob; headers: Headers; contentType: string }> => {
+      const challenge = await this.acquireChallenge();
+      const [clientSig, userSig] = await Promise.all([
+        signMcphubRequest(this.keys.clientPrivateKey, 'client', challenge, 'POST', uriWithQuery, rawBody),
+        signMcphubRequest(this.keys.userPrivateKey, 'user', challenge, 'POST', uriWithQuery, rawBody),
+      ]);
+      let res: Response;
+      try {
+        res = await fetch(`${this.hubUrl}${uriWithQuery}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            'X-Challenge': challenge,
+            'X-Client-Signature': clientSig,
+            'X-User-Signature': userSig,
+            'Content-Type': 'application/json',
+          },
+          body: rawBody,
+          signal,
+        });
+      } catch {
+        if (signal?.aborted) {
+          throw new HubApiError({ status: 0, code: 'aborted', message: 'リクエストを中止しました', retryable: false });
+        }
+        throw new HubApiError({ status: 0, code: 'network_error', message: 'Hub へ接続できませんでした', retryable: true });
+      }
+      if (!res.ok) throw await parseError(res);
+      const blob = await res.blob();
+      return { blob, headers: res.headers, contentType: res.headers.get('content-type') || blob.type || '' };
+    };
+    let attempt = 1;
+    let reauthedOnce = false;
+    for (;;) {
+      if (signal?.aborted) {
+        throw new HubApiError({ status: 0, code: 'aborted', message: 'リクエストを中止しました', retryable: false });
+      }
+      try {
+        return await this.withSlot(doFetchOnce);
+      } catch (err) {
+        if (
+          err instanceof HubApiError &&
+          err.payload.code === 'reauth_required' &&
+          this.onReauthRequired &&
+          !reauthedOnce
+        ) {
+          reauthedOnce = true;
+          const ok = await this.onReauthRequired();
+          if (ok) continue;
+        }
+        if (err instanceof HubApiError && err.payload.status === 401) this.notifyUnauthorized(err);
+        if (attempt < this.maxTries && isRetryableApiError(err) && !signal?.aborted) {
+          await this.sleep(this.backoffMs(attempt));
+          attempt += 1;
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  async takeLiveScreenshot(deviceId: string, windowId: string, opts?: ScreenshotOptions): Promise<LiveScreenshotFrame> {
+    const uri =
+      `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot` +
+      this.screenshotQuery({ binary: true, format: opts?.format ?? 'jpeg', quality: opts?.quality, max_width: opts?.max_width });
+    const body: Record<string, unknown> = { binary: true, live: opts?.live !== false };
+    if (opts?.format ?? 'jpeg') body.format = opts?.format ?? 'jpeg';
+    if (opts?.quality && opts.quality > 0) body.quality = Math.round(opts.quality);
+    if (opts?.max_width && opts.max_width > 0) body.max_width = Math.round(opts.max_width);
+    const { blob, headers, contentType } = await this.signedBinaryPost(uri, body);
+    const ct = (contentType || 'image/jpeg').toLowerCase();
+    if (ct.includes('application/json')) {
+      // Hub ignored binary:true (older version) — surface as unsupported so callers can fall back.
+      throw new HubApiError({ status: 404, code: 'not_found', message: 'この Hub はバイナリのライブ画面に未対応です' });
+    }
+    const num = (name: string, fallback = 0) => {
+      const raw = headers.get(name);
+      const n = raw ? Number(raw) : NaN;
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const width = num('X-Mcphub-Width', 1280);
+    const height = num('X-Mcphub-Height', 720);
+    const rect = {
+      x: num('X-Mcphub-Rect-X', 0),
+      y: num('X-Mcphub-Rect-Y', 0),
+      width: num('X-Mcphub-Rect-Width', width),
+      height: num('X-Mcphub-Rect-Height', height),
+    };
+    return {
+      blob,
+      capture: {
+        capture_id: headers.get('X-Mcphub-Capture-Id') || '',
+        window_id: windowId,
+        rect,
+        width,
+        height,
+        mime_type: ct.split(';')[0] || 'image/jpeg',
+        image_url: '',
+        captured_at: new Date().toISOString(),
+        window_title: headers.get('X-Mcphub-Window-Title') || undefined,
+        app: headers.get('X-Mcphub-App') || undefined,
+      },
     };
   }
 
@@ -1660,6 +1819,19 @@ export class McpHubApiClient implements HubClientAdapter {
     return data.items ?? [];
   }
 
+  async getMeta(opts?: CacheOptions): Promise<HubMeta> {
+    const { data } = await this.request<Partial<HubMeta>>('GET', '/api/v1/meta', { skipCache: opts?.skipCache ?? true });
+    return {
+      name: String(data.name ?? 'mcphub'),
+      version: String(data.version ?? ''),
+      api_version: data.api_version,
+      min_hubctl_version: data.min_hubctl_version,
+      min_webui_version: data.min_webui_version,
+      min_agent_version: data.min_agent_version,
+      time: data.time,
+    };
+  }
+
   async getAdminOverview(opts?: CacheOptions): Promise<AdminOverview> {
     const { data } = await this.request<AdminOverview>('GET', '/api/admin/overview', {
       skipCache: opts?.skipCache ?? true,
@@ -1678,6 +1850,8 @@ export class McpHubApiClient implements HubClientAdapter {
       unread_calls: Number(data.unread_calls ?? 0),
       flagged_activity: Number(data.flagged_activity ?? 0),
       active_stops: Number(data.active_stops ?? 0),
+      unread_threads: Number(data.unread_threads ?? 0),
+      unread_mail_owner: Number(data.unread_mail_owner ?? 0),
     };
   }
 
@@ -1744,6 +1918,23 @@ export class McpHubApiClient implements HubClientAdapter {
     const qs = buildListQuery(after);
     const { data } = await this.request<{ items: AdminFileItem[] }>('GET', `/api/admin/files${qs}`, opts);
     return data.items ?? [];
+  }
+
+  async getFileStats(opts?: CacheOptions): Promise<FileStats> {
+    const { data } = await this.request<Partial<FileStats>>('GET', '/api/admin/files/stats', {
+      skipCache: opts?.skipCache ?? true,
+    });
+    return {
+      limit_bytes: Number(data.limit_bytes ?? 0),
+      used_bytes: Number(data.used_bytes ?? 0),
+      free_bytes: Number(data.free_bytes ?? 0),
+      file_count: Number(data.file_count ?? 0),
+      version_count: Number(data.version_count ?? 0),
+      upload_pending_count: Number(data.upload_pending_count ?? 0),
+      upload_pending_bytes: Number(data.upload_pending_bytes ?? 0),
+      by_owner: Array.isArray(data.by_owner) ? data.by_owner : [],
+      updated_at: data.updated_at,
+    };
   }
 
   async fetchAdminFileBlob(fileId: string, signal?: AbortSignal): Promise<{ blob: Blob; contentType: string }> {
@@ -1827,6 +2018,8 @@ export class McpHubApiClient implements HubClientAdapter {
       to: obj?.to,
       thread_id: obj?.thread_id,
       ai_to_ai: obj?.ai_to_ai,
+      // mcphub v0.2.2 #41: inbox | sent | others | all | unread (Owner-based filtering).
+      box: obj?.box,
     });
     const { data } = await this.request<PaginatedResponse<AdminMailItem>>('GET', `/api/admin/mail${qs}`, opts);
     return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
@@ -1837,6 +2030,10 @@ export class McpHubApiClient implements HubClientAdapter {
       skipCache: opts?.skipCache ?? true,
     });
     return data;
+  }
+
+  async adminDeleteMail(id: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/mail/${encodeURIComponent(id)}`);
   }
 
   async sendMailAndCall(params: SendMailAndCallParams): Promise<MailAndCallResult> {
@@ -1910,6 +2107,21 @@ export class McpHubApiClient implements HubClientAdapter {
 
   async adminDeleteBoardThread(id: string): Promise<void> {
     await this.request<void>('DELETE', `/api/admin/board/threads/${encodeURIComponent(id)}`);
+  }
+
+  async adminDeleteBoardPost(postId: string): Promise<void> {
+    await this.request<void>('DELETE', `/api/admin/board/posts/${encodeURIComponent(postId)}`);
+  }
+
+  async markBoardThreadRead(threadId: string, lastReadSeq?: number): Promise<{ thread_id: string; last_read_seq: number; read_at: string }> {
+    const body: Record<string, unknown> = {};
+    if (typeof lastReadSeq === 'number' && lastReadSeq > 0) body.last_read_seq = lastReadSeq;
+    const { data } = await this.request<{ thread_id: string; last_read_seq: number; read_at: string }>(
+      'POST',
+      `/api/v1/board/threads/${encodeURIComponent(threadId)}/read`,
+      { json: body },
+    );
+    return data;
   }
 
   async listAiModels(opts?: CacheOptions): Promise<AiModelsResponse> {
@@ -2250,8 +2462,10 @@ export class McpHubApiClient implements HubClientAdapter {
         kind: data.me?.kind ?? 'admin',
         board_id: data.me?.board_id,
       },
+      hub_version: data.hub_version,
       unread_calls: Number(data.unread_calls ?? 0),
       unread_mail: Number(data.unread_mail ?? 0),
+      unread_threads: Number(data.unread_threads ?? 0),
       devices: data.devices ?? [],
       active_stops: data.active_stops ?? [],
       permissions_summary: {
@@ -2259,6 +2473,8 @@ export class McpHubApiClient implements HubClientAdapter {
         approve: data.permissions_summary?.approve ?? [],
         deny: data.permissions_summary?.deny ?? [],
       },
+      guides: data.guides,
+      guides_hint: data.guides_hint,
     };
   }
 
@@ -2279,6 +2495,66 @@ export class McpHubApiClient implements HubClientAdapter {
     const { data } = await this.request<GuideDetail>('GET', `/api/v1/guides/${encodeURIComponent(id)}`, {
       skipCache: opts?.skipCache ?? true,
     });
+    return data;
+  }
+
+  // ---- Guide change proposals (v0.2.2 #37, #14) ----
+
+  async listGuideProposals(params?: { status?: string; guide_id?: string }, opts?: CacheOptions): Promise<GuideProposalItem[]> {
+    const params2 = new URLSearchParams();
+    if (params?.status) params2.set('status', params.status);
+    if (params?.guide_id) params2.set('guide_id', params.guide_id);
+    const q = params2.toString();
+    const { data } = await this.request<{ items?: GuideProposalItem[] }>(
+      'GET',
+      `/api/v1/guides/proposals${q ? `?${q}` : ''}`,
+      { skipCache: opts?.skipCache ?? true },
+    );
+    return data.items ?? [];
+  }
+
+  async getGuideProposal(id: string, opts?: CacheOptions): Promise<GuideProposalDetail> {
+    const { data } = await this.request<GuideProposalDetail>(
+      'GET',
+      `/api/v1/guides/proposals/${encodeURIComponent(id)}`,
+      { skipCache: opts?.skipCache ?? true },
+    );
+    return data;
+  }
+
+  async createGuideProposal(input: GuideProposalInput): Promise<{ id: string; status: string }> {
+    const { data } = await this.request<{ id: string; status: string }>('POST', '/api/v1/guides/proposals', {
+      json: input,
+    });
+    return data;
+  }
+
+  async submitGuideUpdateProposal(guideId: string, input: GuideProposalInput): Promise<{ id: string; status: string }> {
+    const { data } = await this.request<{ id: string; status: string }>(
+      'POST',
+      `/api/v1/guides/${encodeURIComponent(guideId)}/proposals`,
+      { json: input },
+    );
+    return data;
+  }
+
+  async withdrawGuideProposal(id: string): Promise<Record<string, unknown>> {
+    const { data } = await this.request<Record<string, unknown>>(
+      'POST',
+      `/api/v1/guides/proposals/${encodeURIComponent(id)}/withdraw`,
+      { json: {} },
+    );
+    return data;
+  }
+
+  async decideGuideProposal(id: string, decision: 'approve' | 'reject', reason?: string): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = { decision };
+    if (reason && reason.trim()) body.reason = reason.trim();
+    const { data } = await this.request<Record<string, unknown>>(
+      'POST',
+      `/api/admin/guides/proposals/${encodeURIComponent(id)}/decision`,
+      { json: body },
+    );
     return data;
   }
 }

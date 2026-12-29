@@ -21,6 +21,8 @@ import {
 } from '../types/mcphub';
 import { EntityName } from '../components/EntityName';
 import { RefLink } from '../components/RefLink';
+import { VersionPanel } from '../components/VersionPanel';
+import { pickAgentVersion } from '../lib/version';
 import { Button, EmptyState, ErrorNotice, PageHeader, SkeletonRows, StatusText } from '../components/ui';
 
 interface OverviewData {
@@ -281,6 +283,10 @@ export function OverviewView() {
         </button>
       </section>
 
+      <div className="mb-8">
+        <VersionPanel devices={devices} />
+      </div>
+
       {(pendingPairings.length > 0 || adminOverview) && (
         <section className="panel rounded-xl px-5 py-3.5 mb-8 flex flex-wrap items-center justify-between gap-4 text-xs">
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-slate-600 dark:text-slate-400">
@@ -448,6 +454,9 @@ export function OverviewView() {
                             {d.online ? 'オンライン' : 'オフライン'}
                           </span>
                         )}
+                        <span className="ml-2 font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                          {pickAgentVersion(d) ? `Agent v${pickAgentVersion(d)}` : 'Agent v—'}
+                        </span>
                       </p>
                       {(d.warning || d.sign?.reason) && (
                         <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
