@@ -452,11 +452,23 @@ export function unifiedLogFromScreenLog(row: ScreenLogItem): UnifiedLogItem {
   if (row.capture_id) detail.capture_id = row.capture_id;
   const jobId = (row as ScreenLogItem & { job_id?: string }).job_id;
   if (jobId) detail.job_id = jobId;
+  // Legacy screen_logs command rows keep command/cwd/elevated inside action_detail;
+  // lift them to the Hub's unified detail shape (detail.command / cwd / elevated).
+  if (row.action === 'command') {
+    const ad = asRecord(row.action_detail);
+    if (ad) {
+      if (!detail.command && str(ad.command)) detail.command = str(ad.command);
+      if (!detail.cwd && str(ad.cwd)) detail.cwd = str(ad.cwd);
+      if (detail.elevated === undefined && typeof ad.elevated === 'boolean') detail.elevated = ad.elevated;
+      if (detail.exit_code === undefined && typeof ad.exit_code === 'number') detail.exit_code = ad.exit_code;
+      if (detail.elevated === undefined) detail.elevated = false;
+    }
+  }
   const inputSummary = formatInputActionSummary(row.action_detail);
+  const cmdText = (row.command ?? detail.command ?? '').trim();
   const summary =
     (row.payload_summary ?? '').trim() ||
-    inputSummary ||
-    (row.command ?? '').trim() ||
+    (row.action === 'command' ? cmdText || inputSummary : inputSummary || cmdText) ||
     (row.action === 'screenshot'
       ? `画面撮影${row.window_id ? ` (${formatWindowLabel(row.window_id, row.window_title, row.app)})` : ''}`
       : describeScreenAction(row.action));

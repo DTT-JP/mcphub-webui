@@ -194,6 +194,19 @@ test('#8 unifiedLogFromAudit / unifiedLogFromScreenLog / unifiedLogFromJobEvent'
   assert.equal(cmd.kind, 'command');
   assert.equal(cmd.summary, 'dir /s');
   assert.equal(cmd.detail?.command, 'dir /s');
+  // command rows lift command/cwd/elevated from action_detail (legacy/sandbox row shape)
+  const lifted = unifiedLogFromScreenLog(
+    screenRow(6, AT, {
+      action: 'command',
+      payload_summary: undefined,
+      command: undefined,
+      action_detail: { command: 'git status', cwd: 'C:\\work', elevated: true },
+    }),
+  );
+  assert.equal(lifted.summary, 'git status');
+  assert.equal(lifted.detail?.command, 'git status');
+  assert.equal(lifted.detail?.cwd, 'C:\\work');
+  assert.equal(lifted.detail?.elevated, true);
 
   const job = unifiedLogFromJobEvent({
     id: 'job_1',

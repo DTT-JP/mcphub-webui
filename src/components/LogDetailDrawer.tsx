@@ -423,7 +423,7 @@ export function LogDetailDrawer({
           {(model.payloadSummary || model.actionLines.length > 0 || model.actionDetail !== undefined) && !model.command && (
             <section className="space-y-2">
               <p className="text-xs font-medium text-slate-600 dark:text-slate-400">入力操作の内容</p>
-              {model.payloadSummary && (
+              {model.payloadSummary && model.actionDetail === undefined && (
                 <p className="text-xs font-mono text-slate-800 dark:text-slate-200 break-words [overflow-wrap:anywhere]">
                   {model.payloadSummary}
                 </p>
