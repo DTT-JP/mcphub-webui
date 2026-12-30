@@ -176,11 +176,13 @@ test('sandbox #14: guide proposals diff, approve updates version, reject stays a
 test('sandbox #20/#18/#7: meta, agent versions, binary live frames and screen input', async () => {
   const c = new SandboxHubClient();
   const meta = await c.getMeta();
-  assert.equal(meta.version, '0.2.2');
+  assert.equal(meta.version, '0.2.3');
   assert.equal(meta.min_webui_version, '0.2.0');
   assert.equal(meta.min_agent_version, '0.2.0');
   const br = await c.getBriefing();
-  assert.equal(br.hub_version, '0.2.2');
+  assert.equal(br.hub_version, '0.2.3');
+  assert.ok(!('unread_calls' in br));
+  assert.ok(!('board_id' in br.me));
   const devices = await c.listDevices();
   assert.ok(devices.some((d) => d.agent_version === '0.2.2'));
   assert.ok(devices.some((d) => d.agent_version === '0.1.0'));

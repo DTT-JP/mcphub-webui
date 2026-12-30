@@ -226,7 +226,7 @@ export function ActivityView() {
     <div>
       <PageHeader
         title="見守りタイムライン"
-        description="メール・呼び出し・掲示板・ファイル・コマンド・画面入力・承認・緊急停止を時系列にまとめた見守りログです。要注意の操作や AI 同士のやり取りを確認済みにできます。"
+        description="メール・掲示板・ファイル・コマンド・画面入力・承認・緊急停止を時系列にまとめた見守りログです。要注意の操作や AI 同士のやり取りを確認済みにできます。"
         actions={
           <Button variant="secondary" onClick={() => void load('silent', { skipCache: true })} disabled={loading || refreshing}>
             <RefreshCw className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`} />

@@ -9,7 +9,6 @@ export type PermissionName =
   | 'file.delete'
   | 'cmd.run'
   | 'cmd.admin'
-  | 'call.create'
   | 'mail.use'
   | 'ai.invoke';
 
@@ -22,7 +21,6 @@ export const ALL_PERMISSIONS: readonly PermissionName[] = [
   'file.delete',
   'cmd.run',
   'cmd.admin',
-  'call.create',
   'mail.use',
   'ai.invoke',
 ] as const;
@@ -36,7 +34,6 @@ export const PERMISSION_LABELS: Record<PermissionName, { label: string; descript
   'file.delete': { label: 'ファイル削除', description: 'PC内および共有ファイルの削除（AIは承認必須）' },
   'cmd.run': { label: 'コマンド実行（通常）', description: 'サインイン中ユーザーの通常権限でコマンドを実行' },
   'cmd.admin': { label: 'コマンド実行（管理者）', description: '管理者権限（elevated）でコマンドを実行（常に承認必須）' },
-  'call.create': { label: '呼び出し作成', description: '人間・AIへの呼び出しを作成' },
   'mail.use': { label: 'メール送受信', description: '自分宛のメール閲覧および送信' },
   'ai.invoke': { label: '外部AI呼び出し', description: 'Hub経由のGemini APIタスク実行' },
 };
@@ -98,7 +95,7 @@ export const GRANT_PRESETS: readonly GrantPreset[] = [
   },
   { id: 'files', label: 'ファイル一式', description: '読取・書込・削除', permissions: ['file.read', 'file.write', 'file.delete'] },
   { id: 'mail', label: 'メール', description: 'Hubメール送受信', permissions: ['mail.use'] },
-  { id: 'all', label: '全権限（11種）', description: 'オーナー (Owner) 向け全権限', permissions: ALL_PERMISSIONS },
+  { id: 'all', label: '全権限（10種）', description: 'オーナー (Owner) 向け全権限', permissions: ALL_PERMISSIONS },
 ] as const;
 
 export type StopScope = 'all' | 'principal' | 'device' | 'permission';
@@ -322,78 +319,15 @@ export interface SharedFileItem {
   version?: number;
 }
 
-export type CallState = 'pending' | 'claimed' | 'done' | 'failed' | 'cancelled' | 'expired';
-
-export type CallKind = 'mail' | 'task' | 'board' | 'approval' | 'human_call' | 'job_done';
-
-export const CALL_KINDS: readonly CallKind[] = [
-  'task',
-  'human_call',
-  'mail',
-  'approval',
-  'board',
-  'job_done',
-] as const;
-
-export const CALL_KIND_LABELS: Record<CallKind, string> = {
-  task: 'タスク (task)',
-  human_call: '人間呼び出し (human_call)',
-  mail: 'メール (mail)',
-  approval: '承認 (approval)',
-  board: 'ボード (board)',
-  job_done: 'ジョブ完了 (job_done)',
-};
-
 export type Urgency = 'low' | 'normal' | 'high' | 'urgent';
 
 export const URGENCY_OPTIONS: readonly Urgency[] = ['low', 'normal', 'high', 'urgent'] as const;
 
 export type WindowInputMode = 'text' | 'paste' | 'type_keys';
 
-export interface CallItem {
-  seq: number;
-  cursor?: Cursor;
-  id: string;
-  creator_id?: string;
-  creator_name?: string;
-  target_id: string;
-  target_name?: string;
-  kind?: CallKind | string;
-  urgency: Urgency | string;
-  state: CallState;
-  claim_id?: string;
-  not_before?: string;
-  expires_at?: string;
-  detail_ref?: string;
-  detail_ref_label?: string;
-  result_ref?: string;
-  /** Resolved references (v0.2.1). */
-  refs?: MailRef[];
-  updated_at: string;
-}
-
-export interface CreatedCall {
-  id: string;
-  target_id: string;
-  urgency: string;
-  requested_urgency?: string;
-  downgraded_reason?: string;
-  expires_at?: string;
-}
-
-export interface CreateCallResult {
-  id: string;
-  call_id?: string;
-  urgency?: string;
-  expires_at?: string;
-  requested_urgency?: string;
-  downgraded_reason?: string;
-}
-
 export type MailRefType =
   | 'file'
   | 'device'
-  | 'call'
   | 'mail'
   | 'board'
   | 'job'
@@ -404,7 +338,6 @@ export type MailRefType =
 export const MAIL_REF_TYPES: readonly MailRefType[] = [
   'file',
   'device',
-  'call',
   'mail',
   'board',
   'job',
@@ -507,13 +440,6 @@ export interface ApprovalListParams extends ListQueryParams {
   state?: string;
   from?: string;
   risk?: string;
-}
-
-export interface CallListParams extends ListQueryParams {
-  status?: string;
-  unread_only?: boolean;
-  from?: string;
-  to?: string;
 }
 
 export type MailBox = 'inbox' | 'sent' | 'others' | 'all' | 'unread';
@@ -627,7 +553,6 @@ export interface HubRouteState {
 
 export interface AdminOverview {
   principals: number;
-  calls_active: number;
   approvals_pending: number;
   jobs_active: number;
   ai_tasks_running: number;
@@ -720,7 +645,6 @@ export interface MailNotificationSummary {
   cc: boolean;
   bcc: boolean;
   notified_ids: string[];
-  call_ids: string[];
 }
 
 export interface SendMailResult {
@@ -734,7 +658,6 @@ export interface SendMailResult {
   bcc?: string[];
   attachment_ids?: string[];
   refs?: MailRef[];
-  calls: CreatedCall[];
   notification?: MailNotificationSummary;
 }
 
@@ -754,14 +677,7 @@ export interface SendMailParams {
   notify_cc?: boolean;
   notify_bcc?: boolean;
   refs?: MailRef[];
-  create_call?: boolean;
-  not_before?: string;
-  expires_at?: string;
-  detail_ref?: string;
 }
-
-// /api/v1/mail-and-call does NOT accept `create_call` (calls are always created for notify targets).
-export type SendMailAndCallParams = Omit<SendMailParams, 'create_call'>;
 
 export interface AdminFileItem extends SharedFileItem {
   logical_id?: string;
@@ -965,7 +881,6 @@ export interface WhoamiInfo {
   disabled: boolean;
   wake_policy?: string;
   wake_detail?: string;
-  board_id?: string;
   last_seen_at?: string;
 }
 
@@ -981,15 +896,12 @@ export interface DirectoryEntry {
   last_seen_at?: string | null;
 }
 
-export type MailAndCallResult = SendMailResult;
-
 /* ---- mcphub v0.1.8 / v0.2.0 Monitoring, Briefing, Screen Logs & Access ---- */
 
-export type ActivityKind = 'mail' | 'call' | 'board' | 'file' | 'cmd' | 'input' | 'approval' | 'stop';
+export type ActivityKind = 'mail' | 'board' | 'file' | 'cmd' | 'input' | 'approval' | 'stop';
 
 export const ACTIVITY_KINDS: readonly ActivityKind[] = [
   'mail',
-  'call',
   'board',
   'file',
   'cmd',
@@ -1000,7 +912,6 @@ export const ACTIVITY_KINDS: readonly ActivityKind[] = [
 
 export const ACTIVITY_KIND_LABELS: Record<ActivityKind, string> = {
   mail: 'メール',
-  call: '呼び出し',
   board: '掲示板',
   file: 'ファイル',
   cmd: 'コマンド',
@@ -1026,7 +937,7 @@ export interface ActivityItem {
   summary: string;
   ref_type?: string;
   ref_id?: string;
-  /** v0.2.1 resolved label of the referenced object (mail subject, call label, file name ...). */
+  /** v0.2.1 resolved label of the referenced object (mail subject, file name ...). */
   ref_label?: string;
   ref_sub?: string;
   ref_target?: string | { type?: string; id?: string; route?: string; exists?: boolean };
@@ -1064,7 +975,6 @@ export interface AdminBadges {
   pending_approvals: number;
   pending_pairings: number;
   pending_oauth: number;
-  unread_calls: number;
   flagged_activity: number;
   active_stops: number;
   /** mcphub v0.2.2 #42: board threads with unread posts for the Owner (#15). */
@@ -1145,11 +1055,9 @@ export interface BriefingResponse {
     id: string;
     name: string;
     kind: PrincipalKind;
-    board_id?: string;
   };
   /** mcphub v0.2.2: Hub version included in the briefing (#31/#20). */
   hub_version?: string;
-  unread_calls: number;
   unread_mail: number;
   unread_threads?: number;
   devices: BriefingDevice[];
@@ -1284,24 +1192,6 @@ export interface DeviceCapabilities {
   capabilities: string[];
 }
 
-export interface BoardRotateParams {
-  notify_mail?: boolean;
-  notify_call?: boolean;
-  subject?: string;
-  body?: string;
-  message?: string;
-  urgency?: Urgency | string;
-}
-
-export interface BoardRotateResult {
-  principal_id: string;
-  board_id: string;
-  mail_id?: string;
-  call_id?: string;
-  notified_mail: boolean;
-  notified_call: boolean;
-}
-
 export interface WriteTextFileResult {
   id: string;
   name: string;
@@ -1321,7 +1211,6 @@ export type UnifiedLogKind =
   | 'op'
   | 'command'
   | 'mail'
-  | 'call'
   | 'board'
   | 'file'
   | 'approval'

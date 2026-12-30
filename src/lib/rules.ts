@@ -1,10 +1,8 @@
 import {
-  CALL_KINDS,
+  ALL_PERMISSIONS,
   DEVICE_DISPLAY_OPTIONS,
   DEVICE_OS_OPTIONS,
-  URGENCY_OPTIONS,
   type ApiErrorPayload,
-  type CallKind,
   type Cursor,
   type DeviceDisplay,
   type DeviceOS,
@@ -15,7 +13,6 @@ import {
   type PrincipalKind,
   type SettingBound,
   type SettingsMap,
-  type Urgency,
   type WindowInputMode,
 } from '../types/mcphub';
 
@@ -370,8 +367,47 @@ function pathDepth(prefix: string): number {
   return p.split('/').filter(Boolean).length;
 }
 
-const DEFAULT_HUMAN_PERMISSIONS = new Set<PermissionName>(['device.view', 'call.create', 'mail.use']);
+const DEFAULT_HUMAN_PERMISSIONS = new Set<PermissionName>(['device.view', 'mail.use']);
 const DEFAULT_AI_PERMISSIONS = new Set<PermissionName>(['mail.use']);
+
+/**
+ * Whether a permission name is one the Hub currently knows (mcphub v0.2.3 #67: 10 permissions).
+ * Used to defensively drop stale grant rows such as the removed `call.create`, which the Hub's
+ * PUT /grants validation (DisallowUnknownFields-derived permission check) rejects with 400.
+ */
+export function isKnownPermission(permission: unknown): permission is PermissionName {
+  return typeof permission === 'string' && (ALL_PERMISSIONS as readonly string[]).includes(permission);
+}
+
+const GRANT_EFFECTS: readonly GrantEffect[] = ['allow', 'deny', 'approve'];
+
+/**
+ * Drops grants whose permission (or effect) the Hub no longer accepts. Applied on grant load so
+ * old rows left in the Hub DB after #67 (e.g. `call.create`) never reach the editor or a PUT.
+ */
+export function filterKnownGrants(grants: readonly Grant[] | null | undefined): Grant[] {
+  if (!Array.isArray(grants)) return [];
+  return grants.filter(
+    (g) =>
+      Boolean(g) &&
+      isKnownPermission(g.permission) &&
+      (GRANT_EFFECTS as readonly string[]).includes(g.effect),
+  );
+}
+
+/**
+ * Builds the PUT /api/admin/principals/{id}/grants payload: only known permissions/effects are sent,
+ * so a 400 bad_request from a stale `call.create` grant can never happen on save.
+ */
+export function buildGrantsPutPayload(grants: readonly Grant[]): Grant[] {
+  return filterKnownGrants(grants).map((g) => {
+    const row: Grant = { permission: g.permission, effect: g.effect };
+    if (g.device_id) row.device_id = g.device_id;
+    if (g.path_prefix) row.path_prefix = g.path_prefix;
+    if (g.expires_at) row.expires_at = g.expires_at;
+    return row;
+  });
+}
 
 const EFFECT_STRENGTH: Record<GrantEffect, number> = {
   allow: 1,
@@ -452,7 +488,7 @@ export function mergeGlobalAllowGrants(existing: Grant[], toAdd: readonly Permis
  * 2) Matching grants (device, case-insensitive path prefix, expiry): deepest wins; ties: deny > approve > allow
  *    file.delete falls back to file.write when unmatched (AI becomes approve), and denies if child write is denied
  * 3) Owner (admin) defaults to every permission (mcphub D-2 forced initial grants + authz defaults)
- * 4) Default table fallback (human: device.view/call.create/mail.use; ai: mail.use; admin: all 11 permissions)
+ * 4) Default table fallback (human: device.view/mail.use; ai: mail.use; admin: all 10 permissions)
  */
 export function simulatePermission(input: {
   principalKind: PrincipalKind;
@@ -738,66 +774,6 @@ export function clientPixelToWindowPixel(
   const x = Math.max(0, Math.min(naturalWidth, Math.round((clickX / renderedWidth) * naturalWidth)));
   const y = Math.max(0, Math.min(naturalHeight, Math.round((clickY / renderedHeight) * naturalHeight)));
   return { x, y };
-}
-
-/**
- * Validates and builds a POST /api/v1/calls request body matching DTT-JP/mcphub v0.1.5 internal/hub/calls.go.
- * Avoids 400 bad_args caused by unsupported kind/urgency values or oversized detail_ref.
- */
-export function buildCreateCallPayload(input: {
-  target_id: string;
-  kind: string;
-  urgency?: string;
-  detail_ref?: string;
-  not_before?: string;
-  expires_at?: string;
-}):
-  | {
-      ok: true;
-      payload: {
-        target_id: string;
-        kind: CallKind;
-        urgency: Urgency;
-        detail_ref?: string;
-        not_before?: string;
-        expires_at?: string;
-      };
-    }
-  | { ok: false; error: string } {
-  const targetId = input.target_id.trim();
-  if (!targetId) {
-    return { ok: false, error: '宛先主体を選択してください。' };
-  }
-  const kind = input.kind.trim() as CallKind;
-  if (!(CALL_KINDS as readonly string[]).includes(kind)) {
-    return {
-      ok: false,
-      error: `種別は ${CALL_KINDS.join(' / ')} のいずれかを指定してください。`,
-    };
-  }
-  const urgency = (input.urgency?.trim() || 'normal') as Urgency;
-  if (!(URGENCY_OPTIONS as readonly string[]).includes(urgency)) {
-    return {
-      ok: false,
-      error: `緊急度は ${URGENCY_OPTIONS.join(' / ')} のいずれかを指定してください。`,
-    };
-  }
-  const detailRef = input.detail_ref?.trim() ?? '';
-  if (detailRef.length > 1024) {
-    return { ok: false, error: '参照IDは 1024 文字以内で入力してください。' };
-  }
-  const payload: {
-    target_id: string;
-    kind: CallKind;
-    urgency: Urgency;
-    detail_ref?: string;
-    not_before?: string;
-    expires_at?: string;
-  } = { target_id: targetId, kind, urgency };
-  if (detailRef) payload.detail_ref = detailRef;
-  if (input.not_before?.trim()) payload.not_before = input.not_before.trim();
-  if (input.expires_at?.trim()) payload.expires_at = input.expires_at.trim();
-  return { ok: true, payload };
 }
 
 /**
@@ -1298,13 +1274,6 @@ export function describeAuditAction(action?: string | null): string {
     'auth.recover': '復旧',
     'auth.signature': '署名の検証',
     'mail.send': 'メール送信',
-    'call.create': '呼び出し作成',
-    'call.claim': '呼び出しの引き受け',
-    'call.done': '呼び出しを完了',
-    'call.failed': '呼び出しを失敗に',
-    'call.cancel': '呼び出しを取消',
-    'call.expire': '呼び出しの期限切れ',
-    'call.remind': '呼び出しの再通知',
     'approval.request': '承認を依頼',
     'approval.allow': '承認を許可',
     'approval.deny': '承認を拒否',
@@ -1354,8 +1323,6 @@ export function describeAuditAction(action?: string | null): string {
     'admin.activity.list': '見守りログ閲覧',
     'admin.activity.review': '見守りログを確認済みに',
     'admin.approvals.list': '承認一覧閲覧',
-    'admin.calls.list': '呼び出し一覧閲覧',
-    'admin.calls.cancel': '呼び出しを強制取消',
     'admin.mail.list': 'メール一覧閲覧',
     'admin.mail.read': 'メール開封',
     'admin.files.list': 'ファイル一覧閲覧',
@@ -1379,7 +1346,6 @@ export function describeAuditAction(action?: string | null): string {
     return '管理操作';
   }
   if (a.startsWith('approval.')) return '承認操作';
-  if (a.startsWith('call.')) return '呼び出し操作';
   if (a.startsWith('mail.')) return 'メール操作';
   if (a.startsWith('board.')) return '掲示板操作';
   if (a.startsWith('file.')) return 'ファイル操作';
@@ -1409,7 +1375,7 @@ export function isReadOnlyAuditAction(action?: string | null): boolean {
   ) {
     return true;
   }
-  return /^admin\.(audit|activity|ai\.tasks|approvals|calls|clients|files|jobs|mail|oauth\.(clients|requests)|pairing\.pending|principals|screen|sessions|signs|tokens|transfers|uploads)\.list$/.test(
+  return /^admin\.(audit|activity|ai\.tasks|approvals|clients|files|jobs|mail|oauth\.(clients|requests)|pairing\.pending|principals|screen|sessions|signs|tokens|transfers|uploads)\.list$/.test(
     a,
   );
 }

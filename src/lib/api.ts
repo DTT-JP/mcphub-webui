@@ -23,17 +23,11 @@ import type {
   AuditEntry,
   AuditListParams,
   BoardListParams,
-  BoardRotateParams,
-  BoardRotateResult,
   BoardThreadDetail,
   BoardThreadItem,
   BriefingResponse,
-  CallItem,
-  CallListParams,
   ClientInfo,
   ClipboardJobResponse,
-  CreateCallResult,
-  CreatedCall,
   Cursor,
   DeviceCapabilities,
   DeviceFileEntry,
@@ -57,7 +51,6 @@ import type {
   JobStatus,
   ListEnvelope,
   ListQueryParams,
-  MailAndCallResult,
   MailItem,
   MailListParams,
   OAuthClientInfo,
@@ -71,7 +64,6 @@ import type {
   ScreenLogListParams,
   ScreenshotOptions,
   ScreenshotResult,
-  SendMailAndCallParams,
   SendMailParams,
   SendMailResult,
   SettingsMap,
@@ -92,7 +84,9 @@ import type {
 } from '../types/mcphub';
 import { base64ToText, REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
 import {
+  buildGrantsPutPayload,
   buildListQuery,
+  filterKnownGrants,
   getOAuthRedirectUri,
   isRetryableApiError,
   isUnsupportedApiError,
@@ -139,11 +133,9 @@ export const CACHEABLE_LIST_PATHS: ReadonlySet<string> = new Set([
   '/api/admin/jobs',
   '/api/admin/files',
   '/api/admin/uploads',
-  '/api/admin/calls',
   '/api/admin/mail',
   '/api/admin/ai/tasks',
   '/api/v1/files',
-  '/api/v1/calls',
   '/api/v1/mail',
   '/api/v1/ai/tasks',
   '/api/v1/board/threads',
@@ -164,7 +156,7 @@ export function isCacheableListRequest(uriWithQuery: string): boolean {
 }
 
 export interface AdminStreamEvent {
-  /** SSE `event:` name: audit | activity | badges | screen_log | job | mail | call | board | approval ... */
+  /** SSE `event:` name: audit | activity | badges | screen_log | job | mail | board | approval ... */
   event: string;
   data: unknown;
 }
@@ -204,7 +196,6 @@ export interface HubClientAdapter {
   getBadges(opts?: CacheOptions): Promise<AdminBadges>;
 
   // v0.2.1 single-item GET endpoints (404 on older Hubs) — never cached (skipCache forced)
-  getAdminCall(id: string, opts?: CacheOptions): Promise<CallItem>;
   getAdminApproval(id: string, opts?: CacheOptions): Promise<ApprovalItem>;
   getAdminActivity(id: string, opts?: CacheOptions): Promise<ActivityItem>;
   getAdminScreenLog(id: string, opts?: CacheOptions): Promise<ScreenLogItem>;
@@ -292,13 +283,7 @@ export interface HubClientAdapter {
   uploadPart(uploadId: string, partNum: number, chunk: Uint8Array): Promise<void>;
   completeUpload(uploadId: string, sha256: string): Promise<SharedFileItem>;
 
-  // Calls, mail, admin comms & board threads (v0.1.6 / v0.1.8)
-  listCalls(params?: CallListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<CallItem>>;
-  listAdminCalls(params?: CallListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<CallItem>>;
-  adminCancelCall(id: string): Promise<void>;
-  getBoard(boardId: string): Promise<CallItem[]>;
-  createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<CreateCallResult>;
-  actCall(id: string, action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel', body?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  // Mail, admin comms & board threads (v0.1.6 / v0.1.8)
   listMail(params?: MailListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<MailItem>>;
   getMail(id: string, opts?: CacheOptions): Promise<MailItem>;
   listAdminMail(params?: MailListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<AdminMailItem>>;
@@ -306,11 +291,10 @@ export interface HubClientAdapter {
   /** DELETE /api/admin/mail/{id} — Owner deletes a mail (#41, #11). */
   adminDeleteMail(id: string): Promise<void>;
   sendMail(params: SendMailParams): Promise<SendMailResult>;
-  sendMailAndCall(params: SendMailAndCallParams): Promise<MailAndCallResult>;
   listBoardThreads(params?: BoardListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<BoardThreadItem>>;
   getBoardThread(id: string, after?: number, opts?: CacheOptions): Promise<BoardThreadDetail>;
-  createBoardThread(params: { title: string; body: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; post_id: string; calls?: CreatedCall[] }>;
-  createBoardPost(threadId: string, params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string }): Promise<{ id: string; thread_id: string; calls?: CreatedCall[] }>;
+  createBoardThread(params: { title: string; body: string }): Promise<{ id: string; post_id: string }>;
+  createBoardPost(threadId: string, params: { body: string; reply_to?: string }): Promise<{ id: string; thread_id: string }>;
   adminUpdateBoardThread(id: string, params: { pinned?: boolean; locked?: boolean }): Promise<{ id: string; pinned: boolean; locked: boolean }>;
   adminDeleteBoardThread(id: string): Promise<void>;
   /** DELETE /api/admin/board/posts/{id} — Owner deletes a single post (#42, #15). */
@@ -326,15 +310,13 @@ export interface HubClientAdapter {
   createAiTask(params: { prompt: string; file_ids?: string[]; model?: string; purpose?: string; thinking_level?: string; thinking_budget?: number }): Promise<{ task_id: string; model?: string }>;
   getAiTask(taskId: string, opts?: CacheOptions): Promise<AiTaskItem>;
 
-  // Principals, tokens, notify/wake, grants, capabilities & board rotation (v0.2.0)
+  // Principals, tokens, wake, grants & capabilities (v0.2.0)
   listPrincipals(opts?: CacheOptions): Promise<Principal[]>;
   addPrincipal(params: { name: string; kind: 'ai' | 'device' }): Promise<Principal>;
   setPrincipalDisabled(id: string, disabled: boolean): Promise<void>;
   renamePrincipal(id: string, name: string): Promise<void>;
-  setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void>;
   setPrincipalWake(id: string, params: { wake_policy?: string; wake_detail?: string }): Promise<void>;
   deletePrincipal(id: string): Promise<void>;
-  rotateBoardId(principalId: string, params?: BoardRotateParams): Promise<BoardRotateResult>;
   listAdminTokens(opts?: CacheOptions): Promise<TokenInfo[]>;
   listPrincipalTokens(principalId: string, opts?: CacheOptions): Promise<TokenInfo[]>;
   issueToken(principalId: string, params: { label: string; expires_in_sec?: number }): Promise<IssuedTokenResult>;
@@ -1635,43 +1617,6 @@ export class McpHubApiClient implements HubClientAdapter {
     return data;
   }
 
-  async listCalls(params?: CallListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<CallItem>> {
-    const obj = params && typeof params === 'object' ? params : undefined;
-    const qs = appendQuery(buildListQuery(params), {
-      status: obj?.status,
-      unread_only: obj?.unread_only,
-    });
-    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/v1/calls${qs}`, opts);
-    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
-  }
-
-  async getBoard(boardId: string): Promise<CallItem[]> {
-    const clean = boardId.trim();
-    if (!clean) return [];
-    const { data } = await fetchJson<{ items: CallItem[] }>(`${this.hubUrl}/board/${encodeURIComponent(clean)}`, {
-      method: 'GET',
-    });
-    return data.items ?? [];
-  }
-
-  async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<CreateCallResult> {
-    const { data } = await this.request<CreateCallResult>('POST', '/api/v1/calls', { json: params });
-    return data;
-  }
-
-  async actCall(
-    id: string,
-    action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel',
-    body: Record<string, unknown> = {},
-  ): Promise<Record<string, unknown>> {
-    const { data } = await this.request<Record<string, unknown>>(
-      'POST',
-      `/api/v1/calls/${encodeURIComponent(id)}/${action}`,
-      { json: body },
-    );
-    return data;
-  }
-
   async listMail(params?: MailListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<MailItem>> {
     const obj = params && typeof params === 'object' ? params : undefined;
     const qs = appendQuery(buildListQuery(params), {
@@ -1695,7 +1640,6 @@ export class McpHubApiClient implements HubClientAdapter {
     return {
       ...data,
       id: data.id || data.mail_id || '',
-      calls: data.calls ?? [],
     };
   }
 
@@ -1750,15 +1694,6 @@ export class McpHubApiClient implements HubClientAdapter {
     await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}`, { json: { name } });
   }
 
-  async rotateBoardId(principalId: string, params?: BoardRotateParams): Promise<BoardRotateResult> {
-    const { data } = await this.request<BoardRotateResult>(
-      'POST',
-      `/api/admin/principals/${encodeURIComponent(principalId)}/board/rotate`,
-      { json: params ?? {} },
-    );
-    return data;
-  }
-
   async deletePrincipal(id: string): Promise<void> {
     await this.request<void>('DELETE', `/api/admin/principals/${encodeURIComponent(id)}`);
     this.grantsEtagCache.delete(id);
@@ -1793,16 +1728,20 @@ export class McpHubApiClient implements HubClientAdapter {
     return {
       etag: resolvedEtag,
       etagFromHeader: Boolean(headerEtag),
-      grants: Array.isArray(data) ? data : [],
+      // mcphub v0.2.3 #67: old DB rows may still carry removed permissions (e.g. call.create).
+      // Filter them on load so they never reach the editor or a PUT (which would 400).
+      grants: filterKnownGrants(Array.isArray(data) ? data : []),
     };
   }
 
   async putGrants(principalId: string, grants: Grant[], ifMatch: string): Promise<VersionedGrants> {
     const sendIfMatch = normalizeGrantsEtag(ifMatch) ?? this.grantsEtagCache.get(principalId) ?? '"1"';
+    // Defensive: the Hub rejects unknown permission names with 400 bad_request.
+    const payload = buildGrantsPutPayload(grants);
     const { data, headers } = await this.request<Grant[]>(
       'PUT',
       `/api/admin/principals/${encodeURIComponent(principalId)}/grants`,
-      { json: grants, headers: { 'If-Match': sendIfMatch } },
+      { json: payload, headers: { 'If-Match': sendIfMatch } },
     );
     const headerEtag = normalizeGrantsEtag(headers.get('ETag') ?? headers.get('etag'));
     const nextEtag = headerEtag ?? nextNumericEtag(sendIfMatch) ?? sendIfMatch;
@@ -1810,7 +1749,7 @@ export class McpHubApiClient implements HubClientAdapter {
     return {
       etag: nextEtag,
       etagFromHeader: Boolean(headerEtag),
-      grants: Array.isArray(data) ? data : grants,
+      grants: filterKnownGrants(Array.isArray(data) ? data : payload),
     };
   }
 
@@ -1852,7 +1791,6 @@ export class McpHubApiClient implements HubClientAdapter {
       pending_approvals: Number(data.pending_approvals ?? 0),
       pending_pairings: Number(data.pending_pairings ?? 0),
       pending_oauth: Number(data.pending_oauth ?? 0),
-      unread_calls: Number(data.unread_calls ?? 0),
       flagged_activity: Number(data.flagged_activity ?? 0),
       active_stops: Number(data.active_stops ?? 0),
       unread_threads: Number(data.unread_threads ?? 0),
@@ -2001,21 +1939,6 @@ export class McpHubApiClient implements HubClientAdapter {
     await this.request<void>('DELETE', `/api/admin/uploads/${encodeURIComponent(uploadId)}`);
   }
 
-  async listAdminCalls(params?: CallListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<CallItem>> {
-    const obj = params && typeof params === 'object' ? params : undefined;
-    const qs = appendQuery(buildListQuery(params), {
-      status: obj?.status,
-      from: obj?.from,
-      to: obj?.to,
-    });
-    const { data } = await this.request<PaginatedResponse<CallItem>>('GET', `/api/admin/calls${qs}`, opts);
-    return { ...data, items: data.items ?? [], next_after: data.next_after ?? cursorOf(params) };
-  }
-
-  async adminCancelCall(id: string): Promise<void> {
-    await this.request<void>('POST', `/api/admin/calls/${encodeURIComponent(id)}/cancel`);
-  }
-
   async listAdminMail(params?: MailListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<AdminMailItem>> {
     const obj = params && typeof params === 'object' ? params : undefined;
     const qs = appendQuery(buildListQuery(params), {
@@ -2041,17 +1964,6 @@ export class McpHubApiClient implements HubClientAdapter {
     await this.request<void>('DELETE', `/api/admin/mail/${encodeURIComponent(id)}`);
   }
 
-  async sendMailAndCall(params: SendMailAndCallParams): Promise<MailAndCallResult> {
-    // Defensive: the Hub decoder rejects unknown fields and /mail-and-call has no `create_call`.
-    const { create_call: _unused, ...body } = params as SendMailParams;
-    const { data } = await this.request<Partial<MailAndCallResult>>('POST', '/api/v1/mail-and-call', { json: body });
-    return {
-      ...data,
-      id: data.id || data.mail_id || '',
-      calls: data.calls ?? [],
-    };
-  }
-
   async listBoardThreads(params?: BoardListParams | Cursor, opts?: CacheOptions): Promise<PaginatedResponse<BoardThreadItem>> {
     const obj = params && typeof params === 'object' ? params : undefined;
     const qs = appendQuery(buildListQuery(params), {
@@ -2072,28 +1984,24 @@ export class McpHubApiClient implements HubClientAdapter {
     return { thread: data.thread, posts: data.posts ?? [], next_after: data.next_after ?? after };
   }
 
-  async createBoardThread(params: {
-    title: string;
-    body: string;
-    notify_targets?: string[];
-    urgency?: string;
-  }): Promise<{ id: string; post_id: string; calls?: CreatedCall[] }> {
-    const { data } = await this.request<{ id: string; post_id: string; calls?: CreatedCall[] }>(
-      'POST',
-      '/api/v1/board/threads',
-      { json: params },
-    );
+  async createBoardThread(params: { title: string; body: string }): Promise<{ id: string; post_id: string }> {
+    // mcphub v0.2.3 #67: notify_targets / urgency were removed from board thread & post bodies
+    // (Hub decode() uses DisallowUnknownFields, so sending them would be a 400).
+    const body = { title: params.title, body: params.body };
+    const { data } = await this.request<{ id: string; post_id: string }>('POST', '/api/v1/board/threads', { json: body });
     return data;
   }
 
   async createBoardPost(
     threadId: string,
-    params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string },
-  ): Promise<{ id: string; thread_id: string; calls?: CreatedCall[] }> {
-    const { data } = await this.request<{ id: string; thread_id: string; calls?: CreatedCall[] }>(
+    params: { body: string; reply_to?: string },
+  ): Promise<{ id: string; thread_id: string }> {
+    const body: { body: string; reply_to?: string } = { body: params.body };
+    if (params.reply_to) body.reply_to = params.reply_to;
+    const { data } = await this.request<{ id: string; thread_id: string }>(
       'POST',
       `/api/v1/board/threads/${encodeURIComponent(threadId)}/posts`,
-      { json: params },
+      { json: body },
     );
     return data;
   }
@@ -2151,10 +2059,6 @@ export class McpHubApiClient implements HubClientAdapter {
 
   async adminCancelAiTask(taskId: string): Promise<void> {
     await this.request<void>('POST', `/api/admin/ai/tasks/${encodeURIComponent(taskId)}/cancel`);
-  }
-
-  async setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void> {
-    await this.request<void>('PUT', `/api/admin/principals/${encodeURIComponent(id)}/notify`, { json: params });
   }
 
   async setPrincipalWake(id: string, params: { wake_policy?: string; wake_detail?: string }): Promise<void> {
@@ -2278,13 +2182,6 @@ export class McpHubApiClient implements HubClientAdapter {
   }
 
   // ---- v0.2.1 single-item GETs (throw 404 on older Hubs; callers use isUnsupportedApiError) ----
-
-  async getAdminCall(id: string, opts?: CacheOptions): Promise<CallItem> {
-    const { data } = await this.request<CallItem>('GET', `/api/admin/calls/${encodeURIComponent(id)}`, {
-      skipCache: opts?.skipCache ?? true,
-    });
-    return data;
-  }
 
   async getAdminApproval(id: string, opts?: CacheOptions): Promise<ApprovalItem> {
     const { data } = await this.request<ApprovalItem>('GET', `/api/admin/approvals/${encodeURIComponent(id)}`, {
@@ -2480,10 +2377,8 @@ export class McpHubApiClient implements HubClientAdapter {
         id: data.me?.id ?? '',
         name: data.me?.name ?? '',
         kind: data.me?.kind ?? 'admin',
-        board_id: data.me?.board_id,
       },
       hub_version: data.hub_version,
-      unread_calls: Number(data.unread_calls ?? 0),
       unread_mail: Number(data.unread_mail ?? 0),
       unread_threads: Number(data.unread_threads ?? 0),
       devices: data.devices ?? [],

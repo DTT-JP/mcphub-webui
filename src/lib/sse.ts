@@ -2,15 +2,15 @@
  * Shared contracts for the Hub admin SSE stream (`/api/admin/events`).
  *
  * Hub v0.2.2 (#39) publishes typed domain events with the minimal payload
- * `{ id, state, at }` for mail / call / board / file / approval / stop / sign /
+ * `{ id, state, at }` for mail / board / file / approval / stop / sign /
  * pairing / principal / settings / ai_task / guide / session / transfer.
+ * (mcphub v0.2.3 #67 removed the `call` domain event.)
  * Only `audit` events carry an SSE `id:` (seq) and support Last-Event-ID replay.
  */
 
 /** Typed domain event names added by Hub v0.2.2 (#39). */
 export const DOMAIN_SSE_EVENTS = [
   'mail',
-  'call',
   'board',
   'file',
   'approval',
@@ -66,7 +66,6 @@ export function parseDomainSsePayload(data: unknown): DomainSsePayload | null {
  */
 export const SSE_INVALIDATE_PREFIXES: Readonly<Record<string, readonly string[]>> = {
   mail: ['/api/admin/mail', '/api/v1/mail', '/api/admin/activity'],
-  call: ['/api/admin/calls', '/api/v1/calls', '/api/admin/activity'],
   board: ['/api/admin/board', '/api/v1/board', '/api/admin/activity'],
   file: ['/api/admin/files', '/api/v1/files', '/api/admin/uploads', '/api/admin/activity'],
   approval: ['/api/admin/approvals', '/api/admin/activity'],

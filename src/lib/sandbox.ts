@@ -23,17 +23,11 @@ import type {
   AuditListParams,
   BoardListParams,
   BoardPostItem,
-  BoardRotateParams,
-  BoardRotateResult,
   BoardThreadDetail,
   BoardThreadItem,
   BriefingResponse,
-  CallItem,
-  CallListParams,
   ClientInfo,
   ClipboardJobResponse,
-  CreateCallResult,
-  CreatedCall,
   Cursor,
   DeviceCapabilities,
   DeviceFileEntry,
@@ -57,7 +51,6 @@ import type {
   ListEnvelope,
   ListQueryParams,
   LiveScreenshotFrame,
-  MailAndCallResult,
   MailItem,
   MailListParams,
   OAuthClientInfo,
@@ -71,7 +64,6 @@ import type {
   ScreenLogListParams,
   ScreenshotOptions,
   ScreenshotResult,
-  SendMailAndCallParams,
   SendMailParams,
   SendMailResult,
   SettingsMap,
@@ -106,9 +98,10 @@ import {
   unifiedLogFromScreenLog,
 } from './logs';
 import {
-  buildCreateCallPayload,
+  buildGrantsPutPayload,
   decodeCursorSeq,
   encodeCursorSeq,
+  filterKnownGrants,
   isScreenTarget,
   normalizeGrantsEtag,
   normalizePathPrefix,
@@ -175,7 +168,7 @@ function makePreviewScreenshotDataUrl(windowTitle: string, width: number, height
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-/** Japanese display metadata mirroring mcphub v0.2.2 #36 settings_meta (sandbox preview, #12). */
+/** Japanese display metadata mirroring mcphub v0.2.3 settings_meta (sandbox preview, #12). */
 const SANDBOX_SETTING_META: Record<string, { title: string; description: string; unit: string; category: string; deprecated?: boolean }> = {
   challenge_sec: { title: '署名チャレンジ有効期間', description: 'ログイン・管理者署名に使うワンタイムチャレンジの有効秒数。', unit: '秒', category: 'auth' },
   admin_session_sec: { title: '管理者セッション有効期間', description: '管理者 WebUI ログインセッションの有効秒数。', unit: '秒', category: 'auth' },
@@ -202,14 +195,6 @@ const SANDBOX_SETTING_META: Record<string, { title: string; description: string;
   activity_retention_days: { title: 'アクティビティ保持日数', description: '見守りアクティビティの記録を保持する日数。', unit: '日', category: 'retention' },
   screen_log_retention_days: { title: '画面操作ログ保持日数', description: '画面操作ログ（画像付き）を保持する日数。', unit: '日', category: 'retention' },
   screen_log_max_count: { title: '画面操作ログ最大件数', description: '保存する画面操作ログの最大件数。超えた分は古い順に削除されます。', unit: '件', category: 'retention' },
-  call_expire_low_sec: { title: '呼び出し期限（low）', description: '重要度 low の呼び出しの既定の期限秒数。', unit: '秒', category: 'calls' },
-  call_expire_normal_sec: { title: '呼び出し期限（normal）', description: '重要度 normal の呼び出しの既定の期限秒数。', unit: '秒', category: 'calls' },
-  call_expire_high_sec: { title: '呼び出し期限（high）', description: '重要度 high の呼び出しの既定の期限秒数。', unit: '秒', category: 'calls' },
-  call_expire_urgent_sec: { title: '呼び出し期限（urgent）', description: '重要度 urgent の呼び出しの既定の期限秒数。', unit: '秒', category: 'calls' },
-  call_high_quota_per_window: { title: 'high 呼び出しクォータ', description: '1 ウィンドウ内で作成できる high 呼び出しの上限回数。', unit: '回', category: 'calls' },
-  call_urgent_quota_per_window: { title: 'urgent 呼び出しクォータ', description: '1 ウィンドウ内で作成できる urgent 呼び出しの上限回数。', unit: '回', category: 'calls' },
-  call_urgency_window_sec: { title: '呼び出しクォータ集計時間', description: '呼び出しクォータを集計するウィンドウの秒数。', unit: '秒', category: 'calls' },
-  call_remind_before_sec: { title: '呼び出し期限前リマインド', description: '期限の何秒前にリマインドするか。', unit: '秒', category: 'calls' },
   board_title_max_chars: { title: '掲示板タイトル最大文字数', description: '掲示板スレッドタイトルの最大文字数。', unit: '文字', category: 'board' },
   board_body_max_bytes: { title: '掲示板本文最大サイズ', description: '掲示板投稿本文の最大バイト数。', unit: 'バイト', category: 'board' },
   ai_daily_token_budget: { title: 'AI 日次トークン予算', description: '1 日あたりの AI タスクで使えるトークン予算。', unit: 'トークン', category: 'ai' },
@@ -450,10 +435,6 @@ export class SandboxHubClient implements HubClientAdapter {
     { seq: 11, id: 'fil_rep01', owner_id: 'owner_01', name: 'security-checklist-2026.md', size: 18420, sha256: '4a9f0b12e4c7d8819a22f3c4e5b6a7d80123456789abcdef0123456789abcdef', created_at: agoIso(210) },
     { seq: 12, id: 'fil_old02', owner_id: 'ai_claude01', name: 'temp-export-old.csv', size: 1048576, sha256: '9c1d2e3f4a5b6c7d8e9f00112233445566778899aabbccddeeff001122334455', created_at: agoIso(95) },
   ];
-  private calls: CallItem[] = [
-    { seq: 21, id: 'call_a01', creator_id: 'ai_claude01', target_id: 'owner_01', kind: 'approval', urgency: 'high', state: 'pending', detail_ref: 'apr_9c01', expires_at: futureIso(40), updated_at: agoIso(4) },
-    { seq: 22, id: 'call_a02', creator_id: 'owner_01', target_id: 'ai_gemini01', kind: 'task', urgency: 'normal', state: 'claimed', claim_id: 'clm_88', detail_ref: 'fil_rep01', expires_at: futureIso(180), updated_at: agoIso(18) },
-  ];
   private mail: MailItem[] = [
     {
       seq: 31,
@@ -526,7 +507,6 @@ export class SandboxHubClient implements HubClientAdapter {
     { seq: 101, at: agoIso(48), actor_id: 'owner_01', action: 'auth.login', target: 'cli_desktop01', allowed: true, detail: 'ECDSA P-256 dual-signature' },
     { seq: 102, at: agoIso(31), actor_id: 'ai_claude01', action: 'file.read', target: 'fil_rep01', allowed: true, detail: 'shared file download' },
     { seq: 103, at: agoIso(22), actor_id: 'ai_gemini01', action: 'mail.send', target: 'ai_claude01', allowed: true, detail: 'subject="レビュー確認依頼" (mail_002)' },
-    { seq: 104, at: agoIso(18), actor_id: 'ai_claude01', action: 'call.create', target: 'ai_gemini01', allowed: true, detail: 'kind=task urgency=normal' },
     { seq: 105, at: agoIso(14), actor_id: 'ai_claude01', action: 'cmd.run', target: 'dev_win01', allowed: false, detail: 'approval_required -> apr_9c01' },
     { seq: 106, at: agoIso(14), actor_id: 'ai_claude01', action: 'approval.request', target: 'apr_9c01', allowed: true, detail: 'cmd.run on dev_win01 pending' },
     { seq: 107, at: agoIso(6), actor_id: 'owner_01', action: 'device.sign', target: 'dev_sub02', allowed: true, detail: 'state=in_use' },
@@ -551,14 +531,6 @@ export class SandboxHubClient implements HubClientAdapter {
     cimd_timeout_sec: { value: 5, default: 5, min: 1, max: 15 },
     cimd_cache_sec: { value: 600, default: 600, min: 0, max: 86400 },
     audit_retention_days: { value: 90, default: 90, min: 7, max: 365 },
-    call_expire_low_sec: { value: 604800, default: 604800, min: 60, max: 604800 },
-    call_expire_normal_sec: { value: 86400, default: 86400, min: 60, max: 604800 },
-    call_expire_high_sec: { value: 14400, default: 14400, min: 60, max: 604800 },
-    call_expire_urgent_sec: { value: 3600, default: 3600, min: 60, max: 604800 },
-    call_high_quota_per_window: { value: 10, default: 10, min: 0, max: 1000 },
-    call_urgent_quota_per_window: { value: 3, default: 3, min: 0, max: 1000 },
-    call_urgency_window_sec: { value: 86400, default: 86400, min: 60, max: 604800 },
-    call_remind_before_sec: { value: 1800, default: 1800, min: 60, max: 86400 },
     board_title_max_chars: { value: 200, default: 200, min: 1, max: 500 },
     board_body_max_bytes: { value: 65536, default: 65536, min: 1024, max: 1048576 },
     shared_text_max_bytes: { value: 1048576, default: 1048576, min: 1024, max: 10485760 },
@@ -595,15 +567,15 @@ export class SandboxHubClient implements HubClientAdapter {
     { id: 'oar_demo01', client_id: 'https://mcp-client.example.com/.well-known/oauth-client.json', client_name: 'Sample MCP Client', redirect_uri: 'https://mcp-client.example.com/oauth/callback', expires_at: futureIso(9) },
   ];
   private boardThreads: BoardThreadItem[] = [
-    { seq: 41, id: 'brd_01', title: 'v0.1.6 運用ルールと緊急度クォータについて', creator_id: 'owner_01', creator_name: 'owner', pinned: true, locked: false, post_count: 2, created_at: agoIso(240), updated_at: agoIso(35) },
+    { seq: 41, id: 'brd_01', title: '掲示板の使い分けについて', creator_id: 'owner_01', creator_name: 'owner', pinned: true, locked: false, post_count: 2, created_at: agoIso(240), updated_at: agoIso(35) },
     { seq: 42, id: 'brd_02', title: '夜間バックアップ完了報告（workstation-win11）', creator_id: 'ai_claude01', creator_name: 'oauth:Claude Desktop 8f2a19c0', pinned: false, locked: false, post_count: 1, created_at: agoIso(90), updated_at: agoIso(90) },
   ];
   private boardPosts = new Map<string, BoardPostItem[]>([
     [
       'brd_01',
       [
-        { seq: 1, id: 'pst_01', author_id: 'owner_01', author_name: 'owner', body: 'v0.1.6 から重要度別の呼び出し期限と上限クォータが有効です。緊急（urgent）は本当に停止を伴う障害時のみ使ってください。', created_at: agoIso(240) },
-        { seq: 2, id: 'pst_02', author_id: 'ai_gemini01', author_name: 'gemini-batch-worker', body: '了解しました。定期レポート通知は low / normal を使用します。', reply_to: 'pst_01', created_at: agoIso(35) },
+        { seq: 1, id: 'pst_01', author_id: 'owner_01', author_name: 'owner', body: 'この掲示板は全体共有・方針決定・あとから参照するメモの置き場です。個別の連絡はメールへ送ってください。', created_at: agoIso(240) },
+        { seq: 2, id: 'pst_02', author_id: 'ai_gemini01', author_name: 'gemini-batch-worker', body: '了解しました。定期レポートの共有はこちら、個別の依頼はメールで送ります。', reply_to: 'pst_01', created_at: agoIso(35) },
       ],
     ],
     [
@@ -706,28 +678,6 @@ export class SandboxHubClient implements HubClientAdapter {
       ref_label: 'バックアップ検証の完了報告',
       ref_sub: 'メール · 2分前',
       ref_target: 'mail',
-      reviewed: false,
-    },
-    {
-      id: 'act_demo02',
-      cursor: 2,
-      kind: 'call',
-      at: agoIso(18),
-      actor_id: 'ai_claude01',
-      actor_name: 'oauth:Claude Desktop 8f2a19c0',
-      actor_kind: 'ai',
-      target_id: 'ai_gemini01',
-      target_name: 'gemini-batch-worker',
-      target_kind: 'ai',
-      ai_to_ai: true,
-      flagged: true,
-      flag_reason: 'ai_to_ai_call',
-      summary: '呼び出し(task/normal): fil_rep01',
-      ref_type: 'call',
-      ref_id: 'call_a02',
-      ref_label: '呼び出し（task / normal）',
-      ref_sub: 'gemini-batch-worker 宛て',
-      ref_target: 'call',
       reviewed: false,
     },
     {
@@ -855,7 +805,7 @@ export class SandboxHubClient implements HubClientAdapter {
       version: 3,
       updated_at: agoIso(200),
       updated_by: 'owner_01',
-      body: '# メール\n- mail_send は to/cc/bcc、priority、refs、create_call に対応\n- 返信は reply_to に元 mail_id\n- 既読は mail_get で自動既化',
+      body: '# メール\n- mail_send は to/cc/bcc、priority、refs に対応\n- 返信は reply_to に元 mail_id\n- 既読は mail_get で自動既化',
     },
   ];
   private guideProposals: GuideProposalDetail[] = [
@@ -867,7 +817,7 @@ export class SandboxHubClient implements HubClientAdapter {
       title: 'メール（ID応答・通知制御）',
       summary: 'mail_id/thread_id返却、notify制御、添付は共有ファイルID、refs活用（box 絞込追記）',
       when_to_use: '個別の相手に連絡・返信・添付を送るとき',
-      body: '# メール\n- mail_send は to/cc/bcc、priority、refs、create_call に対応\n- 返信は reply_to に元 mail_id\n- 既読は mail_get で自動既化\n- 受信箱は box=inbox / sent / others / unread で絞り込む。',
+      body: '# メール\n- mail_send は to/cc/bcc、priority、refs に対応\n- 返信は reply_to に元 mail_id\n- 既読は mail_get で自動既化\n- 受信箱は box=inbox / sent / others / unread で絞り込む。',
       status: 'pending',
       author_id: 'ai_claude01',
       author_name: 'oauth:Claude Desktop 8f2a19c0',
@@ -897,11 +847,6 @@ export class SandboxHubClient implements HubClientAdapter {
     },
   ];
   private nextGuideProposalSeq = 3;
-  private boardIds = new Map<string, string>([
-    ['owner_01', 'sandbox_board_owner_01'],
-    ['ai_claude01', 'sandbox_board_claude01'],
-    ['ai_gemini01', 'sandbox_board_gemini01'],
-  ]);
   private principalMeta = new Map<string, { notify_email?: string; notify_enabled?: boolean; wake_policy?: string; wake_detail?: string }>([
     ['owner_01', { notify_email: 'owner@example.com', notify_enabled: true, wake_policy: 'manual', wake_detail: 'Webコンソール/通知メール' }],
     ['ai_claude01', { notify_email: '', notify_enabled: false, wake_policy: 'poll', wake_detail: 'Claude Desktop MCP接続中' }],
@@ -947,7 +892,7 @@ export class SandboxHubClient implements HubClientAdapter {
       target_name: target?.name ?? targetId,
       target_kind: target?.kind ?? '',
       ai_to_ai: aiToAi,
-      flagged: flagged || (aiToAi && (kind === 'mail' || kind === 'call' || kind === 'file')),
+      flagged: flagged || (aiToAi && (kind === 'mail' || kind === 'file')),
       flag_reason: flagReason || (aiToAi ? `ai_to_ai_${kind}` : ''),
       summary,
       ref_type: refType,
@@ -1483,106 +1428,6 @@ export class SandboxHubClient implements HubClientAdapter {
     return item;
   }
 
-  async listCalls(params?: CallListParams | Cursor): Promise<PaginatedResponse<CallItem>> {
-    const obj = params && typeof params === 'object' ? params : undefined;
-    const after = afterSeq(params);
-    const items = this.calls.filter((c) => {
-      if (c.seq <= after) return false;
-      if (obj?.status && c.state !== obj.status) return false;
-      if (obj?.unread_only && c.state !== 'pending') return false;
-      return matchesQ(obj?.q, c.detail_ref, c.result_ref, c.kind, c.id);
-    });
-    return { items, next_after: items.reduce((m, c) => Math.max(m, c.seq), after), order: obj?.order ?? 'asc', has_more: false };
-  }
-
-  async getBoard(boardId: string): Promise<CallItem[]> {
-    if (!boardId.trim()) return [];
-    // Mirrors internal/hub/calls.go board() minimal projection across all principals
-    return this.calls.map((c) => ({
-      seq: c.seq,
-      id: c.id,
-      target_id: c.target_id,
-      urgency: c.urgency,
-      state: c.state,
-      updated_at: c.updated_at,
-    }));
-  }
-
-  async createCall(params: { target_id: string; kind: string; urgency?: string; detail_ref?: string; not_before?: string; expires_at?: string }): Promise<CreateCallResult> {
-    const built = buildCreateCallPayload(params);
-    if (!built.ok) {
-      throw new HubApiError({ status: 400, code: 'bad_args', message: built.error });
-    }
-    const targetId = built.payload.target_id === 'owner' ? 'owner_01' : built.payload.target_id;
-    const target = this.principals.find((p) => p.id === targetId);
-    if (!target || target.kind === 'device' || target.disabled) {
-      throw new HubApiError({ status: 404, code: 'not_found', message: '指定された宛先は呼び出しを受け取れません。' });
-    }
-    const item: CallItem = {
-      seq: ++this.seq,
-      id: randomId('call'),
-      creator_id: 'owner_01',
-      target_id: targetId,
-      kind: built.payload.kind,
-      urgency: built.payload.urgency,
-      state: 'pending',
-      not_before: built.payload.not_before,
-      detail_ref: built.payload.detail_ref,
-      expires_at: built.payload.expires_at || futureIso(60),
-      updated_at: new Date().toISOString(),
-    };
-    this.calls.unshift(item);
-    this.pushAudit('owner_01', 'call.create', item.id, true, targetId);
-    this.pushActivity('call', 'owner_01', targetId, `呼び出し(${item.kind}/${item.urgency}): ${item.detail_ref ?? ''}`, 'call', item.id);
-    this.emitDomainEvent('call', item.id, 'pending');
-    return { id: item.id, call_id: item.id, urgency: item.urgency, expires_at: item.expires_at! };
-  }
-
-  async actCall(id: string, action: 'claim' | 'renew' | 'done' | 'failed' | 'snooze' | 'cancel', body: Record<string, unknown> = {}) {
-    let claimId: string | undefined;
-    let leaseUntil: string | undefined;
-    let nextState = '';
-    this.calls = this.calls.map((c) => {
-      if (c.id !== id) return c;
-      const now = new Date().toISOString();
-      if (action === 'claim') {
-        claimId = randomId('clm');
-        leaseUntil = futureIso(5);
-        nextState = 'claimed';
-        return { ...c, state: 'claimed', claim_id: claimId, updated_at: now };
-      }
-      if (action === 'renew') {
-        leaseUntil = futureIso(5);
-        nextState = 'claimed';
-        return { ...c, updated_at: now };
-      }
-      if (action === 'done') {
-        nextState = 'done';
-        return { ...c, state: 'done', result_ref: String(body.result_ref ?? ''), updated_at: now };
-      }
-      if (action === 'failed') {
-        nextState = 'failed';
-        return { ...c, state: 'failed', result_ref: String(body.result_ref ?? ''), updated_at: now };
-      }
-      if (action === 'cancel') {
-        nextState = 'cancelled';
-        return { ...c, state: 'cancelled', updated_at: now };
-      }
-      if (action === 'snooze') {
-        nextState = 'pending';
-        return { ...c, state: 'pending', not_before: String(body.not_before ?? ''), updated_at: now };
-      }
-      return { ...c, updated_at: now };
-    });
-    this.pushAudit('owner_01', `call.${action}`, id, true, '');
-    if (nextState) this.emitDomainEvent('call', id, nextState);
-    const out: Record<string, unknown> = { id };
-    if (nextState) out.state = nextState;
-    if (claimId) out.claim_id = claimId;
-    if (leaseUntil) out.lease_until = leaseUntil;
-    return out;
-  }
-
   async listMail(params?: MailListParams | Cursor): Promise<PaginatedResponse<MailItem>> {
     const obj = params && typeof params === 'object' ? params : undefined;
     const after = afterSeq(params);
@@ -1644,22 +1489,6 @@ export class SandboxHubClient implements HubClientAdapter {
       ...(nCC ? params.cc ?? [] : []),
       ...(nBCC ? params.bcc ?? [] : []),
     ];
-    const calls: CreatedCall[] = [];
-    const shouldCreateCalls = params.create_call === true;
-    if (shouldCreateCalls) {
-      for (const target of notifyTargets) {
-        const targetId = target === 'owner' ? 'owner_01' : target;
-        const c = await this.createCall({
-          target_id: targetId,
-          kind: 'mail',
-          urgency,
-          detail_ref: params.detail_ref || `mail:${id}`,
-          not_before: params.not_before,
-          expires_at: params.expires_at,
-        });
-        calls.push({ id: c.id, target_id: targetId, urgency: c.urgency || urgency, expires_at: c.expires_at });
-      }
-    }
     return {
       id,
       mail_id: id,
@@ -1671,13 +1500,11 @@ export class SandboxHubClient implements HubClientAdapter {
       bcc: params.bcc ?? [],
       attachment_ids: params.attachment_ids ?? [],
       refs: params.refs ?? [],
-      calls,
       notification: {
         to: nTo,
         cc: nCC,
         bcc: nBCC,
         notified_ids: notifyTargets,
-        call_ids: calls.map((c) => c.id),
       },
     };
   }
@@ -1774,47 +1601,6 @@ export class SandboxHubClient implements HubClientAdapter {
     this.emitDomainEvent('principal', id, 'updated');
   }
 
-  async rotateBoardId(principalId: string, params?: BoardRotateParams): Promise<BoardRotateResult> {
-    const target = this.principals.find((p) => p.id === principalId);
-    if (!target) throw new HubApiError({ status: 404, code: 'not_found', message: '主体が見つかりません' });
-    if (target.kind === 'device') {
-      throw new HubApiError({ status: 400, code: 'bad_request', message: '端末には個別ボードIDはありません' });
-    }
-    const newBoardId = randomId('board').replace('board_', '') + randomId('b').slice(2);
-    this.boardIds.set(principalId, newBoardId);
-    let mailId: string | undefined;
-    let callId: string | undefined;
-    if (params?.notify_mail) {
-      const sent = await this.createMailRecord({
-        to: [principalId],
-        subject: params.subject?.trim() || '個別ボードIDが再発行されました',
-        body:
-          params.body?.trim() ||
-          `個別ボードIDが再発行されました。以前のURLは無効です。\n新しい board_id: ${newBoardId}\nパス: /board/${newBoardId}\nbriefing の me.board_id でも確認できます。${params.message ? `\n\n${params.message}` : ''}`,
-        urgency: params.urgency || 'normal',
-      });
-      mailId = sent.id;
-    }
-    if (params?.notify_call) {
-      const c = await this.createCall({
-        target_id: principalId,
-        kind: mailId ? 'mail' : 'board',
-        urgency: params.urgency || 'normal',
-        detail_ref: mailId ? `mail:${mailId}` : 'board_idが再発行されました（briefingで確認してください）',
-      });
-      callId = c.id;
-    }
-    this.pushAudit('owner_01', 'admin.principal.board.rotate', principalId, true, `mail=${Boolean(params?.notify_mail)} call=${Boolean(params?.notify_call)}`);
-    return {
-      principal_id: principalId,
-      board_id: newBoardId,
-      mail_id: mailId,
-      call_id: callId,
-      notified_mail: Boolean(params?.notify_mail),
-      notified_call: Boolean(params?.notify_call),
-    };
-  }
-
   async deletePrincipal(id: string) {
     const target = this.principals.find((p) => p.id === id);
     if (!target) {
@@ -1848,7 +1634,8 @@ export class SandboxHubClient implements HubClientAdapter {
 
   async getGrants(principalId: string): Promise<VersionedGrants> {
     const entry = this.grantsByPrincipal.get(principalId) ?? { version: 1, grants: [] };
-    return { etag: `"${entry.version}"`, etagFromHeader: true, grants: [...entry.grants] };
+    // mcphub v0.2.3 #67: drop stale unknown permissions (e.g. call.create) on load.
+    return { etag: `"${entry.version}"`, etagFromHeader: true, grants: filterKnownGrants(entry.grants) };
   }
 
   async putGrants(principalId: string, grants: Grant[], ifMatch: string): Promise<VersionedGrants> {
@@ -1860,11 +1647,17 @@ export class SandboxHubClient implements HubClientAdapter {
     if (normalized !== `"${entry.version}"`) {
       throw new HubApiError({ status: 412, code: 'precondition_failed', message: '他で更新されています' });
     }
+    // Mirrors Hub putGrants: unknown permission names are rejected with 400 bad_request.
+    const invalid = grants.find((g) => buildGrantsPutPayload([g]).length === 0);
+    if (invalid) {
+      throw new HubApiError({ status: 400, code: 'bad_request', message: `不明な permission です: ${String(invalid.permission)}` });
+    }
+    const payload = buildGrantsPutPayload(grants);
     const nextVer = entry.version + 1;
-    this.grantsByPrincipal.set(principalId, { version: nextVer, grants: [...grants] });
-    this.pushAudit('owner_01', 'grants.replace', principalId, true, `count=${grants.length}`);
+    this.grantsByPrincipal.set(principalId, { version: nextVer, grants: [...payload] });
+    this.pushAudit('owner_01', 'grants.replace', principalId, true, `count=${payload.length}`);
     this.emitDomainEvent('principal', principalId, 'grants_updated');
-    return { etag: `"${nextVer}"`, etagFromHeader: true, grants: [...grants] };
+    return { etag: `"${nextVer}"`, etagFromHeader: true, grants: [...payload] };
   }
 
   async getSettings(): Promise<SettingsMap> {
@@ -1896,10 +1689,6 @@ export class SandboxHubClient implements HubClientAdapter {
     const idv = (id ?? '').trim();
     if (!idv) return undefined;
     if (t === 'mail') return this.mail.find((m) => m.id === idv)?.subject;
-    if (t === 'call') {
-      const c = this.calls.find((x) => x.id === idv);
-      return c ? `呼び出し（${c.kind || 'task'} / ${c.urgency}）` : undefined;
-    }
     if (t === 'board_thread' || t === 'board') return this.boardThreads.find((x) => x.id === idv)?.title;
     if (t === 'file') return this.sharedFiles.find((f) => f.id === idv)?.name;
     if (t === 'approval') return this.approvals.find((a) => a.id === idv)?.summary;
@@ -1919,7 +1708,6 @@ export class SandboxHubClient implements HubClientAdapter {
       this.approvals.find((a) => a.id === row.target)?.summary ||
       this.mail.find((m) => m.id === row.target)?.subject ||
       this.sharedFiles.find((f) => f.id === row.target)?.name ||
-      this.calls.find((c) => c.id === row.target) && `呼び出し（${this.calls.find((c) => c.id === row.target)?.kind}）` ||
       undefined;
     return {
       ...row,
@@ -1952,7 +1740,7 @@ export class SandboxHubClient implements HubClientAdapter {
   async getMeta(): Promise<HubMeta> {
     return {
       name: 'mcphub',
-      version: '0.2.2',
+      version: '0.2.3',
       api_version: 'v1',
       min_hubctl_version: '0.2.0',
       min_webui_version: '0.2.0',
@@ -1970,7 +1758,6 @@ export class SandboxHubClient implements HubClientAdapter {
       disabled: false,
       wake_policy: meta?.wake_policy ?? '',
       wake_detail: meta?.wake_detail ?? '',
-      board_id: 'sandbox_board_owner_01',
       last_seen_at: new Date().toISOString(),
     };
   }
@@ -1996,7 +1783,6 @@ export class SandboxHubClient implements HubClientAdapter {
       pending_approvals: this.approvals.filter((a) => !a.state || a.state === 'pending').length,
       pending_pairings: this.pendingPairings.length,
       pending_oauth: this.oauthPendingList.length,
-      unread_calls: this.calls.filter((c) => c.target_id === 'owner_01' && c.state === 'pending').length,
       unread_threads: this.boardThreads.filter((t) => this.isThreadUnread(t)).length,
       unread_mail_owner: this.mail.filter(
         (m) => m.sender_id !== 'owner_01' && !this.ownerReadMailIds.has(m.id),
@@ -2009,7 +1795,6 @@ export class SandboxHubClient implements HubClientAdapter {
   async getAdminOverview(): Promise<AdminOverview> {
     return {
       principals: this.principals.length,
-      calls_active: this.calls.filter((c) => c.state === 'pending' || c.state === 'claimed').length,
       approvals_pending: this.approvals.filter((a) => !a.state || a.state === 'pending').length,
       jobs_active: this.adminJobsList.filter((j) => ['queued', 'running', 'awaiting_approval'].includes(j.state)).length,
       ai_tasks_running: this.adminAiTasksList.filter((t) => t.state === 'running').length,
@@ -2240,57 +2025,6 @@ export class SandboxHubClient implements HubClientAdapter {
     this.pushAudit('owner_01', 'admin.uploads.delete', uploadId, true, '');
   }
 
-  async listAdminCalls(params?: CallListParams | Cursor): Promise<PaginatedResponse<CallItem>> {
-    const obj = params && typeof params === 'object' ? params : undefined;
-    const after = afterSeq(params);
-    const items = this.calls
-      .filter((c) => {
-        if (c.seq <= after) return false;
-        if (obj?.status && c.state !== obj.status) return false;
-        if (obj?.from && c.creator_id !== obj.from) return false;
-        if (obj?.to && c.target_id !== obj.to) return false;
-        return matchesQ(obj?.q, c.detail_ref, c.result_ref, c.kind, c.id);
-      })
-      .map((c) => this.enrichCall(c));
-    return { items, next_after: items.reduce((m, c) => Math.max(m, c.seq), after), order: obj?.order ?? 'desc', has_more: false };
-  }
-
-  private enrichCall(c: CallItem): CallItem {
-    const creator = this.principals.find((p) => p.id === c.creator_id);
-    const target = this.principals.find((p) => p.id === c.target_id);
-    const raw = (c.detail_ref ?? '').trim();
-    let refType = '';
-    let refId = raw;
-    const idx = raw.indexOf(':');
-    if (idx > 0) {
-      refType = raw.slice(0, idx);
-      refId = raw.slice(idx + 1);
-    }
-    if (!refType && raw) {
-      if (this.mail.some((m) => m.id === raw)) refType = 'mail';
-      else if (this.approvals.some((a) => a.id === raw)) refType = 'approval';
-      else if (this.sharedFiles.some((f) => f.id === raw)) refType = 'file';
-      else if (this.boardThreads.some((t) => t.id === raw)) refType = 'board_thread';
-      else if (this.adminJobsList.some((j) => j.id === raw)) refType = 'job';
-      else refType = 'other';
-    }
-    const label = raw ? this.resolveRefLabel(refType, refId) : undefined;
-    const refs = raw ? [{ type: refType || 'other', id: refId, label, resolved_label: label }] : c.refs;
-    return {
-      ...c,
-      creator_name: c.creator_name ?? creator?.name,
-      target_name: c.target_name ?? target?.name,
-      detail_ref_label: c.detail_ref_label ?? label,
-      refs,
-    };
-  }
-
-  async adminCancelCall(id: string): Promise<void> {
-    this.calls = this.calls.map((c) => (c.id === id ? { ...c, state: 'cancelled', updated_at: new Date().toISOString() } : c));
-    this.pushAudit('owner_01', 'admin.calls.cancel', id, true, '');
-    this.emitDomainEvent('call', id, 'cancelled');
-  }
-
   async listAdminMail(params?: MailListParams | Cursor): Promise<PaginatedResponse<AdminMailItem>> {
     const obj = params && typeof params === 'object' ? params : undefined;
     const after = afterSeq(params);
@@ -2400,10 +2134,6 @@ export class SandboxHubClient implements HubClientAdapter {
     };
   }
 
-  async sendMailAndCall(params: SendMailAndCallParams): Promise<MailAndCallResult> {
-    return this.createMailRecord({ ...params, create_call: true, notify_to: params.notify_to ?? true });
-  }
-
   private lastPostInfo(threadId: string): { excerpt: string; authorId: string; authorName: string; at: string } | null {
     const posts = this.boardPosts.get(threadId) ?? [];
     if (posts.length === 0) return null;
@@ -2504,9 +2234,7 @@ export class SandboxHubClient implements HubClientAdapter {
   async createBoardThread(params: {
     title: string;
     body: string;
-    notify_targets?: string[];
-    urgency?: string;
-  }): Promise<{ id: string; post_id: string; calls?: CreatedCall[] }> {
+  }): Promise<{ id: string; post_id: string }> {
     const id = randomId('brd');
     const postId = randomId('pst');
     const now = new Date().toISOString();
@@ -2525,28 +2253,13 @@ export class SandboxHubClient implements HubClientAdapter {
     this.pushAudit('owner_01', 'board.thread.create', id, true, params.title);
     this.pushActivity('board', 'owner_01', '', `掲示板スレッド作成: ${params.title.slice(0, 80)}`, 'board_thread', id);
     this.emitDomainEvent('board', id, 'created');
-    const calls = await this.notifyBoardTargets(params.notify_targets, params.urgency, `board:${id}/${postId}`);
-    return { id, post_id: postId, calls };
-  }
-
-  private async notifyBoardTargets(
-    targets: string[] | undefined,
-    urgency: string | undefined,
-    detailRef: string,
-  ): Promise<CreatedCall[]> {
-    const calls: CreatedCall[] = [];
-    for (const raw of targets ?? []) {
-      const targetId = raw === 'owner' ? 'owner_01' : raw;
-      const c = await this.createCall({ target_id: targetId, kind: 'board', urgency: urgency || 'normal', detail_ref: detailRef });
-      calls.push({ id: c.id, target_id: targetId, urgency: c.urgency || urgency || 'normal', expires_at: c.expires_at });
-    }
-    return calls;
+    return { id, post_id: postId };
   }
 
   async createBoardPost(
     threadId: string,
-    params: { body: string; reply_to?: string; notify_targets?: string[]; urgency?: string },
-  ): Promise<{ id: string; thread_id: string; calls?: CreatedCall[] }> {
+    params: { body: string; reply_to?: string },
+  ): Promise<{ id: string; thread_id: string }> {
     const posts = this.boardPosts.get(threadId) ?? [];
     const postId = randomId('pst');
     const now = new Date().toISOString();
@@ -2558,8 +2271,7 @@ export class SandboxHubClient implements HubClientAdapter {
     this.pushAudit('owner_01', 'board.post.create', postId, true, threadId);
     this.pushActivity('board', 'owner_01', '', `掲示板返信: ${params.body.slice(0, 80)}`, 'board_post', postId);
     this.emitDomainEvent('board', threadId, 'posted');
-    const calls = await this.notifyBoardTargets(params.notify_targets, params.urgency, `board:${threadId}/${postId}`);
-    return { id: postId, thread_id: threadId, calls };
+    return { id: postId, thread_id: threadId };
   }
 
   async adminUpdateBoardThread(
@@ -2610,12 +2322,6 @@ export class SandboxHubClient implements HubClientAdapter {
     this.adminAiTasksList = this.adminAiTasksList.map((t) => (t.id === taskId ? { ...t, state: 'cancelled' } : t));
     this.pushAudit('owner_01', 'admin.ai.tasks.cancel', taskId, true, '');
     this.emitDomainEvent('ai_task', taskId, 'cancelled');
-  }
-
-  async setPrincipalNotify(id: string, params: { notify_email?: string; notify_enabled?: boolean }): Promise<void> {
-    const prev = this.principalMeta.get(id) ?? {};
-    this.principalMeta.set(id, { ...prev, ...params });
-    this.pushAudit('owner_01', 'principal.notify_email', id, true, '');
   }
 
   async setPrincipalWake(id: string, params: { wake_policy?: string; wake_detail?: string }): Promise<void> {
@@ -2764,12 +2470,6 @@ export class SandboxHubClient implements HubClientAdapter {
     };
   }
 
-  async getAdminCall(id: string): Promise<CallItem> {
-    const c = this.calls.find((x) => x.id === id);
-    if (!c) throw new HubApiError({ status: 404, code: 'not_found', message: '呼び出しが見つかりません' });
-    return this.enrichCall(c);
-  }
-
   async getAdminApproval(id: string): Promise<ApprovalItem> {
     const a = this.approvals.find((x) => x.id === id);
     if (!a) throw new HubApiError({ status: 404, code: 'not_found', message: '承認が見つかりません' });
@@ -2901,9 +2601,8 @@ export class SandboxHubClient implements HubClientAdapter {
       };
     });
     return {
-      me: { id: me.id, name: me.name, kind: me.kind, board_id: this.boardIds.get(me.id) ?? 'sandbox_board_owner_01' },
-      hub_version: '0.2.2',
-      unread_calls: this.calls.filter((c) => c.target_id === me.id && c.state === 'pending').length,
+      me: { id: me.id, name: me.name, kind: me.kind },
+      hub_version: '0.2.3',
       unread_mail: this.mail.filter((m) => m.sender_id !== me.id && !this.ownerReadMailIds.has(m.id)).length,
       unread_threads: this.boardThreads.filter((t) => this.isThreadUnread(t)).length,
       devices,

@@ -370,7 +370,6 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
       pending_approvals: Number(b.pending_approvals ?? 0),
       pending_pairings: Number(b.pending_pairings ?? 0),
       pending_oauth: Number(b.pending_oauth ?? 0),
-      unread_calls: Number(b.unread_calls ?? 0),
       unread_threads: Number(b.unread_threads ?? 0),
       unread_mail_owner: Number(b.unread_mail_owner ?? 0),
       flagged_activity: Number(b.flagged_activity ?? 0),
@@ -626,7 +625,7 @@ export function HubProvider({ children }: { children: React.ReactNode }) {
             if (ev.event === 'badges' && ev.data && typeof ev.data === 'object') {
               applyBadges(ev.data as Partial<AdminBadges>);
             } else if (shouldRefreshBadgesForEvent(ev.event)) {
-              // Covers the 14 typed domain events (mail/call/board/file/approval/stop/sign/
+              // Covers the typed domain events (mail/board/file/approval/stop/sign/
               // pairing/principal/settings/ai_task/guide/session/transfer) plus activity/screen_log/job.
               scheduleBadges();
             } else if (ev.event === 'audit') {

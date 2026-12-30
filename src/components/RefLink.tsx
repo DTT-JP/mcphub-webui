@@ -6,7 +6,7 @@ import { canonicalRefType, refRoute, refTypeLabel } from '../lib/route';
 export interface RefLinkProps {
   type?: string | null;
   id?: string | null;
-  /** Resolved human label (mail subject, call label, file name, device name, approval summary ...). */
+  /** Resolved human label (mail subject, file name, device name, approval summary ...). */
   label?: string | null;
   sub?: string | null;
   /** Destination device for job deep links (`/devices?device=...&job=...`). */
@@ -23,7 +23,6 @@ export interface RefLinkProps {
 
 const DEFAULT_LABELS: Record<string, string> = {
   mail: '（件名なしのメール）',
-  call: '呼び出し',
   board_thread: '掲示板スレッド',
   board_post: '掲示板の投稿',
   file: 'ファイル',
@@ -40,7 +39,7 @@ const DEFAULT_LABELS: Record<string, string> = {
 };
 
 /**
- * Displays a referenced object (mail / call / board thread / file / device / principal / approval ...)
+ * Displays a referenced object (mail / board thread / file / device / principal / approval ...)
  * with its human-readable label and a concise type badge. Clicking jumps straight to the target
  * deep link; the raw ID is only exposed through a subtle secondary copy button / tooltip.
  */

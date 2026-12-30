@@ -196,7 +196,7 @@ export function BriefingView() {
 
   // #19: live updates for guide proposals/decisions and briefing inputs (skipCache).
   useLiveEvents({
-    events: ['guide', 'principal', 'stop', 'sign', 'pairing', 'call', 'mail'],
+    events: ['guide', 'principal', 'stop', 'sign', 'pairing', 'mail'],
     debounceMs: 600,
     reload: (reason, ev) => {
       if (!client) return;
@@ -389,10 +389,6 @@ export function BriefingView() {
     );
   };
 
-  const shareProposalByCall = (p: GuideProposalItem | GuideProposalDetail) => {
-    navigate(withRouteParams('/comms', '', { tab: 'calls', callRef: p.id }));
-  };
-
   const summary = briefing?.permissions_summary;
 
   return (
@@ -431,15 +427,9 @@ export function BriefingView() {
                     </dd>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <dt className="text-slate-500 dark:text-slate-400">個別ボード ID</dt>
-                    <dd className="font-mono break-all text-slate-900 dark:text-slate-100 text-right">
-                      {briefing.me.board_id || '—'}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between gap-3">
-                    <dt className="text-slate-500 dark:text-slate-400">未読メール / 未完了呼び出し / 未読掲示板</dt>
+                    <dt className="text-slate-500 dark:text-slate-400">未読メール / 未読掲示板</dt>
                     <dd className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                      {briefing.unread_mail} / {briefing.unread_calls} / {briefing.unread_threads ?? 0}
+                      {briefing.unread_mail} / {briefing.unread_threads ?? 0}
                     </dd>
                   </div>
                   {briefing.hub_version && (
@@ -996,10 +986,6 @@ export function BriefingView() {
                           <Button size="sm" variant="secondary" onClick={() => shareProposalByMail(selectedProposal)}>
                             <Mail className="w-3.5 h-3.5" />
                             メールの参照に載せる
-                          </Button>
-                          <Button size="sm" variant="secondary" onClick={() => shareProposalByCall(selectedProposal)}>
-                            <Send className="w-3.5 h-3.5" />
-                            呼び出しに載せる
                           </Button>
                         </div>
                       </div>

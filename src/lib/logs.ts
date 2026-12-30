@@ -40,12 +40,13 @@ export interface LogKindGroup {
   kinds: UnifiedLogKind[];
 }
 
-/** Filter options required by #8: 種別（すべて / PC操作 / コマンド / メール・呼び出し・掲示板 / ファイル / 承認・停止 / セキュリティ / 管理・設定）. */
+/** Filter options required by #8: 種別（すべて / PC操作 / コマンド / メール・掲示板 / ファイル / 承認・停止 / セキュリティ / 管理・設定）.
+ * mcphub v0.2.3 #67 removed the `call` kind from the Hub's log kind vocabulary. */
 export const LOG_KIND_GROUPS: readonly LogKindGroup[] = [
   { value: 'all', label: 'すべて', kinds: ['all'] },
   { value: 'op', label: 'PC操作', kinds: ['op'] },
   { value: 'command', label: 'コマンド', kinds: ['command'] },
-  { value: 'comm', label: 'メール・呼び出し・掲示板', kinds: ['mail', 'call', 'board'] },
+  { value: 'comm', label: 'メール・掲示板', kinds: ['mail', 'board'] },
   { value: 'file', label: 'ファイル', kinds: ['file'] },
   { value: 'approval_stop', label: '承認・停止', kinds: ['approval', 'stop'] },
   { value: 'security', label: 'セキュリティ', kinds: ['security'] },
@@ -57,7 +58,7 @@ const LEGACY_KIND_ALIASES: Record<string, LogKindGroupValue> = {
   op: 'op',
   command: 'command',
   mail: 'comm',
-  call: 'comm',
+  call: 'comm', // legacy `?kind=call` URL from Hub <= v0.2.2
   board: 'comm',
   comm: 'comm',
   file: 'file',
@@ -90,7 +91,6 @@ export const LOG_KIND_LABELS: Record<string, string> = {
   op: 'PC操作',
   command: 'コマンド',
   mail: 'メール',
-  call: '呼び出し',
   board: '掲示板',
   file: 'ファイル',
   approval: '承認',
@@ -120,7 +120,6 @@ export function logKindTone(kind?: string | null): LogKindTone {
     case 'security':
       return 'red';
     case 'mail':
-    case 'call':
     case 'board':
       return 'emerald';
     default:
@@ -133,7 +132,6 @@ export function auditActionKind(action?: string | null): UnifiedLogKind {
   const a = (action ?? '').trim();
   if (a === 'job.command') return 'command';
   if (a.startsWith('mail.')) return 'mail';
-  if (a.startsWith('call.')) return 'call';
   if (a.startsWith('board.')) return 'board';
   if (a.startsWith('file.')) return 'file';
   if (a.startsWith('approval.')) return 'approval';

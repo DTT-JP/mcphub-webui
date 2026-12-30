@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildCreateCallPayload,
+  buildGrantsPutPayload,
   describeAuditAction,
   formatInputActionSummary,
   isAuditNoise,
@@ -18,7 +18,9 @@ import {
   encodeCursorSeq,
   fetchAllLatestAudit,
   filterAuditByPrefixes,
+  filterKnownGrants,
   getMissingGlobalPermissions,
+  isKnownPermission,
   getOAuthRedirectUri,
   isApprovalPending,
   isCimdClientId,
@@ -42,6 +44,7 @@ import {
   validateSettingPatch,
   validateWindowTextInput,
 } from './rules';
+import { ALL_PERMISSIONS, GRANT_PRESETS, PERMISSION_LABELS, type Grant } from '../types/mcphub';
 
 test('normalizeHubUrl enforces https except loopback', () => {
   assert.deepEqual(normalizeHubUrl('https://hub.example.com/'), { ok: true, url: 'https://hub.example.com' });
@@ -304,23 +307,57 @@ test('clientPixelToWindowPixel scales accurately to physical pixels', () => {
   assert.deepEqual(clientPixelToWindowPixel(250, 100, 500, 400, 1920, 1080), { x: 960, y: 270 });
 });
 
-test('buildCreateCallPayload enforces mcphub v0.1.5 call enums and bounds', () => {
-  const ok = buildCreateCallPayload({
-    target_id: ' owner ',
-    kind: 'task',
-    urgency: 'urgent',
-    detail_ref: ' apr_123 ',
-  });
-  assert.deepEqual(ok, {
-    ok: true,
-    payload: { target_id: 'owner', kind: 'task', urgency: 'urgent', detail_ref: 'apr_123' },
-  });
+test('mcphub v0.2.3 #67: permissions are the 10 remaining ones (call.create removed)', () => {
+  assert.equal(ALL_PERMISSIONS.length, 10);
+  assert.ok(!(ALL_PERMISSIONS as readonly string[]).includes('call.create'));
+  assert.deepEqual([...ALL_PERMISSIONS], [
+    'device.view',
+    'screen.view',
+    'input.control',
+    'file.read',
+    'file.write',
+    'file.delete',
+    'cmd.run',
+    'cmd.admin',
+    'mail.use',
+    'ai.invoke',
+  ]);
+  assert.ok(!('call.create' in PERMISSION_LABELS));
+  const allPreset = GRANT_PRESETS.find((p) => p.id === 'all');
+  assert.ok(allPreset);
+  assert.equal(allPreset?.label, '全権限（10種）');
+  assert.equal(allPreset?.permissions.length, 10);
+  assert.equal(isKnownPermission('call.create'), false);
+  assert.equal(isKnownPermission('mail.use'), true);
+  assert.equal(isKnownPermission(undefined), false);
+});
 
-  // Invalid legacy 'notice' kind must be rejected before hitting the Hub
-  assert.equal(buildCreateCallPayload({ target_id: 'ai_1', kind: 'notice', urgency: 'normal' }).ok, false);
-  assert.equal(buildCreateCallPayload({ target_id: 'ai_1', kind: 'task', urgency: 'critical' }).ok, false);
-  assert.equal(buildCreateCallPayload({ target_id: '', kind: 'task' }).ok, false);
-  assert.equal(buildCreateCallPayload({ target_id: 'ai_1', kind: 'task', detail_ref: 'x'.repeat(1025) }).ok, false);
+test('filterKnownGrants / buildGrantsPutPayload drop stale call.create and unknown permissions (never 400 on save)', () => {
+  const raw = [
+    { permission: 'mail.use', effect: 'allow' },
+    { permission: 'call.create', effect: 'allow' }, // stale row left by a pre-#67 Hub DB
+    { permission: 'legacy.unknown', effect: 'deny' },
+    { permission: 'file.read', effect: 'deny', path_prefix: '/secret', device_id: 'dev_1' },
+    { permission: 'cmd.run', effect: 'bogus' },
+  ] as unknown as Grant[];
+
+  const loaded = filterKnownGrants(raw);
+  assert.deepEqual(
+    loaded.map((g) => g.permission),
+    ['mail.use', 'file.read'],
+  );
+
+  const payload = buildGrantsPutPayload(raw);
+  assert.deepEqual(payload, [
+    { permission: 'mail.use', effect: 'allow' },
+    { permission: 'file.read', effect: 'deny', device_id: 'dev_1', path_prefix: '/secret' },
+  ]);
+  // 10 known permissions all survive the save filter.
+  const ten = ALL_PERMISSIONS.map((permission) => ({ permission, effect: 'allow' as const }));
+  assert.equal(buildGrantsPutPayload(ten).length, 10);
+  // Defensive against non-array input from older/broken responses.
+  assert.deepEqual(filterKnownGrants(null), []);
+  assert.deepEqual(filterKnownGrants(undefined), []);
 });
 
 test('v0.1.5 window text input validation and payloads match mcphub-agent', () => {
@@ -358,7 +395,7 @@ test('isApprovalPending handles omitted state from live mcphub GET /api/admin/ap
   const sample = [
     { seq: 1, action: 'approval.request' },
     { seq: 2, action: 'mail.send' },
-    { seq: 3, action: 'call.create' },
+    { seq: 3, action: 'board.post.create' },
     { seq: 4, action: 'device.sign' },
     { seq: 5, action: 'approval.deny' },
   ];
@@ -367,7 +404,7 @@ test('isApprovalPending handles omitted state from live mcphub GET /api/admin/ap
     [1, 5],
   );
   assert.deepEqual(
-    filterAuditByPrefixes(sample, ['call.', 'mail.', 'approval.']).map((e) => e.seq),
+    filterAuditByPrefixes(sample, ['board.', 'mail.', 'approval.']).map((e) => e.seq),
     [1, 2, 3, 5],
   );
 });
@@ -568,9 +605,11 @@ test('describeAuditAction and read-noise helpers classify audit rows in plain Ja
   assert.equal(isReadOnlyAuditAction('admin.audit.list'), true);
   assert.equal(isReadOnlyAuditAction('admin.badges'), true);
   assert.equal(isReadOnlyAuditAction('admin.events.open'), true);
-  assert.equal(isReadOnlyAuditAction('admin.calls.cancel'), false);
   assert.equal(isReadOnlyAuditAction('approval.allow'), false);
-  assert.equal(isAuditNoise({ action: 'admin.calls.list' }), true);
+  // mcphub v0.2.3 #67 removed calls: call.* labels / admin.calls.* read-noise heuristics are gone.
+  assert.equal(describeAuditAction('call.create'), 'call.create');
+  assert.equal(isReadOnlyAuditAction('admin.calls.list'), false);
+  assert.equal(isAuditNoise({ action: 'admin.mail.list' }), true);
   assert.equal(isAuditNoise({ action: 'admin.calls.cancel' }), false);
   // server-provided `read` wins over the action-name heuristic
   assert.equal(isAuditNoise({ action: 'admin.custom.read', read: true }), true);
