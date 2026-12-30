@@ -1203,6 +1203,10 @@ export class McpHubApiClient implements HubClientAdapter {
     const rectObj = (data.rect && typeof data.rect === 'object' ? data.rect : undefined) as
       | { x?: number; y?: number; width?: number; height?: number }
       | undefined;
+    // `width` / `height` are the display / decode frame dimensions. This JSON path (static screenshot)
+    // reports the rect size, while takeLiveScreenshot keeps the downscaled frame size; input mapping
+    // (pixel click coordinates) is NEVER based on `width` / `height` — it uses `rect` (cap.rect),
+    // the original capture rect. See src/lib/clickCoords.ts.
     const width = Number(rectObj?.width ?? data.width ?? 1280);
     const height = Number(rectObj?.height ?? data.height ?? 720);
     const mimeType = typeof data.mime_type === 'string' && data.mime_type ? data.mime_type : 'image/png';
@@ -1328,6 +1332,10 @@ export class McpHubApiClient implements HubClientAdapter {
       const n = raw ? Number(raw) : NaN;
       return Number.isFinite(n) ? n : fallback;
     };
+    // X-Mcphub-Width / Height = delivered FRAME size (downscaled, e.g. 1600×900) → `width` / `height`
+    // are for display and decoding only. X-Mcphub-Rect-* = ORIGINAL capture rect (e.g. 1920×1080,
+    // x may be negative for screen:all). `pixel` click coordinates are mapped onto `rect`, never
+    // onto the frame size — see src/lib/clickCoords.ts.
     const width = num('X-Mcphub-Width', 1280);
     const height = num('X-Mcphub-Height', 720);
     const rect = {

@@ -339,7 +339,9 @@ export const LiveScreen = memo(function LiveScreen({
     };
   }, [deviceId, windowId]);
 
-  const canvasClass = `absolute inset-0 block w-full h-full object-contain ${viewOnly ? 'cursor-default' : 'cursor-crosshair'}`;
+  // `touch-manipulation` disables double-tap zoom on the live picture (mobile), so a quick
+  // double tap on the canvas is delivered as clicks instead of scaling the page.
+  const canvasClass = `absolute inset-0 block w-full h-full object-contain touch-manipulation ${viewOnly ? 'cursor-default' : 'cursor-crosshair'}`;
 
   return (
     <div ref={wrapRef} className="space-y-2 max-w-full">

@@ -250,7 +250,11 @@ export interface WindowInfo {
 export interface ScreenshotResult {
   capture_id: string;
   window_id: string;
+  /** Original captured rect (origin + size, e.g. 1920×1080; x/y may be negative for screen:all).
+   *  `pixel` click coordinates are in this space (see src/lib/clickCoords.ts). */
   rect?: WindowRect;
+  /** Display / decode frame size. A live frame is downscaled (e.g. 1600×900) — do NOT use it as
+   *  the pixel coordinate space; use `rect`. */
   width: number;
   height: number;
   dpi?: number;
