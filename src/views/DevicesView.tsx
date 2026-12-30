@@ -38,6 +38,18 @@ import {
 import { getRouteParam, resolveDeepLinkedWindow, withRouteParams } from '../lib/route';
 import { pickAgentVersion } from '../lib/version';
 import {
+  LIVE_FPS_OPTIONS,
+  LIVE_MAX_WIDTH_OPTIONS,
+  LIVE_QUALITY_VALUE,
+  autoTunedPreset,
+  estimateLiveBandwidthMbps,
+  intervalMsForFps,
+  recommendedPresetForFps,
+  type LiveFps,
+  type LiveMaxWidth,
+  type LiveQualityKey,
+} from '../lib/liveFps';
+import {
   DEVICE_DISPLAY_OPTIONS,
   DEVICE_OS_OPTIONS,
   type AdminJobItem,
@@ -204,22 +216,24 @@ export function DevicesView() {
   const [loadingAdminTab, setLoadingAdminTab] = useState(false);
 
   // ---- Live screen monitoring (OFF by default) ----
-  type LiveIntervalMs = 0 | 100 | 200 | 500;
-  const [liveIntervalMs, setLiveIntervalMs] = useState<LiveIntervalMs>(0);
+  // mcphub v0.3.0-Suzume.7: target fps 60 / 30 / 15 / 10 / 5 / 2 (intervalMs = round(1000 / fps)).
+  const [liveFps, setLiveFps] = useState<LiveFps>(0);
+  const liveIntervalMs = intervalMsForFps(liveFps);
   const [livePaused, setLivePaused] = useState(false);
-  const [liveMaxWidth, setLiveMaxWidth] = useState<1280 | 1600 | 1920>(() => {
+  const [liveMaxWidth, setLiveMaxWidth] = useState<LiveMaxWidth>(() => {
     const saved = Number(readLocal('mcphub.devices.liveMaxWidth'));
-    return saved === 1280 || saved === 1600 || saved === 1920 ? saved : 1600;
+    return saved === 960 || saved === 1280 || saved === 1600 || saved === 1920 ? saved : 1600;
   });
-  const [liveQuality, setLiveQuality] = useState<'low' | 'medium' | 'high'>(() => {
+  const [liveQuality, setLiveQuality] = useState<LiveQualityKey>(() => {
     const saved = readLocal('mcphub.devices.liveQuality');
     return saved === 'low' || saved === 'medium' || saved === 'high' ? saved : 'medium';
   });
+  /** Note shown after selecting a high fps nudged quality / max width lighter (always changeable). */
+  const [liveAutoNote, setLiveAutoNote] = useState<string | null>(null);
   const liveFrame = null as { url: string; capture: ScreenshotResult } | null;
   const liveFrameRef = useRef<{ url: string; capture: ScreenshotResult } | null>(null);
   const liveSessionRef = useRef(0);
   const liveFrameTimesRef = useRef<number[]>([]);
-  const [liveFps, setLiveFps] = useState(0);
   const [liveLatencyMs, setLiveLatencyMs] = useState(0);
   const [liveLastUpdated, setLiveLastUpdated] = useState<number | null>(null);
   const [liveErrorCount, setLiveErrorCount] = useState(0);
@@ -256,7 +270,28 @@ export function DevicesView() {
       // ignore
     }
   }, [liveMaxWidth, liveQuality]);
-  const liveQualityNum = liveQuality === 'low' ? 40 : liveQuality === 'high' ? 90 : 70;
+  const liveQualityNum = LIVE_QUALITY_VALUE[liveQuality];
+  const liveBandwidthMbps = estimateLiveBandwidthMbps(liveFps, liveMaxWidth, liveQualityNum);
+
+  /** Change the live target fps. For 30 / 60 fps, gently ease quality / width to the
+   *  bandwidth-safe preset when the current choice is heavier — the selects stay free. */
+  const handleLiveFpsChange = (next: LiveFps) => {
+    setLiveFps(next);
+    if (next === 0) {
+      setLiveAutoNote(null);
+      return;
+    }
+    const tuned = autoTunedPreset(next, { maxWidth: liveMaxWidth, quality: liveQuality });
+    if (tuned) {
+      setLiveMaxWidth(tuned.maxWidth);
+      setLiveQuality(tuned.quality);
+      setLiveAutoNote(
+        `${next} fps は転送量が大きいので、帯域が破綻しないよう ${tuned.maxWidth}px / 品質 ${LIVE_QUALITY_VALUE[tuned.quality]} を自動選択しました（下のプルダウンでいつでも変更できます）`,
+      );
+    } else {
+      setLiveAutoNote(null);
+    }
+  };
 
   // Clears the last live capture ref (LiveScreen owns the canvas/bitmaps).
   const clearLiveFrame = useCallback(() => {
@@ -487,7 +522,7 @@ export function DevicesView() {
 
   const selectedDevice = devices.find((d) => d.id === selectedId);
   const isScreenCaptureTarget = isScreenTarget(selectedWindowId);
-  const liveActive = liveIntervalMs > 0;
+  const liveActive = liveFps > 0;
   // #7: input handlers use the latest live frame's capture_id when live mode is running.
   const getActiveCapture = (): ScreenshotResult | null =>
     liveActive && latestLiveCaptureRef.current ? latestLiveCaptureRef.current : capture;
@@ -757,7 +792,6 @@ export function DevicesView() {
     clearLiveFrame();
     setCapture(null);
     setLastClickCoord(null);
-    setLiveFps(0);
     setLiveLatencyMs(0);
     setLiveLastUpdated(null);
   }, [selectedId, selectedWindowId, clearLiveFrame]);
@@ -766,14 +800,14 @@ export function DevicesView() {
 
   // Stop / leave live mode -> release the last Blob URL and reset telemetry.
   useEffect(() => {
-    if (liveIntervalMs !== 0) return;
+    if (liveFps !== 0) return;
     liveSessionRef.current += 1;
     clearLiveFrame();
     setLivePaused(false);
-    setLiveFps(0);
     setLiveLatencyMs(0);
     setLiveLastUpdated(null);
-  }, [liveIntervalMs, clearLiveFrame]);
+    setLiveAutoNote(null);
+  }, [liveFps, clearLiveFrame]);
 
   useEffect(() => {
     return () => {
@@ -1790,47 +1824,70 @@ export function DevicesView() {
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-medium text-slate-700 dark:text-slate-300">ライブ画面監視</span>
                     <select
-                      aria-label="ライブ画面監視の間隔"
-                      value={liveIntervalMs}
-                      onChange={(e) => setLiveIntervalMs(Number(e.target.value) as 0 | 100 | 200 | 500)}
+                      aria-label="ライブ画面監視の fps（間隔）"
+                      value={liveFps}
+                      onChange={(e) => handleLiveFpsChange(Number(e.target.value) as LiveFps)}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
                     >
                       <option value={0}>OFF</option>
-                      <option value={100}>100ms（最大10 fps）</option>
-                      <option value={200}>200ms（最大5 fps）</option>
-                      <option value={500}>500ms（最大2 fps）</option>
+                      {LIVE_FPS_OPTIONS.map((f) => (
+                        <option key={f} value={f}>
+                          {f} fps（{intervalMsForFps(f)}ms 間隔）{f >= 60 ? ' — 高帯域・条件次第' : f >= 30 ? ' — なめらか・推奨' : ''}
+                        </option>
+                      ))}
                     </select>
                     <select
                       aria-label="ライブの解像度（max_width）"
                       value={liveMaxWidth}
-                      onChange={(e) => setLiveMaxWidth(Number(e.target.value) as 1280 | 1600 | 1920)}
+                      onChange={(e) => {
+                        setLiveMaxWidth(Number(e.target.value) as LiveMaxWidth);
+                        setLiveAutoNote(null);
+                      }}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
                     >
-                      <option value={1280}>解像度 1280px</option>
-                      <option value={1600}>解像度 1600px</option>
-                      <option value={1920}>解像度 1920px</option>
+                      {LIVE_MAX_WIDTH_OPTIONS.map((w) => (
+                        <option key={w} value={w}>
+                          解像度 {w}px{w === 960 ? '（軽量）' : ''}
+                        </option>
+                      ))}
                     </select>
                     <select
                       aria-label="ライブの画質（JPEG quality）"
                       value={liveQuality}
-                      onChange={(e) => setLiveQuality(e.target.value as 'low' | 'medium' | 'high')}
+                      onChange={(e) => {
+                        setLiveQuality(e.target.value as LiveQualityKey);
+                        setLiveAutoNote(null);
+                      }}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
                     >
-                      <option value="low">品質 低 (40)</option>
-                      <option value="medium">品質 中 (70)</option>
-                      <option value="high">品質 高 (90)</option>
+                      <option value="low">品質 低 ({LIVE_QUALITY_VALUE.low})</option>
+                      <option value="medium">品質 中 ({LIVE_QUALITY_VALUE.medium})</option>
+                      <option value="high">品質 高 ({LIVE_QUALITY_VALUE.high})</option>
                     </select>
-                    {liveIntervalMs > 0 && (
-                      <Button size="sm" variant="danger" className="ml-auto" onClick={() => setLiveIntervalMs(0)}>
+                    {liveFps > 0 && (
+                      <Button size="sm" variant="danger" className="ml-auto" onClick={() => handleLiveFpsChange(0)}>
                         <Square className="w-3 h-3" />
                         停止
                       </Button>
                     )}
                   </div>
-                  {liveIntervalMs > 0 && (
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      バイナリ（JPEG）受信 → createImageBitmap → canvas 二重バッファで描画します。タブを隠すと自動で一時停止し、429 や通信エラーはバックオフして自動再開します。FPS・遅延は映像の上に表示されます。
-                    </p>
+                  {liveFps > 0 && (
+                    <div className="space-y-1">
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        バイナリ（JPEG）受信 → createImageBitmap → canvas 二重バッファで描画します。タブを隠すと自動で一時停止し、429 や通信エラーはバックオフして自動再開します。FPS・遅延は映像の上に表示されます。
+                      </p>
+                      <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                        目標 {liveFps} fps（{liveIntervalMs}ms 間隔・Hub へ fps={liveFps} を送信）· 帯域目安 約 {liveBandwidthMbps} Mbps（{liveMaxWidth}px / 品質 {liveQualityNum} / {liveFps} fps・内容で変動）
+                      </p>
+                      {recommendedPresetForFps(liveFps) && (
+                        <p className="text-[11px] rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 px-2 py-1 text-amber-800 dark:text-amber-300">
+                          高 fps では 1 秒あたりの転送量が増えます（30 fps 以上は {recommendedPresetForFps(liveFps)!.maxWidth}px / 品質 {LIVE_QUALITY_VALUE[recommendedPresetForFps(liveFps)!.quality]} を推奨）。重い・途切れる場合は 解像度 1280px（または 960px）・品質 低 (40) に下げるか、30 fps を試してください。
+                        </p>
+                      )}
+                      {liveAutoNote && (
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300">{liveAutoNote}</p>
+                      )}
+                    </div>
                   )}
                 </div>
 
@@ -1887,11 +1944,12 @@ export function DevicesView() {
                   </p>
                 )}
 
-                {liveIntervalMs > 0 ? (
+                {liveFps > 0 ? (
                   <LiveScreen
                     client={client!}
                     deviceId={selectedId}
                     windowId={selectedWindowId}
+                    fps={liveFps}
                     intervalMs={liveIntervalMs}
                     maxWidth={liveMaxWidth}
                     quality={liveQualityNum}

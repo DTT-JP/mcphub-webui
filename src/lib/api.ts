@@ -1152,6 +1152,7 @@ export class McpHubApiClient implements HubClientAdapter {
     if (opts?.format) params.set('format', opts.format);
     if (opts?.quality && opts.quality > 0) params.set('quality', String(Math.round(opts.quality)));
     if (opts?.max_width && opts.max_width > 0) params.set('max_width', String(Math.round(opts.max_width)));
+    if (opts?.fps && opts.fps > 0) params.set('fps', String(Math.round(opts.fps)));
     const q = params.toString();
     return q ? `?${q}` : '';
   }
@@ -1162,6 +1163,7 @@ export class McpHubApiClient implements HubClientAdapter {
     if (opts?.format) body.format = opts.format;
     if (opts?.quality && opts.quality > 0) body.quality = Math.round(opts.quality);
     if (opts?.max_width && opts.max_width > 0) body.max_width = Math.round(opts.max_width);
+    if (opts?.fps && opts.fps > 0) body.fps = Math.round(opts.fps);
     return body;
   }
 
@@ -1169,7 +1171,7 @@ export class McpHubApiClient implements HubClientAdapter {
     const uri = `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot`;
     let data: Record<string, unknown>;
     const liveBody = opts?.live === true && !this.liveScreenshotUnsupported;
-    const richOpts = Boolean(opts?.format || opts?.quality || opts?.max_width);
+    const richOpts = Boolean(opts?.format || opts?.quality || opts?.max_width || opts?.fps);
     const body = this.screenshotBody({ ...opts, live: liveBody });
     try {
       ({ data } = await this.request<Record<string, unknown>>('POST', uri, { json: body }));
@@ -1306,11 +1308,13 @@ export class McpHubApiClient implements HubClientAdapter {
   async takeLiveScreenshot(deviceId: string, windowId: string, opts?: ScreenshotOptions): Promise<LiveScreenshotFrame> {
     const uri =
       `/api/v1/devices/${encodeURIComponent(deviceId)}/windows/${encodeURIComponent(windowId)}/screenshot` +
-      this.screenshotQuery({ binary: true, format: opts?.format ?? 'jpeg', quality: opts?.quality, max_width: opts?.max_width });
+      this.screenshotQuery({ binary: true, format: opts?.format ?? 'jpeg', quality: opts?.quality, max_width: opts?.max_width, fps: opts?.fps });
     const body: Record<string, unknown> = { binary: true, live: opts?.live !== false };
     if (opts?.format ?? 'jpeg') body.format = opts?.format ?? 'jpeg';
     if (opts?.quality && opts.quality > 0) body.quality = Math.round(opts.quality);
     if (opts?.max_width && opts.max_width > 0) body.max_width = Math.round(opts.max_width);
+    // Target frame rate for the Hub's continuous live session (mcphub v0.3.0-Suzume.7: 1..60).
+    if (opts?.fps && opts.fps > 0) body.fps = Math.round(opts.fps);
     const { blob, headers, contentType } = await this.signedBinaryPost(uri, body);
     const ct = (contentType || 'image/jpeg').toLowerCase();
     if (ct.includes('application/json')) {

@@ -681,8 +681,8 @@ test('Wave 3 API contracts: meta, mail box/delete, files/stats, board read/delet
   await client.createGuideProposal({ title: 'T', body: 'B' });
   await client.withdrawGuideProposal('g1');
 
-  // #18 binary live frame
-  const frame = await client.takeLiveScreenshot('d1', 'screen', { live: true, format: 'jpeg', quality: 70, max_width: 1280 });
+  // #18 binary live frame (v0.3.0-Suzume.7: target fps rides in the body and query as fps)
+  const frame = await client.takeLiveScreenshot('d1', 'screen', { live: true, format: 'jpeg', quality: 70, max_width: 1280, fps: 60 });
   assert.equal(frame.blob.size, 4);
   assert.equal(frame.capture.capture_id, 'cap_9');
   assert.equal(frame.capture.width, 1280);
@@ -693,6 +693,14 @@ test('Wave 3 API contracts: meta, mail box/delete, files/stats, board read/delet
   assert.ok(binCall?.url.includes('format=jpeg'));
   assert.ok(binCall?.url.includes('quality=70'));
   assert.ok(binCall?.url.includes('max_width=1280'));
+  assert.ok(binCall?.url.includes('fps=60'));
+  const liveBody = JSON.parse(binCall?.body || '{}');
+  assert.equal(liveBody.live, true);
+  assert.equal(liveBody.binary, true);
+  assert.equal(liveBody.format, 'jpeg');
+  assert.equal(liveBody.quality, 70);
+  assert.equal(liveBody.max_width, 1280);
+  assert.equal(liveBody.fps, 60);
 
   // #18 screenshot options are sent in the JSON body
   const shot = await client.takeScreenshot('d1', 'win1', { live: true, format: 'jpeg', quality: 55, max_width: 1600 });
@@ -702,6 +710,15 @@ test('Wave 3 API contracts: meta, mail box/delete, files/stats, board read/delet
   assert.equal(shotBody.format, 'jpeg');
   assert.equal(shotBody.quality, 55);
   assert.equal(shotBody.max_width, 1600);
+  assert.equal('fps' in shotBody, false, 'no fps is sent when the caller did not ask for one');
+
+  // JSON live fallback (older Hub without binary:true) carries fps too
+  const shotLive = await client.takeScreenshot('d1', 'win1', { live: true, format: 'jpeg', quality: 40, max_width: 1280, fps: 30 });
+  assert.equal(shotLive.capture_id, 'cap_json');
+  const shotLiveCall = calls.filter((c) => c.url.includes('/screenshot') && !c.url.includes('binary=true')).at(-1);
+  const shotLiveBody = JSON.parse(shotLiveCall?.body || '{}');
+  assert.equal(shotLiveBody.live, true);
+  assert.equal(shotLiveBody.fps, 30);
 });
 
 test('mcphub v0.2.3 #67 contracts: 10-permission grant save, defensive grant filtering and call-free mail/board bodies', async (t) => {
