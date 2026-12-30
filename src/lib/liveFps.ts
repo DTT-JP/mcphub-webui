@@ -10,16 +10,42 @@
  * the recommendation, and never locked: the user can always pick any quality / width again.
  */
 
-export type LiveFps = 0 | 2 | 5 | 10 | 15 | 30 | 60;
+/**
+ * Selected target frame rate: 0 = live OFF, 1..60 = frames per second
+ * (any preset below, or a custom value typed in the 1..60 number input).
+ */
+export type LiveFps = number;
 export type LiveQualityKey = 'low' | 'medium' | 'high';
 export type LiveMaxWidth = 960 | 1280 | 1600 | 1920;
 
-/** Frame rates offered in the live monitor select (0 = OFF is rendered separately). */
-export const LIVE_FPS_OPTIONS: readonly Exclude<LiveFps, 0>[] = [60, 30, 15, 10, 5, 2];
+/** Frame rates offered as one-click presets in the live monitor select (0 = OFF is rendered separately). */
+export const LIVE_FPS_OPTIONS: readonly number[] = [60, 30, 15, 10, 5, 2];
 
 /** Hub-side fps range for continuous live delivery (v0.3.0-Suzume.7+). */
 export const LIVE_FPS_MIN = 1;
 export const LIVE_FPS_MAX = 60;
+
+/** localStorage key where DevicesView saves the chosen live target fps (0 = OFF). */
+export const LIVE_FPS_STORAGE_KEY = 'mcphub.devices.liveFps';
+
+/** True when `fps` is one of the one-click preset frame rates (60 / 30 / 15 / 10 / 5 / 2). */
+export function isLiveFpsPreset(fps: number): boolean {
+  return LIVE_FPS_OPTIONS.includes(fps);
+}
+
+/**
+ * Restore the live target fps saved in localStorage. 0 (OFF) and unparseable values
+ * become 0; positive integers are clamped into the Hub range 1..60, so both presets and
+ * custom fps values (e.g. 45) come back exactly as chosen.
+ */
+export function parseStoredLiveFps(raw: string | null | undefined): number {
+  if (raw === null || raw === undefined) return 0;
+  const trimmed = String(raw).trim();
+  if (!/^-?\d+$/.test(trimmed)) return 0;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n <= 0) return 0;
+  return clampLiveFps(n);
+}
 
 /** JPEG quality values behind the three quality keys. */
 export const LIVE_QUALITY_VALUE: Record<LiveQualityKey, number> = { low: 40, medium: 70, high: 90 };

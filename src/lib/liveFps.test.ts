@@ -4,15 +4,18 @@ import {
   LIVE_FPS_MAX,
   LIVE_FPS_MIN,
   LIVE_FPS_OPTIONS,
+  LIVE_FPS_STORAGE_KEY,
   LIVE_MAX_WIDTH_OPTIONS,
   LIVE_QUALITY_VALUE,
   autoTunedPreset,
   clampLiveFps,
   estimateLiveBandwidthMbps,
   intervalMsForFps,
+  isLiveFpsPreset,
   liveMaxInFlight,
   LIVE_BACKOFF_MAX_MS,
   nextLiveBackoff,
+  parseStoredLiveFps,
   recommendedPresetForFps,
 } from './liveFps';
 
@@ -37,6 +40,32 @@ test('clampLiveFps keeps the Hub range 1..60', () => {
   assert.equal(clampLiveFps(0), 1);
   assert.equal(clampLiveFps(29.6), 30);
   assert.equal(clampLiveFps(Number.NaN), 1);
+});
+
+test('saved live fps restores presets and custom 1..60 values, falling back to OFF', () => {
+  assert.equal(LIVE_FPS_STORAGE_KEY, 'mcphub.devices.liveFps');
+  assert.equal(parseStoredLiveFps(null), 0);
+  assert.equal(parseStoredLiveFps(undefined), 0);
+  assert.equal(parseStoredLiveFps(''), 0);
+  assert.equal(parseStoredLiveFps('0'), 0);
+  assert.equal(parseStoredLiveFps('-5'), 0);
+  assert.equal(parseStoredLiveFps('abc'), 0);
+  assert.equal(parseStoredLiveFps('2.5'), 0);
+  // Presets come back as saved, including the 60 fps choice.
+  assert.equal(parseStoredLiveFps('60'), 60);
+  assert.equal(parseStoredLiveFps('30'), 30);
+  assert.equal(parseStoredLiveFps('15'), 15);
+  assert.equal(parseStoredLiveFps('10'), 10);
+  assert.equal(parseStoredLiveFps('5'), 5);
+  assert.equal(parseStoredLiveFps('2'), 2);
+  // Custom 1..60 values are kept; out-of-range values are clamped into 1..60.
+  assert.equal(parseStoredLiveFps('1'), 1);
+  assert.equal(parseStoredLiveFps('45'), 45);
+  assert.equal(parseStoredLiveFps('60'), 60);
+  assert.equal(parseStoredLiveFps('120'), 60);
+  assert.equal(isLiveFpsPreset(60), true);
+  assert.equal(isLiveFpsPreset(45), false);
+  assert.equal(isLiveFpsPreset(0), false);
 });
 
 test('30 / 60 fps recommend the bandwidth-safe preset; lower fps leave the choice alone', () => {

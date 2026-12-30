@@ -38,12 +38,18 @@ import {
 import { getRouteParam, resolveDeepLinkedWindow, withRouteParams } from '../lib/route';
 import { pickAgentVersion } from '../lib/version';
 import {
+  LIVE_FPS_MAX,
+  LIVE_FPS_MIN,
   LIVE_FPS_OPTIONS,
+  LIVE_FPS_STORAGE_KEY,
   LIVE_MAX_WIDTH_OPTIONS,
   LIVE_QUALITY_VALUE,
   autoTunedPreset,
+  clampLiveFps,
   estimateLiveBandwidthMbps,
   intervalMsForFps,
+  isLiveFpsPreset,
+  parseStoredLiveFps,
   recommendedPresetForFps,
   type LiveFps,
   type LiveMaxWidth,
@@ -216,9 +222,18 @@ export function DevicesView() {
   const [loadingAdminTab, setLoadingAdminTab] = useState(false);
 
   // ---- Live screen monitoring (OFF by default) ----
-  // mcphub v0.3.0-Suzume.7: target fps 60 / 30 / 15 / 10 / 5 / 2 (intervalMs = round(1000 / fps)).
-  const [liveFps, setLiveFps] = useState<LiveFps>(0);
+  // mcphub v0.3.0-Suzume.7: target fps 1..60 — presets 60 / 30 / 15 / 10 / 5 / 2 plus a
+  // custom 1..60 number input (intervalMs = round(1000 / fps)). The choice is saved to
+  // localStorage so a 60 fps selection survives reloads (width / quality were already saved).
+  const [liveFps, setLiveFps] = useState<LiveFps>(() => parseStoredLiveFps(readLocal(LIVE_FPS_STORAGE_KEY)));
   const liveIntervalMs = intervalMsForFps(liveFps);
+  const liveFpsIsCustom = liveFps > 0 && !isLiveFpsPreset(liveFps);
+  // Default for the custom input: 20 fps (a value not in the preset list) so picking
+  // 「任意の fps」 actually stays in custom mode.
+  const [liveCustomFps, setLiveCustomFps] = useState<string>(() => {
+    const saved = parseStoredLiveFps(readLocal(LIVE_FPS_STORAGE_KEY));
+    return String(saved > 0 && !isLiveFpsPreset(saved) ? saved : 20);
+  });
   const [livePaused, setLivePaused] = useState(false);
   const [liveMaxWidth, setLiveMaxWidth] = useState<LiveMaxWidth>(() => {
     const saved = Number(readLocal('mcphub.devices.liveMaxWidth'));
@@ -266,27 +281,32 @@ export function DevicesView() {
     try {
       window.localStorage.setItem('mcphub.devices.liveMaxWidth', String(liveMaxWidth));
       window.localStorage.setItem('mcphub.devices.liveQuality', liveQuality);
+      window.localStorage.setItem(LIVE_FPS_STORAGE_KEY, String(liveFps));
     } catch {
       // ignore
     }
-  }, [liveMaxWidth, liveQuality]);
+  }, [liveMaxWidth, liveQuality, liveFps]);
   const liveQualityNum = LIVE_QUALITY_VALUE[liveQuality];
   const liveBandwidthMbps = estimateLiveBandwidthMbps(liveFps, liveMaxWidth, liveQualityNum);
 
   /** Change the live target fps. For 30 / 60 fps, gently ease quality / width to the
    *  bandwidth-safe preset when the current choice is heavier — the selects stay free. */
   const handleLiveFpsChange = (next: LiveFps) => {
-    setLiveFps(next);
-    if (next === 0) {
+    // 0 = OFF; anything else is clamped to the Hub range 1..60 so a typed or stored value
+    // can never send an out-of-range fps.
+    const value = next <= 0 ? 0 : clampLiveFps(next);
+    setLiveFps(value);
+    if (value === 0) {
       setLiveAutoNote(null);
       return;
     }
-    const tuned = autoTunedPreset(next, { maxWidth: liveMaxWidth, quality: liveQuality });
+    if (!isLiveFpsPreset(value)) setLiveCustomFps(String(value));
+    const tuned = autoTunedPreset(value, { maxWidth: liveMaxWidth, quality: liveQuality });
     if (tuned) {
       setLiveMaxWidth(tuned.maxWidth);
       setLiveQuality(tuned.quality);
       setLiveAutoNote(
-        `${next} fps は転送量が大きいので、帯域が破綻しないよう ${tuned.maxWidth}px / 品質 ${LIVE_QUALITY_VALUE[tuned.quality]} を自動選択しました（下のプルダウンでいつでも変更できます）`,
+        `${value} fps は転送量が大きいので、帯域が破綻しないよう ${tuned.maxWidth}px / 品質 ${LIVE_QUALITY_VALUE[tuned.quality]} を自動選択しました（下のプルダウンでいつでも変更できます）`,
       );
     } else {
       setLiveAutoNote(null);
@@ -1825,8 +1845,17 @@ export function DevicesView() {
                     <span className="text-xs font-medium text-slate-700 dark:text-slate-300">ライブ画面監視</span>
                     <select
                       aria-label="ライブ画面監視の fps（間隔）"
-                      value={liveFps}
-                      onChange={(e) => handleLiveFpsChange(Number(e.target.value) as LiveFps)}
+                      value={liveFps === 0 ? '0' : liveFpsIsCustom ? 'custom' : String(liveFps)}
+                      onChange={(e) => {
+                        if (e.target.value === 'custom') {
+                          const typed = clampLiveFps(Number(liveCustomFps) || 20);
+                          const custom = isLiveFpsPreset(typed) ? 20 : typed;
+                          setLiveCustomFps(String(custom));
+                          handleLiveFpsChange(custom);
+                        } else {
+                          handleLiveFpsChange(Number(e.target.value));
+                        }
+                      }}
                       className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-slate-900 dark:text-slate-100 min-h-[36px]"
                     >
                       <option value={0}>OFF</option>
@@ -1835,7 +1864,40 @@ export function DevicesView() {
                           {f} fps（{intervalMsForFps(f)}ms 間隔）{f >= 60 ? ' — 高帯域・条件次第' : f >= 30 ? ' — なめらか・推奨' : ''}
                         </option>
                       ))}
+                      <option value="custom">
+                        任意の fps（{LIVE_FPS_MIN}〜{LIVE_FPS_MAX}）{liveFpsIsCustom ? ` — 現在 ${liveFps} fps` : ''}
+                      </option>
                     </select>
+                    {liveFpsIsCustom && (
+                      <label className="flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300">
+                        任意 fps
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={LIVE_FPS_MIN}
+                          max={LIVE_FPS_MAX}
+                          step={1}
+                          aria-label={`ライブ画面監視の任意 fps（${LIVE_FPS_MIN}〜${LIVE_FPS_MAX}）`}
+                          value={liveCustomFps}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            setLiveCustomFps(raw);
+                            const n = Number(raw);
+                            if (/^\d+$/.test(raw.trim()) && n >= LIVE_FPS_MIN && n <= LIVE_FPS_MAX && n !== liveFps) {
+                              handleLiveFpsChange(n);
+                            }
+                          }}
+                          onBlur={() => {
+                            const n = Number(liveCustomFps);
+                            const clamped = clampLiveFps(Number.isFinite(n) && n > 0 ? n : 20);
+                            setLiveCustomFps(String(clamped));
+                            if (clamped !== liveFps) handleLiveFpsChange(clamped);
+                          }}
+                          className="w-16 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 min-h-[36px]"
+                        />
+                        fps（{LIVE_FPS_MIN}〜{LIVE_FPS_MAX}）
+                      </label>
+                    )}
                     <select
                       aria-label="ライブの解像度（max_width）"
                       value={liveMaxWidth}

@@ -83,6 +83,7 @@ import type {
   WriteTextFileResult,
 } from '../types/mcphub';
 import { base64ToText, REGISTER_CHALLENGE, signMcphubRequest } from './crypto';
+import { clampLiveFps } from './liveFps';
 import {
   buildGrantsPutPayload,
   buildListQuery,
@@ -1152,7 +1153,8 @@ export class McpHubApiClient implements HubClientAdapter {
     if (opts?.format) params.set('format', opts.format);
     if (opts?.quality && opts.quality > 0) params.set('quality', String(Math.round(opts.quality)));
     if (opts?.max_width && opts.max_width > 0) params.set('max_width', String(Math.round(opts.max_width)));
-    if (opts?.fps && opts.fps > 0) params.set('fps', String(Math.round(opts.fps)));
+    // Keep the Hub contract: fps is an integer in 1..60 (v0.3.0-Suzume.7); out-of-range values are clamped, never sent raw.
+    if (opts?.fps && opts.fps > 0) params.set('fps', String(clampLiveFps(opts.fps)));
     const q = params.toString();
     return q ? `?${q}` : '';
   }
@@ -1163,7 +1165,7 @@ export class McpHubApiClient implements HubClientAdapter {
     if (opts?.format) body.format = opts.format;
     if (opts?.quality && opts.quality > 0) body.quality = Math.round(opts.quality);
     if (opts?.max_width && opts.max_width > 0) body.max_width = Math.round(opts.max_width);
-    if (opts?.fps && opts.fps > 0) body.fps = Math.round(opts.fps);
+    if (opts?.fps && opts.fps > 0) body.fps = clampLiveFps(opts.fps);
     return body;
   }
 
@@ -1314,7 +1316,7 @@ export class McpHubApiClient implements HubClientAdapter {
     if (opts?.quality && opts.quality > 0) body.quality = Math.round(opts.quality);
     if (opts?.max_width && opts.max_width > 0) body.max_width = Math.round(opts.max_width);
     // Target frame rate for the Hub's continuous live session (mcphub v0.3.0-Suzume.7: 1..60).
-    if (opts?.fps && opts.fps > 0) body.fps = Math.round(opts.fps);
+    if (opts?.fps && opts.fps > 0) body.fps = clampLiveFps(opts.fps);
     const { blob, headers, contentType } = await this.signedBinaryPost(uri, body);
     const ct = (contentType || 'image/jpeg').toLowerCase();
     if (ct.includes('application/json')) {
