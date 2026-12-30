@@ -8,8 +8,10 @@ import {
   isDangerousSetting,
   matchesSettingQuery,
   settingCategoryLabel,
+  settingLimitHint,
   visibleSettings,
 } from './settings';
+import { validateSettingPatch } from './rules';
 import type { SettingBound, SettingsMap } from '../types/mcphub';
 
 test('formatSettingHuman converts bytes and seconds to human units (#12)', () => {
@@ -102,4 +104,45 @@ test('formatSettingChange shows before → after with human units (#12)', () => 
   assert.match(text, /30 GiB.*→.*60 GiB/);
   assert.equal(matchesSettingQuery('shared_storage_max_bytes', bound, '30 gib'), false);
   assert.equal(matchesSettingQuery('shared_storage_max_bytes', bound, '共有ストレージ'), true);
+});
+
+test('live_screenshot_fps accepts 1..60 (60 saves) and rejects out-of-range values', () => {
+  // mcphub v0.3.0-Suzume.7: live_screenshot_fps = {value:5, default:5, min:1, max:60}
+  const current: SettingsMap = {
+    live_screenshot_fps: {
+      value: 5,
+      default: 5,
+      min: 1,
+      max: 60,
+      title: 'ライブ画面監視の配信フレームレート',
+      description: '連続ライブ配信で PC が 1 秒あたりに撮って送るフレーム数（1〜60、既定 5）。',
+      unit: 'fps',
+      category: 'screen',
+    },
+  };
+  const ok = validateSettingPatch(current, { live_screenshot_fps: '60' });
+  assert.deepEqual(ok.patch, { live_screenshot_fps: 60 });
+  assert.deepEqual(ok.errors, {});
+  const ok30 = validateSettingPatch(current, { live_screenshot_fps: '30' });
+  assert.deepEqual(ok30.patch, { live_screenshot_fps: 30 });
+  const tooHigh = validateSettingPatch(current, { live_screenshot_fps: '61' });
+  assert.equal(tooHigh.errors.live_screenshot_fps, '1〜60 の範囲で指定してください。');
+  const tooLow = validateSettingPatch(current, { live_screenshot_fps: '0' });
+  assert.equal(tooLow.errors.live_screenshot_fps, '1〜60 の範囲で指定してください。');
+  const unchanged = validateSettingPatch(current, { live_screenshot_fps: '5' });
+  assert.deepEqual(unchanged.patch, {});
+});
+
+test('settingLimitHint explains an older Hub whose live fps ceiling is below 60', () => {
+  const v7: SettingBound = { value: 5, default: 5, min: 1, max: 60, unit: 'fps', category: 'screen' };
+  assert.equal(settingLimitHint('live_screenshot_fps', v7), null, 'v0.3.0-Suzume.7 (1..60) needs no note');
+  // mcphub v0.3.0-Suzume.6 capped live_screenshot_fps at 10: the screen explains why 60 cannot be saved.
+  const v6: SettingBound = { value: 5, default: 5, min: 1, max: 10, unit: 'fps', category: 'screen' };
+  const note = settingLimitHint('live_screenshot_fps', v6);
+  assert.ok(note);
+  assert.match(note ?? '', /上限は 10 fps/);
+  assert.match(note ?? '', /1〜60 fps/);
+  assert.match(note ?? '', /v0\.3\.0-Suzume\.7/);
+  // Other settings never get the fps note.
+  assert.equal(settingLimitHint('live_screenshot_quality', { value: 70, default: 70, min: 1, max: 10 }), null);
 });

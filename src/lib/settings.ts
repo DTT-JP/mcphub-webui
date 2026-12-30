@@ -1,4 +1,5 @@
 import type { SettingBound } from '../types/mcphub';
+import { LIVE_FPS_MAX } from './liveFps';
 
 /** Japanese category labels for the Hub settings metadata (mcphub v0.2.2 #36). */
 export const SETTING_CATEGORY_LABELS: Record<string, string> = {
@@ -181,6 +182,18 @@ export function groupVisibleSettings(entries: VisibleSettingEntry[]): Array<{ ca
       label: settingCategoryLabel(category),
       entries: (map.get(category) || []).slice().sort((a, b) => a.title.localeCompare(b.title, 'ja')),
     }));
+}
+
+/**
+ * Extra note when the Hub's own upper bound is lower than what the WebUI supports.
+ * mcphub v0.3.0-Suzume.6 以前の Hub は live_screenshot_fps が 1〜10 までで、設定画面の
+ * 入力も 10 を超えると弾かれる（60 fps を選べるのは v0.3.0-Suzume.7 以降）。
+ */
+export function settingLimitHint(key: string, bound?: SettingBound): string | null {
+  if (key === 'live_screenshot_fps' && bound && Number.isFinite(bound.max) && bound.max < LIVE_FPS_MAX) {
+    return `この Hub の上限は ${bound.max} fps です（WebUI は 1〜${LIVE_FPS_MAX} fps に対応）。1〜${LIVE_FPS_MAX} fps を選ぶには Hub を v0.3.0-Suzume.7 以降に更新してください。`;
+  }
+  return null;
 }
 
 /** Human summary of one change: "旧 → 新（人間表記）". */

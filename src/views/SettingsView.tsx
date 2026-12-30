@@ -9,6 +9,7 @@ import {
   groupVisibleSettings,
   isDangerousSetting,
   settingCategoryLabel,
+  settingLimitHint,
   visibleSettings,
 } from '../lib/settings';
 import type { SettingBound, SettingsMap } from '../types/mcphub';
@@ -253,6 +254,11 @@ export function SettingsView() {
                                 {key} · 範囲 {formatSettingHuman(bound.min, bound.unit)} 〜 {formatSettingHuman(bound.max, bound.unit)} · 既定{' '}
                                 {formatSettingHuman(bound.default, bound.unit)}
                               </p>
+                              {settingLimitHint(key, bound) && (
+                                <p className="mt-1 text-xs rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 px-2 py-1 text-amber-800 dark:text-amber-300">
+                                  {settingLimitHint(key, bound)}
+                                </p>
+                              )}
                             </div>
                             <div className="lg:w-[260px] shrink-0">
                               <div className="flex items-center gap-2">

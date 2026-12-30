@@ -117,6 +117,35 @@ test('sandbox #12: settings carry Japanese metadata and hide deprecated keys', a
   assert.ok(byTitle.some((e) => e.key === 'shared_storage_max_bytes'));
 });
 
+test('sandbox live quality settings: live_screenshot_fps is 1..60 and 60 fps saves', async () => {
+  const c = new SandboxHubClient();
+  const settings = await c.getSettings();
+  // Same bounds and Japanese metadata as mcphub v0.3.0-Suzume.7 (not the old 1..10 cap).
+  const fps = settings.live_screenshot_fps;
+  assert.ok(fps, 'sandbox exposes live_screenshot_fps');
+  assert.equal(fps.min, 1);
+  assert.equal(fps.max, 60);
+  assert.equal(fps.default, 5);
+  assert.equal(fps.unit, 'fps');
+  assert.equal(fps.category, 'screen');
+  assert.equal(fps.title, 'ライブ画面監視の配信フレームレート');
+  const desc = fps.description ?? '';
+  assert.ok(desc.includes('1〜60'));
+  assert.equal(desc.includes('1〜10'), false, 'old 1..10 cap description is gone');
+  assert.equal(settings.live_screenshot_quality.max, 100);
+  assert.equal(settings.live_screenshot_max_width.max, 3840);
+  assert.equal(settings.live_screenshot_rate_per_sec.max, 120);
+  // The settings screen finds it by Japanese name.
+  const found = visibleSettings(settings, 'フレームレート');
+  assert.ok(found.some((e) => e.key === 'live_screenshot_fps'));
+  // Saving 60 fps works through putSettings; 61 is rejected as out of range.
+  const updated = await c.putSettings({ live_screenshot_fps: 60 });
+  assert.equal(updated.live_screenshot_fps.value, 60);
+  await assert.rejects(() => c.putSettings({ live_screenshot_fps: 61 }), /範囲外/);
+  const still = await c.getSettings();
+  assert.equal(still.live_screenshot_fps.value, 60, 'rejected patch leaves the saved value unchanged');
+});
+
 test('sandbox #14: guide proposals diff, approve updates version, reject stays and can be revised', async () => {
   const c = new SandboxHubClient();
   const list = await c.listGuideProposals({ status: 'pending' });

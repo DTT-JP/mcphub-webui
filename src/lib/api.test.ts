@@ -702,6 +702,16 @@ test('Wave 3 API contracts: meta, mail box/delete, files/stats, board read/delet
   assert.equal(liveBody.max_width, 1280);
   assert.equal(liveBody.fps, 60);
 
+  // fps is clamped into the Hub contract 1..60 before it is sent (query and body alike).
+  await client.takeLiveScreenshot('d1', 'screen', { live: true, format: 'jpeg', fps: 120 });
+  const clampedBin = calls.filter((c) => c.url.includes('binary=true')).at(-1);
+  assert.ok(clampedBin?.url.includes('fps=60'), 'fps=120 is sent as fps=60 in the query');
+  assert.equal(JSON.parse(clampedBin?.body || '{}').fps, 60, 'fps=120 is sent as fps=60 in the body');
+  await client.takeLiveScreenshot('d1', 'screen', { live: true, format: 'jpeg', fps: 0.2 });
+  const lowBin = calls.filter((c) => c.url.includes('binary=true')).at(-1);
+  assert.ok(lowBin?.url.includes('fps=1'), 'fps below 1 is clamped up to 1');
+  assert.equal(JSON.parse(lowBin?.body || '{}').fps, 1);
+
   // #18 screenshot options are sent in the JSON body
   const shot = await client.takeScreenshot('d1', 'win1', { live: true, format: 'jpeg', quality: 55, max_width: 1600 });
   assert.equal(shot.capture_id, 'cap_json');
@@ -719,6 +729,10 @@ test('Wave 3 API contracts: meta, mail box/delete, files/stats, board read/delet
   const shotLiveBody = JSON.parse(shotLiveCall?.body || '{}');
   assert.equal(shotLiveBody.live, true);
   assert.equal(shotLiveBody.fps, 30);
+  // The JSON live fallback clamps fps the same way (120 -> 60).
+  await client.takeScreenshot('d1', 'win1', { live: true, format: 'jpeg', fps: 120 });
+  const shotClampedCall = calls.filter((c) => c.url.includes('/screenshot') && !c.url.includes('binary=true')).at(-1);
+  assert.equal(JSON.parse(shotClampedCall?.body || '{}').fps, 60);
 });
 
 test('mcphub v0.2.3 #67 contracts: 10-permission grant save, defensive grant filtering and call-free mail/board bodies', async (t) => {

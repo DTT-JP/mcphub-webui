@@ -195,6 +195,18 @@ const SANDBOX_SETTING_META: Record<string, { title: string; description: string;
   activity_retention_days: { title: 'アクティビティ保持日数', description: '見守りアクティビティの記録を保持する日数。', unit: '日', category: 'retention' },
   screen_log_retention_days: { title: '画面操作ログ保持日数', description: '画面操作ログ（画像付き）を保持する日数。', unit: '日', category: 'retention' },
   screen_log_max_count: { title: '画面操作ログ最大件数', description: '保存する画面操作ログの最大件数。超えた分は古い順に削除されます。', unit: '件', category: 'retention' },
+  // 画面・スクリーンショット（mcphub v0.3.0-Suzume.7 のライブ品質設定）
+  live_screenshot_fps: {
+    title: 'ライブ画面監視の配信フレームレート',
+    description: '連続ライブ配信で PC が 1 秒あたりに撮って送るフレーム数（1〜60、既定 5）。要求側が fps を指定した場合はそちらを使う（1〜60 の範囲外は 400）。30 fps 以上で品質未指定のときは既定 JPEG 品質を 55 に下げる。',
+    unit: 'fps',
+    category: 'screen',
+  },
+  live_screenshot_quality: { title: 'ライブ画面監視の JPEG 品質', description: 'ライブ画面取得（live=1）で JPEG を使うときの既定品質（1〜100、大きいほど高画質）。', unit: '％', category: 'screen' },
+  live_screenshot_max_width: { title: 'ライブ画面監視の最大幅', description: 'ライブ画面取得で画像を縮小するときの最大幅（320〜3840）。', unit: 'ピクセル', category: 'screen' },
+  live_screenshot_rate_per_sec: { title: 'ライブ画面監視レート上限', description: '連続ライブ配信で受け付ける 1 秒あたりのフレーム要求の上限（1〜120 回/秒、既定 70）。', unit: '回/秒', category: 'screen' },
+  live_screenshot_burst: { title: 'ライブ画面監視バースト上限', description: '連続ライブ配信で瞬間的に許容するフレーム要求のバースト回数（1〜240、既定 120）。', unit: '回', category: 'screen' },
+  live_screenshot_audit_sec: { title: 'ライブ画面監視の監査間引き', description: 'ライブ画面取得の監査ログを同一主体・端末・ウィンドウで間引く間隔秒数（5〜300）。', unit: '秒', category: 'screen' },
   board_title_max_chars: { title: '掲示板タイトル最大文字数', description: '掲示板スレッドタイトルの最大文字数。', unit: '文字', category: 'board' },
   board_body_max_bytes: { title: '掲示板本文最大サイズ', description: '掲示板投稿本文の最大バイト数。', unit: 'バイト', category: 'board' },
   ai_daily_token_budget: { title: 'AI 日次トークン予算', description: '1 日あたりの AI タスクで使えるトークン予算。', unit: 'トークン', category: 'ai' },
@@ -545,6 +557,12 @@ export class SandboxHubClient implements HubClientAdapter {
     activity_retention_days: { value: 90, default: 90, min: 7, max: 365 },
     screen_log_retention_days: { value: 7, default: 7, min: 1, max: 90 },
     screen_log_max_count: { value: 200, default: 200, min: 10, max: 2000 },
+    live_screenshot_fps: { value: 5, default: 5, min: 1, max: 60 },
+    live_screenshot_quality: { value: 70, default: 70, min: 1, max: 100 },
+    live_screenshot_max_width: { value: 1280, default: 1280, min: 320, max: 3840 },
+    live_screenshot_rate_per_sec: { value: 70, default: 70, min: 1, max: 120 },
+    live_screenshot_burst: { value: 120, default: 120, min: 1, max: 240 },
+    live_screenshot_audit_sec: { value: 30, default: 30, min: 5, max: 300 },
   };
   private oauthRequests = new Map<string, OAuthRequestDetail>();
   private lastCaptureId = 'cap_initial_1';
