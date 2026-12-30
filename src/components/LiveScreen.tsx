@@ -1,6 +1,14 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import type { HubClientAdapter } from '../lib/api';
 import { isUnsupportedApiError } from '../lib/rules';
+import {
+  INITIAL_LIVE_BUFFER,
+  backSlot,
+  commitLiveFrame,
+  slotVisibility,
+  type LiveBufferState,
+  type LiveSlot,
+} from '../lib/liveView';
 import type { ScreenshotResult } from '../types/mcphub';
 import { formatRelativeTime } from '../lib/rules';
 
@@ -47,6 +55,11 @@ async function decodeBlob(blob: Blob): Promise<DecodedFrame | null> {
       el.onerror = () => reject(new Error('decode failed'));
       el.src = url;
     });
+    // onload only means the bytes arrived; wait for the decode so drawImage never
+    // rasterises a half-decoded frame.
+    if (typeof img.decode === 'function') {
+      await img.decode().catch(() => undefined);
+    }
     const width = img.naturalWidth || 1280;
     const height = img.naturalHeight || 720;
     return { source: img, width, height, close: () => URL.revokeObjectURL(url) };
@@ -74,7 +87,8 @@ export const LiveScreen = memo(function LiveScreen({
 }: LiveScreenProps) {
   const canvasA = useRef<HTMLCanvasElement>(null);
   const canvasB = useRef<HTMLCanvasElement>(null);
-  const frontRef = useRef<0 | 1>(0);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const bufferRef = useRef<LiveBufferState>(INITIAL_LIVE_BUFFER);
   const sessionRef = useRef(0);
   const frameTimesRef = useRef<number[]>([]);
   const onCaptureRef = useRef(onCapture);
@@ -119,11 +133,12 @@ export const LiveScreen = memo(function LiveScreen({
     };
 
     const drawFrame = (frame: DecodedFrame, capture: ScreenshotResult) => {
-      const canvases = [canvasA.current, canvasB.current];
-      const front = frontRef.current;
-      const target = canvases[front === 0 ? 1 : 0]; // back buffer
-      const current = canvases[front];
+      const state = bufferRef.current;
+      const canvases: Array<HTMLCanvasElement | null> = [canvasA.current, canvasB.current];
+      const target = canvases[backSlot(state.front)];
       if (!target) return;
+      // Rasterise into the hidden back canvas only: the visible canvas keeps showing the
+      // previous frame until the new one is fully drawn.
       if (target.width !== frame.width || target.height !== frame.height) {
         target.width = frame.width;
         target.height = frame.height;
@@ -131,14 +146,18 @@ export const LiveScreen = memo(function LiveScreen({
       const ctx = target.getContext('2d');
       if (!ctx) return;
       ctx.drawImage(frame.source, 0, 0, frame.width, frame.height);
-      // Double-buffer swap: show the freshly drawn canvas and hide the old one.
-      target.style.display = 'block';
-      target.style.zIndex = '1';
-      if (current) {
-        current.style.display = 'none';
-        current.style.zIndex = '0';
-      }
-      frontRef.current = front === 0 ? 1 : 0;
+
+      const next = commitLiveFrame(state, frame.width, frame.height);
+      if (next === state) return;
+      bufferRef.current = next;
+      // Swap in the same task. Visibility (not `display: none`) keeps both canvases in the
+      // layout, so the aspect-ratio stage never collapses and old→new is painted in one
+      // frame without a blank flash.
+      canvases.forEach((canvas, index) => {
+        if (canvas) canvas.style.visibility = slotVisibility(next, index as LiveSlot);
+      });
+      const stage = stageRef.current;
+      if (stage && next.aspectRatio) stage.style.aspectRatio = next.aspectRatio;
       setLiveInfo({
         captureId: capture.capture_id,
         width: frame.width,
@@ -228,16 +247,24 @@ export const LiveScreen = memo(function LiveScreen({
     };
   }, [client, deviceId, windowId, intervalMs, maxWidth, quality]);
 
-  // Hide the back canvas until the first frame arrives.
+  // Target change / unmount: drop the previous target's frame, reset the double buffer and
+  // restore the initial visibility (slot 0 shown, slot 1 hidden). Unmount also bumps the
+  // session so an in-flight frame for the old target is discarded.
   useEffect(() => {
-    if (canvasB.current) canvasB.current.style.display = 'none';
-    if (canvasA.current) canvasA.current.style.display = 'block';
+    const state = INITIAL_LIVE_BUFFER;
+    bufferRef.current = state;
+    [canvasA.current, canvasB.current].forEach((canvas, index) => {
+      if (!canvas) return;
+      canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.style.visibility = slotVisibility(state, index as LiveSlot);
+    });
+    if (stageRef.current) stageRef.current.style.aspectRatio = '';
     return () => {
       sessionRef.current += 1;
     };
-  }, []);
+  }, [deviceId, windowId]);
 
-  const canvasClass = `h-auto block ${viewOnly ? 'cursor-default' : 'cursor-crosshair'}`;
+  const canvasClass = `absolute inset-0 block w-full h-full object-contain ${viewOnly ? 'cursor-default' : 'cursor-crosshair'}`;
 
   return (
     <div ref={wrapRef} className="space-y-2 max-w-full">
@@ -258,18 +285,22 @@ export const LiveScreen = memo(function LiveScreen({
           配信: {maxWidth}px 上限 / JPEG 品質 {quality}
         </span>
       </div>
-      <div className="overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950 relative flex items-center justify-center max-w-full">
+      <div
+        ref={stageRef}
+        className={`overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-950 relative w-full max-w-full aspect-video max-h-[68vh] landscape:max-h-[92dvh] ${isFullscreen ? '!max-h-[100dvh]' : ''}`}
+      >
         <canvas
           ref={canvasA}
           onClick={viewOnly ? undefined : onImageClick}
-          className={`${canvasClass} w-full max-h-[68vh] landscape:max-h-[92dvh] object-contain ${isFullscreen ? '!max-h-[100dvh]' : ''}`}
+          className={canvasClass}
           aria-label={`ライブ画面 ${windowId}`}
         />
         <canvas
           ref={canvasB}
           onClick={viewOnly ? undefined : onImageClick}
-          className={`${canvasClass} w-full max-h-[68vh] landscape:max-h-[92dvh] object-contain absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${isFullscreen ? '!max-h-[100dvh]' : ''}`}
+          className={canvasClass}
           aria-label={`ライブ画面 ${windowId}（バックバッファ）`}
+          aria-hidden="true"
         />
       </div>
       {/* Mobile quick control bar (#16): portrait keeps aspect ratio, landscape/fullscreen maximizes */}
