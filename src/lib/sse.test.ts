@@ -10,10 +10,9 @@ import {
   shouldRefreshBadgesForEvent,
 } from './sse';
 
-test('all 14 typed Hub domain SSE events are recognised (#19)', () => {
+test('all 13 typed Hub domain SSE events are recognised (#19; #67 removed call)', () => {
   const expected = [
     'mail',
-    'call',
     'board',
     'file',
     'approval',
@@ -33,6 +32,7 @@ test('all 14 typed Hub domain SSE events are recognised (#19)', () => {
     assert.equal(shouldRefreshBadgesForEvent(name), true, name);
     assert.ok(invalidatePrefixesForEvent(name).length > 0, `${name} should invalidate cache prefixes`);
   }
+  assert.equal(isDomainSseEvent('call'), false);
   assert.equal(isDomainSseEvent('audit'), false);
   assert.equal(isDomainSseEvent('unknown'), false);
   assert.equal(shouldRefreshBadgesForEvent('audit'), false);

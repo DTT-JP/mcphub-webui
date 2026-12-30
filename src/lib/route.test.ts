@@ -19,19 +19,21 @@ test('buildRouteUrl / getRouteParam / withRouteParams round-trip deep-link query
   assert.equal(buildRouteUrl('/audit', { seq: 42 }), '/audit?seq=42');
   assert.equal(getRouteParam('?tab=mail&mail=abc', 'mail'), 'abc');
   assert.equal(getRouteParam('', 'mail'), '');
-  assert.equal(getRouteParam('tab=calls&call=c1', 'call'), 'c1');
+  assert.equal(getRouteParam('tab=board&thread=t1', 'thread'), 't1');
 
   assert.equal(
     withRouteParams('/comms', '?tab=mail&mail=abc', { tab: 'board', thread: 't1', mail: undefined }),
     '/comms?tab=board&thread=t1',
   );
-  assert.equal(withRouteParams('/comms', '', { tab: 'calls' }), '/comms?tab=calls');
+  assert.equal(withRouteParams('/comms', '', { tab: 'board' }), '/comms?tab=board');
   assert.equal(withRouteParams('/files', '?file=f1', { file: null }), '/files');
 });
 
 test('refRoute builds the agreed one-click deep links for every reference type', () => {
   assert.equal(refRoute('mail', 'mail_9'), '/comms?tab=mail&mail=mail_9');
-  assert.equal(refRoute('call', 'call_9'), '/comms?tab=calls&call=call_9');
+  // mcphub v0.2.3 #67 removed calls: a legacy `call` ref no longer links to a calls view.
+  assert.equal(refRoute('call', 'call_9'), null);
+  assert.equal(canonicalRefType('call'), 'other');
   assert.equal(refRoute('board_thread', 'brd_1'), '/comms?tab=board&thread=brd_1');
   assert.equal(refRoute('board_post', 'pst_1', { threadId: 'brd_1' }), '/comms?tab=board&thread=brd_1&post=pst_1');
   assert.equal(refRoute('file', 'fil_1'), '/files?file=fil_1');
@@ -69,7 +71,7 @@ test('canonicalRefType / refTypeLabel normalize aliases and Japanese labels', ()
   assert.equal(canonicalRefType('ai'), 'ai_task');
   assert.equal(canonicalRefType('unknown_x'), 'other');
   assert.equal(refTypeLabel('mail'), 'メール');
-  assert.equal(refTypeLabel('call'), '呼び出し');
+  assert.equal(refTypeLabel('call'), '参照');
   assert.equal(refTypeLabel('device'), 'PC');
   assert.equal(refTypeLabel('approval'), '承認');
   assert.equal(refTypeLabel('screen_log'), '画面操作');

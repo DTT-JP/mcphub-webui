@@ -74,7 +74,6 @@ export function withRouteParams(path: string, currentSearch: string, updates: Ro
 
 export type CanonicalRefType =
   | 'mail'
-  | 'call'
   | 'board_thread'
   | 'board_post'
   | 'file'
@@ -92,8 +91,6 @@ export type CanonicalRefType =
 const REF_TYPE_ALIASES: Record<string, CanonicalRefType> = {
   mail: 'mail',
   email: 'mail',
-  call: 'call',
-  calls: 'call',
   board: 'board_thread',
   board_thread: 'board_thread',
   thread: 'board_thread',
@@ -135,7 +132,6 @@ export function canonicalRefType(type?: string | null): CanonicalRefType {
 
 export const REF_TYPE_LABELS: Record<CanonicalRefType, string> = {
   mail: 'メール',
-  call: '呼び出し',
   board_thread: '掲示板',
   board_post: '掲示板',
   file: 'ファイル',
@@ -158,7 +154,6 @@ export function refTypeLabel(type?: string | null): string {
 /**
  * Deep link route for a referenced object. Returns null when the type/id cannot be linked.
  *   mail        -> /comms?tab=mail&mail=<id>
- *   call        -> /comms?tab=calls&call=<id>
  *   board_thread-> /comms?tab=board&thread=<id>
  *   board_post  -> /comms?tab=board&post=<id>[&thread=<threadId>]
  *   file        -> /files?file=<id>
@@ -183,8 +178,6 @@ export function refRoute(
   switch (canonicalRefType(type)) {
     case 'mail':
       return buildRouteUrl('/comms', { tab: 'mail', mail: cleanId });
-    case 'call':
-      return buildRouteUrl('/comms', { tab: 'calls', call: cleanId });
     case 'board_thread':
       return buildRouteUrl('/comms', { tab: 'board', thread: cleanId });
     case 'board_post':

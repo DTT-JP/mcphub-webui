@@ -1,22 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveEvents } from '../hooks/useLiveEvents';
 import { parseDomainSsePayload } from '../lib/sse';
-import { AlertTriangle, Monitor, Plus, RefreshCw, RotateCw, Save, Trash2 } from 'lucide-react';
+import { AlertTriangle, Monitor, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
-import { formatDateTime, formatRelativeTime, mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
+import { buildGrantsPutPayload, formatDateTime, formatRelativeTime, mergeGlobalAllowGrants, nextNumericEtag, normalizeGrantsEtag, simulatePermission } from '../lib/rules';
 import { getRouteParam } from '../lib/route';
 import {
   ALL_PERMISSIONS,
   GRANT_PRESETS,
   type AccessCheckResult,
-  type BoardRotateResult,
   type Grant,
   type GrantEffect,
   type PermissionName,
   type Principal,
   type TokenInfo,
-  type Urgency,
 } from '../types/mcphub';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EntityName } from '../components/EntityName';
@@ -31,7 +29,6 @@ import {
   SegmentedTabs,
   SkeletonRows,
   StatusText,
-  textareaClass,
 } from '../components/ui';
 
 type KindFilter = 'all' | 'admin' | 'ai' | 'device';
@@ -67,24 +64,14 @@ export function PrincipalsView() {
   const [principalTokens, setPrincipalTokens] = useState<TokenInfo[]>([]);
   const [revokeTokenTarget, setRevokeTokenTarget] = useState<TokenInfo | null>(null);
 
-  // Notify & wake settings (v0.1.6)
-  const [notifyEmail, setNotifyEmail] = useState('');
-  const [notifyEnabled, setNotifyEnabled] = useState(false);
+  // Wake settings (v0.1.6)
   const [wakePolicy, setWakePolicy] = useState('');
   const [wakeDetail, setWakeDetail] = useState('');
   const [savingMeta, setSavingMeta] = useState(false);
 
-  // v0.2.0 rename, individual board_id rotation & Hub-side access pre-check
+  // v0.2.0 rename & Hub-side access pre-check
   const [renameName, setRenameName] = useState('');
   const [renaming, setRenaming] = useState(false);
-  const [rotateMail, setRotateMail] = useState(false);
-  const [rotateCall, setRotateCall] = useState(false);
-  const [rotateSubject, setRotateSubject] = useState('');
-  const [rotateBody, setRotateBody] = useState('');
-  const [rotateMessage, setRotateMessage] = useState('');
-  const [rotateUrgency, setRotateUrgency] = useState<Urgency>('normal');
-  const [rotating, setRotating] = useState(false);
-  const [rotateResult, setRotateResult] = useState<BoardRotateResult | null>(null);
   const [serverCheck, setServerCheck] = useState<AccessCheckResult | null>(null);
   const [checkingServer, setCheckingServer] = useState(false);
 
@@ -191,7 +178,7 @@ export function PrincipalsView() {
             if (detailTab === 'tokens' && (payload.state === 'token_created' || payload.state === 'token_revoked')) {
               void loadPrincipalTokens(id, { skipCache: true });
             }
-            if (payload.state === 'updated' || payload.state === 'capabilities_updated' || payload.state === 'board_rotated') {
+            if (payload.state === 'updated' || payload.state === 'capabilities_updated') {
               void loadPrincipals({ skipCache: true });
             }
           }
@@ -210,7 +197,6 @@ export function PrincipalsView() {
   useEffect(() => {
     const target = principals.find((p) => p.id === selectedId);
     setRenameName(target?.name ?? '');
-    setRotateResult(null);
     setServerCheck(null);
   }, [selectedId]);
 
@@ -221,8 +207,6 @@ export function PrincipalsView() {
     setDetailTab('overview');
     const target = principals.find((p) => p.id === selectedId);
     // Prefer the enriched fields from GET /api/admin/principals (v0.2.1); keep empty on v0.2.0.
-    setNotifyEmail(target?.notify_email ?? '');
-    setNotifyEnabled(Boolean(target?.notify_enabled));
     setWakePolicy(target?.wake_policy ?? '');
     setWakeDetail(target?.wake_detail ?? '');
     if (selectedId) {
@@ -349,23 +333,6 @@ export function PrincipalsView() {
     }
   };
 
-  const handleSaveNotify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!client || !selected) return;
-    setSavingMeta(true);
-    try {
-      await client.setPrincipalNotify(selected.id, {
-        notify_email: notifyEmail.trim(),
-        notify_enabled: notifyEnabled,
-      });
-      pushToast({ tone: 'success', title: '通知メール設定を更新しました' });
-    } catch (err) {
-      handleError(err);
-    } finally {
-      setSavingMeta(false);
-    }
-  };
-
   const handleSaveWake = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!client || !selected) return;
@@ -399,32 +366,6 @@ export function PrincipalsView() {
     }
   };
 
-  const handleRotateBoard = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!client || !selected) return;
-    setRotating(true);
-    try {
-      const res = await client.rotateBoardId(selected.id, {
-        notify_mail: rotateMail,
-        notify_call: rotateCall,
-        subject: rotateSubject.trim() || undefined,
-        body: rotateBody.trim() || undefined,
-        message: rotateMessage.trim() || undefined,
-        urgency: rotateUrgency,
-      });
-      setRotateResult(res);
-      pushToast({
-        tone: 'success',
-        title: '個別ボードIDを再発行しました',
-        detail: res.notified_mail || res.notified_call ? '通知も送信しました' : '新しい board_id は下に表示しています',
-      });
-    } catch (err) {
-      handleError(err);
-    } finally {
-      setRotating(false);
-    }
-  };
-
   const handleServerAccessCheck = async () => {
     if (!client || !selected) return;
     setCheckingServer(true);
@@ -449,13 +390,8 @@ export function PrincipalsView() {
     const normalizedIfMatch = normalizeGrantsEtag(ifMatchValue) ?? '"1"';
     setSavingGrants(true);
     try {
-      const cleaned = grants.map((g) => {
-        const row: Grant = { permission: g.permission, effect: g.effect };
-        if (g.device_id) row.device_id = g.device_id;
-        if (g.path_prefix) row.path_prefix = g.path_prefix;
-        if (g.expires_at) row.expires_at = g.expires_at;
-        return row;
-      });
+      // mcphub v0.2.3 #67: only known permissions are ever sent (a stale call.create grant would 400).
+      const cleaned = buildGrantsPutPayload(grants);
       const res = await client.putGrants(selectedId, cleaned, normalizedIfMatch);
       if (reqId !== grantsReqRef.current) return;
       setGrants(res.grants);
@@ -821,35 +757,8 @@ export function PrincipalsView() {
 
               {detailTab === 'overview' && (
                 <>
-                  {/* v0.1.6 notify & wake settings */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <form onSubmit={(e) => void handleSaveNotify(e)} className="panel rounded-xl p-5 space-y-3">
-                  <h3 className="text-sm font-semibold">メール通知設定</h3>
-                  <Field label="通知先メールアドレス" htmlFor="notify-email">
-                    <input
-                      id="notify-email"
-                      type="email"
-                      value={notifyEmail}
-                      onChange={(e) => setNotifyEmail(e.target.value)}
-                      placeholder="owner@example.com"
-                      className={inputClass}
-                    />
-                  </Field>
-                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={notifyEnabled}
-                      onChange={(e) => setNotifyEnabled(e.target.checked)}
-                    />
-                    <span>呼び出し時のメール通知を有効にする</span>
-                  </label>
-                  <div className="flex justify-end">
-                    <Button type="submit" size="sm" variant="secondary" disabled={savingMeta}>
-                      通知設定を保存
-                    </Button>
-                  </div>
-                </form>
-
+                  {/* v0.1.6 wake settings (mcphub v0.2.3 #67 removed the call-triggered email notify hook) */}
+                  <div className="grid grid-cols-1 gap-4">
                 <form onSubmit={(e) => void handleSaveWake(e)} className="panel rounded-xl p-5 space-y-3">
                   <h3 className="text-sm font-semibold">起き方（wake）設定</h3>
                   <Field label="ポリシー" htmlFor="wake-policy">
@@ -880,83 +789,6 @@ export function PrincipalsView() {
                 </form>
               </div>
 
-              {selected.kind !== 'device' && (
-                <form onSubmit={(e) => void handleRotateBoard(e)} className="panel rounded-xl p-5 space-y-3">
-                  <div>
-                    <h3 className="text-sm font-semibold flex items-center gap-2">
-                      <RotateCw className="w-4 h-4 text-slate-400" />
-                      個別ボードIDの再発行（/board/{'{board_id}'}）
-                    </h3>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                      古い公開ボードURLを無効にして新しい board_id を発行します。任意で通知メールと呼び出しを同時送信できます（新しい board_id は監査ログや activity には記録されません）。
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-4 text-xs text-slate-700 dark:text-slate-300">
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input type="checkbox" checked={rotateMail} onChange={(e) => setRotateMail(e.target.checked)} />
-                      <span>通知メールを送る (notify_mail)</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input type="checkbox" checked={rotateCall} onChange={(e) => setRotateCall(e.target.checked)} />
-                      <span>呼び出しを作成 (notify_call)</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1.5">
-                      <span>緊急度</span>
-                      <select
-                        aria-label="再発行通知の緊急度"
-                        value={rotateUrgency}
-                        onChange={(e) => setRotateUrgency(e.target.value as Urgency)}
-                        className="rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs"
-                      >
-                        {(['low', 'normal', 'high', 'urgent'] as const).map((u) => (
-                          <option key={u} value={u}>{u}</option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                  {(rotateMail || rotateCall) && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <Field label="件名（任意・既定あり）" htmlFor="rotate-subject">
-                        <input id="rotate-subject" type="text" value={rotateSubject} onChange={(e) => setRotateSubject(e.target.value)} placeholder="個別ボードIDが再発行されました" className={inputClass} />
-                      </Field>
-                      <Field label="メッセージ（任意）" htmlFor="rotate-message">
-                        <input id="rotate-message" type="text" value={rotateMessage} onChange={(e) => setRotateMessage(e.target.value)} placeholder="本文の末尾に追記されます" className={inputClass} />
-                      </Field>
-                      {rotateMail && (
-                        <div className="md:col-span-2">
-                          <Field label="本文（任意・空なら新 board_id 入り既定文）" htmlFor="rotate-body">
-                            <textarea id="rotate-body" rows={2} value={rotateBody} onChange={(e) => setRotateBody(e.target.value)} className={textareaClass} />
-                          </Field>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    {rotateResult ? (
-                      <div className="rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs space-y-1 min-w-0 flex-1">
-                        <p className="text-emerald-900 dark:text-emerald-200 font-medium">再発行しました</p>
-                        <p className="font-mono break-all text-emerald-900 dark:text-emerald-200">
-                          board_id: {rotateResult.board_id}
-                        </p>
-                        <p className="font-mono text-emerald-800 dark:text-emerald-300">
-                          mail_id: {rotateResult.mail_id || '—'} · call_id: {rotateResult.call_id || '—'}
-                        </p>
-                        <CopyButton value={rotateResult.board_id} label="board_id をコピー" />
-                      </div>
-                    ) : (
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        実行すると新しい board_id が表示されます。
-                      </span>
-                    )}
-                    <Button type="submit" size="sm" variant="secondary" disabled={rotating}>
-                      <RotateCw className="w-3.5 h-3.5" />
-                      {rotating ? '再発行中...' : 'board_id を再発行'}
-                    </Button>
-                  </div>
-                </form>
-              )}
-
-                  {/* rotate board panel ends just above; close the overview tab fragment here */}
                 </>
               )}
 
@@ -1018,9 +850,9 @@ export function PrincipalsView() {
                       size="sm"
                       variant="secondary"
                       onClick={() => handleApplyPreset('all')}
-                      title="すべての権限（11種）"
+                      title="すべての権限（10種）"
                     >
-                      全権限（11種）
+                      全権限（10種）
                     </Button>
                   )}
                 </div>

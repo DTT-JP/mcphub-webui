@@ -703,3 +703,147 @@ test('Wave 3 API contracts: meta, mail box/delete, files/stats, board read/delet
   assert.equal(shotBody.quality, 55);
   assert.equal(shotBody.max_width, 1600);
 });
+
+test('mcphub v0.2.3 #67 contracts: 10-permission grant save, defensive grant filtering and call-free mail/board bodies', async (t) => {
+  const mock = installMockFetch((url, init, body) => {
+    if (url.endsWith('/api/v1/auth/challenge')) {
+      const parsed = body ? (JSON.parse(body) as { count?: number }) : {};
+      if (parsed.count) return jsonResponse({ challenges: Array.from({ length: parsed.count }, (_, i) => `ch_${i}`) });
+      return jsonResponse({ challenge: 'ch_single' });
+    }
+    if (url.endsWith('/api/admin/principals/p1/grants') && init.method === 'GET') {
+      // A pre-#67 Hub DB still has a stale call.create grant row.
+      return new Response(
+        JSON.stringify([
+          { permission: 'mail.use', effect: 'allow' },
+          { permission: 'call.create', effect: 'allow' },
+          { permission: 'file.read', effect: 'deny', path_prefix: '/secret' },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json', ETag: '"3"' } },
+      );
+    }
+    if (url.endsWith('/api/admin/principals/p1/grants') && init.method === 'PUT') {
+      const list = JSON.parse(body) as Array<{ permission: string; effect: string }>;
+      // Mimic Hub putGrants validation (unknown permission -> 400 bad_request).
+      if (list.some((g) => g.permission === 'call.create' || g.permission === 'legacy.unknown')) {
+        return jsonResponse({ code: 'bad_request', message: 'bad request' }, 400);
+      }
+      return new Response(JSON.stringify(list), {
+        status: 200,
+        headers: { 'content-type': 'application/json', ETag: '"4"' },
+      });
+    }
+    if (url.endsWith('/api/v1/mail') && init.method === 'POST') {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      for (const banned of ['create_call', 'not_before', 'expires_at', 'detail_ref']) {
+        if (banned in parsed) return jsonResponse({ code: 'bad_request', message: `unknown field ${banned}` }, 400);
+      }
+      return jsonResponse({
+        id: 'mail_1',
+        mail_id: 'mail_1',
+        thread_id: 'mail_1',
+        notification: { to: true, cc: false, bcc: false, notified_ids: ['owner_01'] },
+      }, 201);
+    }
+    if (url.endsWith('/api/v1/board/threads') && init.method === 'POST') {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      for (const banned of ['notify_targets', 'urgency']) {
+        if (banned in parsed) return jsonResponse({ code: 'bad_request', message: `unknown field ${banned}` }, 400);
+      }
+      return jsonResponse({ id: 'brd_1', post_id: 'pst_1' }, 201);
+    }
+    if (url.endsWith('/api/v1/board/threads/brd_1/posts') && init.method === 'POST') {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      for (const banned of ['notify_targets', 'urgency']) {
+        if (banned in parsed) return jsonResponse({ code: 'bad_request', message: `unknown field ${banned}` }, 400);
+      }
+      return jsonResponse({ id: 'pst_2', thread_id: 'brd_1' }, 201);
+    }
+    if (url.endsWith('/api/admin/badges')) {
+      return jsonResponse({ pending_approvals: 1, pending_pairings: 0, pending_oauth: 0, flagged_activity: 0, active_stops: 0, unread_threads: 2, unread_mail_owner: 3 });
+    }
+    if (url.endsWith('/api/v1/briefing')) {
+      return jsonResponse({
+        me: { id: 'p1', name: 'owner', kind: 'admin' },
+        hub_version: '0.2.3',
+        unread_mail: 3,
+        unread_threads: 2,
+        devices: [],
+        active_stops: [],
+        permissions_summary: { allow: [], approve: [], deny: [] },
+      });
+    }
+    return jsonResponse({ code: 'not_found', message: 'nope' }, 404);
+  });
+  t.after(() => mock.restore());
+
+  const client = await makeClient({ cacheTtlMs: 0 });
+  const anyClient = client as unknown as Record<string, unknown>;
+  // #67 removed calls / mail-and-call / board rotate from the Hub API and this client.
+  assert.equal(anyClient.listCalls, undefined);
+  assert.equal(anyClient.listAdminCalls, undefined);
+  assert.equal(anyClient.createCall, undefined);
+  assert.equal(anyClient.actCall, undefined);
+  assert.equal(anyClient.sendMailAndCall, undefined);
+  assert.equal(anyClient.rotateBoardId, undefined);
+  assert.equal(anyClient.getAdminCall, undefined);
+
+  // Load: stale call.create is filtered out of the editor state.
+  const loaded = await client.getGrants('p1');
+  assert.equal(loaded.etag, '"3"');
+  assert.deepEqual(loaded.grants.map((g) => g.permission), ['mail.use', 'file.read']);
+
+  // Save: even if a stale row is still in state, PUT only sends the 10 known permissions -> 200 (not 400).
+  const staleDraft = [
+    { permission: 'mail.use', effect: 'allow' as const },
+    { permission: 'call.create', effect: 'allow' as const },
+    { permission: 'legacy.unknown', effect: 'deny' as const },
+    { permission: 'file.read', effect: 'deny' as const, path_prefix: '/secret' },
+  ] as unknown as Parameters<typeof client.putGrants>[1];
+  const saved = await client.putGrants('p1', staleDraft, loaded.etag);
+  assert.equal(saved.etag, '"4"');
+  assert.deepEqual(saved.grants.map((g) => g.permission), ['mail.use', 'file.read']);
+  const putCall = mock.calls.find((c) => c.url.endsWith('/api/admin/principals/p1/grants') && c.method === 'PUT');
+  const sent = JSON.parse(putCall?.body || '[]') as Array<{ permission: string }>;
+  assert.deepEqual(sent.map((g) => g.permission), ['mail.use', 'file.read']);
+  assert.ok(!sent.some((g) => g.permission === 'call.create'));
+
+  // A 10-permission payload (all remaining permissions) saves cleanly.
+  const ten = [
+    'device.view', 'screen.view', 'input.control', 'file.read', 'file.write', 'file.delete',
+    'cmd.run', 'cmd.admin', 'mail.use', 'ai.invoke',
+  ].map((permission) => ({ permission: permission as never, effect: 'allow' as const }));
+  const saveTen = await client.putGrants('p1', ten, '"4"');
+  assert.equal(saveTen.grants.length, 10);
+
+  // Mail: only the v0.2.3 fields go on the wire.
+  const mail = await client.sendMail({
+    to: ['owner_01'],
+    subject: 'hello',
+    body: 'body',
+    urgency: 'normal',
+    notify_to: true,
+  });
+  assert.equal(mail.id, 'mail_1');
+  assert.ok(!('calls' in mail));
+  const mailCall = mock.calls.find((c) => c.url.endsWith('/api/v1/mail') && c.method === 'POST');
+  const mailBody = JSON.parse(mailCall?.body || '{}') as Record<string, unknown>;
+  assert.equal(mailBody.create_call, undefined);
+  assert.equal(mailBody.detail_ref, undefined);
+
+  // Board: notify_targets / urgency no longer sent.
+  const thread = await client.createBoardThread({ title: 'T', body: 'B' });
+  assert.equal(thread.id, 'brd_1');
+  const post = await client.createBoardPost('brd_1', { body: 'reply', reply_to: 'pst_1' });
+  assert.equal(post.id, 'pst_2');
+
+  // Badges / briefing: no unread_calls or board_id on v0.2.3.
+  const badges = await client.getBadges();
+  assert.ok(!('unread_calls' in badges));
+  assert.equal(badges.unread_mail_owner, 3);
+  assert.equal(badges.unread_threads, 2);
+  const br = await client.getBriefing();
+  assert.ok(!('unread_calls' in br));
+  assert.ok(!('board_id' in br.me));
+  assert.equal(br.unread_mail, 3);
+});

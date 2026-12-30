@@ -125,10 +125,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     { path: '/files', label: '共有ファイル', icon: FolderOpen, group: 'リソース' },
     {
       path: '/comms',
-      label: '呼び出し・メール',
+      label: 'メール',
       icon: Mail,
       group: 'リソース',
-      badge: badges && badges.unread_calls > 0 ? badges.unread_calls : undefined,
+      badge: badges && (badges.unread_mail_owner ?? 0) > 0 ? badges.unread_mail_owner : undefined,
       badgeTone: 'warn',
       mobilePrimary: true,
       mobileLabel: 'メール',

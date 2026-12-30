@@ -14,7 +14,6 @@ import {
   type AdminOverview,
   type ApprovalItem,
   type AuditEntry,
-  type CallItem,
   type DeviceInfo,
   type PendingPairingItem,
   type StopEntry,
@@ -29,7 +28,6 @@ interface OverviewData {
   approvals: ApprovalItem[];
   stops: StopEntry[];
   devices: DeviceInfo[];
-  callsActive: number;
   pendingPairings: PendingPairingItem[];
   recentAudit: AuditEntry[];
   overview: AdminOverview | null;
@@ -73,12 +71,10 @@ export function OverviewView() {
           approvals: (dash.pending_approvals ?? []).filter((x) => isApprovalPending(x)),
           stops: dash.active_stops ?? [],
           devices: dash.devices ?? [],
-          callsActive: Number(dash.counts.calls_active ?? 0),
           pendingPairings: dash.pending_pairings ?? [],
           recentAudit: (dash.recent_audit ?? []).filter((r) => !isAuditNoise(r)).slice(0, 6),
           overview: {
             principals: Number(dash.counts.principals ?? 0),
-            calls_active: Number(dash.counts.calls_active ?? 0),
             approvals_pending: Number(dash.counts.approvals_pending ?? 0),
             jobs_active: Number(dash.counts.jobs_active ?? 0),
             ai_tasks_running: Number(dash.counts.ai_tasks_running ?? 0),
@@ -90,18 +86,13 @@ export function OverviewView() {
         });
       } else {
         // v0.2.0 fallback: 1-page recent audit only (no full history drain, no unused listMail call).
-        const callsPromise = client.listAdminCalls({ order: 'desc', limit: 50 }, opts).catch((err) => {
-          if (isUnsupportedApiError(err)) return client.listCalls({ order: 'desc', limit: 50 }, opts);
-          throw err;
-        });
-        const [ap, st, dv, cl, au, ov, pp] = await Promise.all([
+        const [ap, st, dv, au, ov, pp] = await Promise.all([
           client.listApprovals(undefined, opts),
           client.listStops(opts),
           client.listDevices(opts).catch((err) => {
             if (isUnsupportedApiError(err)) return [] as DeviceInfo[];
             throw err;
           }),
-          callsPromise,
           client
             .listAudit({ order: 'desc', limit: 20 }, opts)
             .catch((err) => {
@@ -117,12 +108,10 @@ export function OverviewView() {
             throw err;
           }),
         ]);
-        const activeCalls: CallItem[] = (cl.items ?? []).filter((x) => x.state === 'pending' || x.state === 'claimed');
         setData({
           approvals: ap.filter((x) => isApprovalPending(x)),
           stops: st,
           devices: dv,
-          callsActive: ov ? ov.calls_active : activeCalls.length,
           pendingPairings: pp,
           recentAudit: (au.items ?? []).filter((r) => !isAuditNoise(r)).slice(0, 6),
           overview: ov,
@@ -152,7 +141,6 @@ export function OverviewView() {
       'pairing',
       'principal',
       'mail',
-      'call',
       'file',
       'ai_task',
       'job',
@@ -201,7 +189,7 @@ export function OverviewView() {
     <div>
       <PageHeader
         title="運用概要"
-        description="承認待ち・緊急停止・エージェントPC・呼び出し・監査ログの現在状態をひと目で確認できます。各カードから対象画面へ直接移動できます。"
+        description="承認待ち・緊急停止・エージェントPC・未読メール・監査ログの現在状態をひと目で確認できます。各カードから対象画面へ直接移動できます。"
         actions={
           <>
             <Button variant="secondary" onClick={() => void load({ skipCache: true })} disabled={loading || refreshing}>
@@ -270,15 +258,15 @@ export function OverviewView() {
 
         <button
           type="button"
-          onClick={() => navigate('/comms?tab=calls')}
+          onClick={() => navigate('/comms?tab=mail')}
           className="panel rounded-xl p-5 text-left hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
         >
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">未完了の呼び出し</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">未読メール</p>
           <p className="mt-2 text-3xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {initialLoading ? '—' : (adminOverview?.calls_active ?? data?.callsActive ?? 0)}
+            {initialLoading ? '—' : (badges?.unread_mail_owner ?? 0)}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {adminOverview ? `全メール ${adminOverview.mail_total} 件 · 掲示板 ${adminOverview.board_threads} 件` : '対応待ちの呼び出し'}
+            {adminOverview ? `全メール ${adminOverview.mail_total} 件 · 掲示板 ${adminOverview.board_threads} 件` : '未読のメール'}
           </p>
         </button>
       </section>

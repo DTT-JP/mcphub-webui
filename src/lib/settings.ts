@@ -7,7 +7,6 @@ export const SETTING_CATEGORY_LABELS: Record<string, string> = {
   ai: 'AI タスク',
   approval: '承認',
   board: '掲示板',
-  calls: '呼び出し',
   device: 'PC・エージェント',
   files: '共有ファイル',
   list: '一覧・ページング',
@@ -28,7 +27,6 @@ export const SETTING_CATEGORY_ORDER: readonly string[] = [
   'files',
   'mail',
   'board',
-  'calls',
   'approval',
   'ai',
   'rate_limit',
@@ -53,7 +51,6 @@ export function inferSettingCategory(key: string): string {
   if (/(file|upload|transfer|shared)/.test(k)) return 'files';
   if (/(mail|recipient)/.test(k)) return 'mail';
   if (/(board|thread)/.test(k)) return 'board';
-  if (/(call_|urgency|remind)/.test(k)) return 'calls';
   if (/(approval)/.test(k)) return 'approval';
   if (/(ai_|gemini|model)/.test(k)) return 'ai';
   if (/(list_limit)/.test(k)) return 'list';

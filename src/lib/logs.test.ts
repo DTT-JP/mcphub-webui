@@ -72,10 +72,11 @@ function screenRow(seq: number, atIso: string, over: Partial<ScreenLogItem> = {}
 test('#8 kind groups: 8 filter options and URL aliases', () => {
   assert.deepEqual(
     LOG_KIND_GROUPS.map((g) => g.label),
-    ['すべて', 'PC操作', 'コマンド', 'メール・呼び出し・掲示板', 'ファイル', '承認・停止', 'セキュリティ', '管理・設定'],
+    ['すべて', 'PC操作', 'コマンド', 'メール・掲示板', 'ファイル', '承認・停止', 'セキュリティ', '管理・設定'],
   );
   assert.equal(resolveLogKindGroup('op').value, 'op');
   assert.equal(resolveLogKindGroup('mail').value, 'comm');
+  // legacy `?kind=call` bookmark from Hub <= v0.2.2 still resolves to the comm group
   assert.equal(resolveLogKindGroup('call').value, 'comm');
   assert.equal(resolveLogKindGroup('board').value, 'comm');
   assert.equal(resolveLogKindGroup('approval').value, 'approval_stop');
@@ -96,7 +97,8 @@ test('#8 kind groups: 8 filter options and URL aliases', () => {
 test('#8 audit action kind mirrors Hub auditLogKind()', () => {
   assert.equal(auditActionKind('job.command'), 'command');
   assert.equal(auditActionKind('mail.send'), 'mail');
-  assert.equal(auditActionKind('call.create'), 'call');
+  // mcphub v0.2.3 #67 removed the `call` kind: stale call.* rows fall through to 'admin' like the Hub.
+  assert.equal(auditActionKind('call.create'), 'admin');
   assert.equal(auditActionKind('board.post.create'), 'board');
   assert.equal(auditActionKind('file.upload'), 'file');
   assert.equal(auditActionKind('approval.allow'), 'approval');
@@ -289,7 +291,7 @@ test('#8 buildLogsApiQuery maps filters to Hub query params; multi-kind groups',
   assert.deepEqual(q, { kind: 'mail', limit: 50, result: 'fail', actor: 'p_ai', q: 'cmd', before: 'lcur_1', include_read: false });
   const q2 = buildLogsApiQuery({ kindGroup: 'all', result: 'allowed', actor: '', q: '', hideNoise: false, limit: 20 }, 'all');
   assert.deepEqual(q2, { kind: 'all', limit: 20, result: 'ok' });
-  assert.deepEqual(logsKindsForGroup('comm'), ['mail', 'call', 'board']);
+  assert.deepEqual(logsKindsForGroup('comm'), ['mail', 'board']);
   assert.deepEqual(logsKindsForGroup('approval_stop'), ['approval', 'stop']);
   assert.deepEqual(logsKindsForGroup('all'), ['all']);
 });
