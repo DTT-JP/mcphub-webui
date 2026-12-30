@@ -18,9 +18,9 @@ import {
 import { useHub } from '../context/HubContext';
 import { HubApiError } from '../lib/api';
 import { base64ToText } from '../lib/crypto';
+import { resolveClick } from '../lib/clickCoords';
 import {
   buildWindowTextInputPayload,
-  clientPixelToWindowPixel,
   decodeJobOutputChunks,
   formatBytes,
   formatDateTime,
@@ -855,22 +855,28 @@ export function DevicesView() {
       });
       return;
     }
-    const rect = e.currentTarget.getBoundingClientRect();
-    const fracX = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-    const fracY = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
-    let mapped: { x: number; y: number };
-    if (coordMode === 'normalized') {
-      mapped = { x: Math.round(fracX * 1000), y: Math.round(fracY * 1000) };
-    } else {
-      mapped = clientPixelToWindowPixel(
-        e.clientX - rect.left,
-        e.clientY - rect.top,
-        rect.width,
-        rect.height,
-        cap.width,
-        cap.height,
-      );
-    }
+    // The picture is drawn with object-contain (aspect-ratio stage clamped by max-height, 1px
+    // border), so the element box can include dark letterbox / pillarbox bars. Map from the
+    // rectangle the frame is actually drawn into and ignore taps on the bars. `pixel` uses the
+    // ORIGINAL capture rect (cap.rect), not the downscaled live frame size (cap.width/height),
+    // and screen targets add rect.x / rect.y (virtual-desktop absolute contract).
+    const el = e.currentTarget;
+    const box = el.getBoundingClientRect();
+    const isCanvas = el instanceof HTMLCanvasElement;
+    const mapping = resolveClick({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      box: { left: box.left, top: box.top, width: box.width, height: box.height },
+      frameWidth: isCanvas ? el.width : el.naturalWidth || cap.width,
+      frameHeight: isCanvas ? el.height : el.naturalHeight || cap.height,
+      captureRect: cap.rect ?? null,
+      captureWidth: cap.width,
+      captureHeight: cap.height,
+      screenTarget: isScreenCaptureTarget,
+    });
+    // Tap / click on the black bar (margin) around the picture: send nothing.
+    if (!mapping) return;
+    const mapped = coordMode === 'normalized' ? mapping.normalized : mapping.pixel;
     setLastClickCoord(mapped);
     try {
       await client.sendWindowInput(selectedId, selectedWindowId, {
