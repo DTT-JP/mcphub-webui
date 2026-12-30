@@ -11,14 +11,17 @@ import {
 } from '../lib/liveView';
 import type { ScreenshotResult } from '../types/mcphub';
 import { formatRelativeTime } from '../lib/rules';
+import { clampLiveFps, liveMaxInFlight, nextLiveBackoff } from '../lib/liveFps';
 
 export interface LiveScreenProps {
   client: HubClientAdapter;
   deviceId: string;
   windowId: string;
-  /** Poll interval in ms (100 / 200 / 500). */
+  /** Target fps sent to the Hub as `fps` (1..60, mcphub v0.3.0-Suzume.7+). */
+  fps: number;
+  /** Poll interval in ms = Math.round(1000 / fps) (17 / 33 / 67 / 100 / 200 / 500). */
   intervalMs: number;
-  /** Downscale width sent as max_width (1280 / 1600 / 1920). */
+  /** Downscale width sent as max_width (960 / 1280 / 1600 / 1920). */
   maxWidth: number;
   /** JPEG quality 1..100. */
   quality: number;
@@ -84,6 +87,7 @@ export const LiveScreen = memo(function LiveScreen({
   onCapture,
   onImageClick,
   viewOnly,
+  fps: targetFpsProp,
 }: LiveScreenProps) {
   const canvasA = useRef<HTMLCanvasElement>(null);
   const canvasB = useRef<HTMLCanvasElement>(null);
@@ -105,6 +109,7 @@ export const LiveScreen = memo(function LiveScreen({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const [liveInfo, setLiveInfo] = useState<{ captureId: string; width: number; height: number; mime: string } | null>(null);
+  const targetFps = clampLiveFps(targetFpsProp > 0 ? targetFpsProp : 1000 / Math.max(1, intervalMs));
 
   useEffect(() => {
     const onChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -125,11 +130,48 @@ export const LiveScreen = memo(function LiveScreen({
   useEffect(() => {
     let cancelled = false;
     let timer: number | null = null;
-    let inFlight = false;
+    let timerAt = Infinity;
+    let inFlight = 0;
     let backoff = 0;
+    let resumeAt = 0;
+    let lastIssueAt = -Infinity;
+    let lastTelemetryAt = 0;
+    let hasTelemetry = false;
+    let pendingLatencyMs = 0;
+    let pendingInfo: { captureId: string; width: number; height: number; mime: string } | null = null;
     const token = ++sessionRef.current;
-    const schedule = (ms: number) => {
-      if (!cancelled) timer = window.setTimeout(() => void tick(), ms);
+    const requestedFps = clampLiveFps(targetFpsProp > 0 ? targetFpsProp : 1000 / Math.max(1, intervalMs));
+    // 30 fps 以上では受信を 2 本並走させる: Hub は待っているリクエストへ次のフレームを配るので、
+    // 待ち受けを 1 本余分に置くとデコード/描画の隙間で落ちるフレームが減り、60 fps でも実測が伸びる。
+    // 30 fps 未満は従来どおり 1 本ずつ。旧 Hub（fps を 10 にクランプ）でも同じ 1 リクエスト = 最新 1 フレームの
+    // 契約のままなので安全。
+    const maxInFlight = liveMaxInFlight(intervalMs);
+
+    // Earliest-deadline single timer: callers may ask for an earlier wake-up while one is pending.
+    function schedule(ms: number) {
+      if (cancelled) return;
+      const at = performance.now() + Math.max(0, ms);
+      if (timer !== null && timerAt <= at) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timerAt = at;
+      timer = window.setTimeout(() => {
+        timer = null;
+        timerAt = Infinity;
+        pump();
+      }, Math.max(0, ms));
+    }
+
+    const flushTelemetry = (now: number) => {
+      const times = frameTimesRef.current;
+      setFps(times.length >= 2 ? Math.round(((times.length - 1) / ((times[times.length - 1] - times[0]) / 1000)) * 10) / 10 : 0);
+      setLatencyMs(pendingLatencyMs);
+      setLastUpdated(Date.now());
+      if (pendingInfo) {
+        setLiveInfo(pendingInfo);
+        pendingInfo = null;
+      }
+      lastTelemetryAt = now;
+      hasTelemetry = true;
     };
 
     const drawFrame = (frame: DecodedFrame, capture: ScreenshotResult) => {
@@ -158,31 +200,15 @@ export const LiveScreen = memo(function LiveScreen({
       });
       const stage = stageRef.current;
       if (stage && next.aspectRatio) stage.style.aspectRatio = next.aspectRatio;
-      setLiveInfo({
+      pendingInfo = {
         captureId: capture.capture_id,
         width: frame.width,
         height: frame.height,
         mime: capture.mime_type || 'image/jpeg',
-      });
+      };
     };
 
-    const tick = async () => {
-      if (cancelled || token !== sessionRef.current) return;
-      if (manualPauseRef.current) {
-        schedule(500);
-        return;
-      }
-      if (document.visibilityState === 'hidden') {
-        setPaused(true);
-        schedule(500);
-        return;
-      }
-      setPaused(false);
-      if (inFlight) {
-        schedule(20);
-        return;
-      }
-      inFlight = true;
+    async function fetchFrame() {
       const started = performance.now();
       try {
         let blob: Blob;
@@ -193,13 +219,20 @@ export const LiveScreen = memo(function LiveScreen({
             format: 'jpeg',
             quality,
             max_width: maxWidth,
+            fps: requestedFps,
           });
           blob = res.blob;
           capture = res.capture;
         } catch (err) {
           // Older Hub or sandbox fallback: JSON screenshot path (data URL / base64).
           if (!isUnsupportedApiError(err)) throw err;
-          const res = await client.takeScreenshot(deviceId, windowId, { live: true, max_width: maxWidth, quality, format: 'jpeg' });
+          const res = await client.takeScreenshot(deviceId, windowId, {
+            live: true,
+            max_width: maxWidth,
+            quality,
+            format: 'jpeg',
+            fps: requestedFps,
+          });
           const src = res.image_url || (res.image_base64 ? `data:${res.mime_type || 'image/png'};base64,${res.image_base64}` : '');
           blob = await (await fetch(src)).blob();
           capture = res;
@@ -214,28 +247,69 @@ export const LiveScreen = memo(function LiveScreen({
         drawFrame(decoded, capture);
         decoded.close?.();
         onCaptureRef.current(capture);
-        // Telemetry
+        // Telemetry. At 60 fps a React state update per frame would re-render the viewer
+        // 60+ times a second for numbers nobody reads that fast, so the displayed fps /
+        // latency / capture info refresh at ~4 Hz while frames themselves are drawn at once.
         const now = performance.now();
         frameTimesRef.current = [...frameTimesRef.current.filter((t) => now - t <= 2000), now];
-        const times = frameTimesRef.current;
-        setFps(times.length >= 2 ? Math.round(((times.length - 1) / ((times[times.length - 1] - times[0]) / 1000)) * 10) / 10 : 0);
-        setLatencyMs(Math.round(now - started));
-        setLastUpdated(Date.now());
+        pendingLatencyMs = Math.round(now - started);
+        if (!hasTelemetry || now - lastTelemetryAt >= 250) flushTelemetry(now);
         backoff = 0;
-        schedule(Math.max(0, intervalMs - (performance.now() - started)));
       } catch (err) {
         if (cancelled || token !== sessionRef.current) return;
         setErrorCount((c) => c + 1);
         const payload = (err as { payload?: { status?: number; code?: string } } | null)?.payload;
         const rateLimited = payload?.status === 429 || payload?.code === 'rate_limited';
-        backoff = rateLimited
-          ? Math.min(5000, Math.max(backoff * 2, intervalMs * 2 || 500))
-          : Math.min(3000, Math.max(300, intervalMs));
-        schedule(backoff);
+        // 429: exponential backoff capped at 2 s (was 5 s). The v0.3.0-Suzume.7 Hub uses a
+        // token bucket and no longer adds a 1 s penalty, so a long cap only froze the stream.
+        backoff = nextLiveBackoff(rateLimited, backoff, intervalMs);
+        resumeAt = Math.max(resumeAt, performance.now() + backoff);
       } finally {
-        inFlight = false;
+        inFlight -= 1;
+        if (!cancelled && token === sessionRef.current) {
+          const now = performance.now();
+          schedule(Math.max(resumeAt - now, lastIssueAt + intervalMs - now, 0));
+        }
       }
+    }
+
+    function pump() {
+      if (cancelled || token !== sessionRef.current) return;
+      if (manualPauseRef.current) {
+        schedule(500);
+        return;
+      }
+      if (document.visibilityState === 'hidden') {
+        setPaused(true);
+        schedule(500);
+        return;
+      }
+      setPaused(false);
+      const now = performance.now();
+      if (now < resumeAt) {
+        schedule(resumeAt - now);
+        return;
+      }
+      if (inFlight >= maxInFlight) return; // a completing request schedules the next pump
+      const wait = lastIssueAt + intervalMs - now;
+      if (wait > 0) {
+        schedule(wait);
+        return;
+      }
+      lastIssueAt = now;
+      inFlight += 1;
+      void fetchFrame();
+      // Pace request starts by the target interval; a completion also wakes the pump when
+      // the pipeline has a free slot (and respects the lastIssueAt cadence).
+      schedule(intervalMs);
+    }
+
+    const onVisibility = () => {
+      if (cancelled) return;
+      if (document.visibilityState === 'visible') schedule(0);
+      else setPaused(true);
     };
+    document.addEventListener('visibilitychange', onVisibility);
 
     setErrorCount(0);
     frameTimesRef.current = [];
@@ -243,9 +317,10 @@ export const LiveScreen = memo(function LiveScreen({
     schedule(0);
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [client, deviceId, windowId, intervalMs, maxWidth, quality]);
+  }, [client, deviceId, windowId, targetFpsProp, intervalMs, maxWidth, quality]);
 
   // Target change / unmount: drop the previous target's frame, reset the double buffer and
   // restore the initial visibility (slot 0 shown, slot 1 hidden). Unmount also bumps the
@@ -278,11 +353,12 @@ export const LiveScreen = memo(function LiveScreen({
           {paused ? '一時停止（タブ非表示）' : '監視中'}
         </span>
         <span>実測 {fps.toFixed(1)} fps</span>
+        <span>目標 {targetFps} fps</span>
         <span>遅延 {latencyMs} ms</span>
         <span>更新 {lastUpdated ? formatRelativeTime(new Date(lastUpdated).toISOString()) : '—'}</span>
         <span className={errorCount > 0 ? 'text-red-600 dark:text-red-400' : undefined}>エラー {errorCount} 件</span>
         <span>
-          配信: {maxWidth}px 上限 / JPEG 品質 {quality}
+          配信: {maxWidth}px 上限 / JPEG 品質 {quality} / 目標 {targetFps} fps
         </span>
       </div>
       <div

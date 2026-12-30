@@ -272,6 +272,8 @@ export interface ScreenshotOptions {
   quality?: number;
   /** Downscale so the width is at most this (320..3840). */
   max_width?: number;
+  /** Continuous live stream frame rate, 1..60 (mcphub v0.3.0-Suzume.7+; older Hubs clamp to 10). */
+  fps?: number;
 }
 
 /** A binary live frame: Blob + parsed X-Mcphub-* metadata. */
